@@ -250,13 +250,14 @@ fn build_signed_apk(entries: Vec<(String, Vec<u8>)>, signer: &Signer) -> Result<
     let digest = chunked_digest_sha256(&[&local, &cd, &eocd]);
 
     let alg = signer.alg;
-    let digests = lp(&lp(&[u32v(alg), digest].concat()));
+    // v2 spec: digest record = alg u32 || length-prefixed digest bytes
+    let digests = lp(&lp(&[u32v(alg), lp(&digest)].concat()));
     let certs = lp(&lp(&signer.cert_der));
     let attrs = lp(&[]);
     let signed_data = [digests, certs, attrs].concat();
     let signature = signer.sign(&signed_data)?;
-    // signatures field content = sequence of lp(alg || signature), wrapped once in the signer
-    let signatures_field = lp(&lp(&[u32v(alg), signature].concat()));
+    // signatures record = alg u32 || length-prefixed signature bytes
+    let signatures_field = lp(&lp(&[u32v(alg), lp(&signature)].concat()));
     let signer_fields = [lp(&signed_data), signatures_field, lp(&signer.spki_der)].concat();
     // signers field = lp(sequence of lp(signer))
     let value = lp(&lp(&signer_fields));
@@ -1694,6 +1695,7 @@ fn main() {
         ("split_config.x86_64.apk", "split config split for x86_64 of com.example.splitapp"),
         ("hello-dex-v2.apk", "com.example.hello versionCode 2 (update fixture, same signer)"),
         ("hello-dex-other.apk", "com.example.hello signed by a second key (signature mismatch fixture)"),
+        ("FrameworkProbe.dex", "DEX calling real framework android.util.Log.i (app_process64 spike)"),
         ("HelloMain.dex", "standalone DEX with Hello.main() — runnable by real ART dalvikvm64"),
         ("HelloJni.dex", "standalone DEX that System.loadLibrary's a JNI library (real ART JNI path)"),
         ("jni/libhello.so", "freestanding (no libc) x86_64 JNI library for the real ART/Bionic spike"),
@@ -1960,6 +1962,44 @@ fn run(out: &Path) -> Result<(), String> {
             &signer2,
         )?;
         write_file(out, "hello-dex-other.apk", &apk2)?;
+    }
+
+    // --- FrameworkProbe.dex: calls the REAL framework android.util.Log.i (via app_process64)
+    {
+        let class = "LProbe;".to_string();
+        let methods = vec![MethodSpec {
+            class: class.clone(),
+            name: "main".into(),
+            params: vec!["[Ljava/lang/String;".into()],
+            ret: "V".into(),
+            access: 0x0009,
+            virtual_: false,
+            code: Some((
+                3,
+                1,
+                vec![
+                    Op::ConstString(1, "ALRProbe".into()),
+                    Op::ConstString(2, "real framework.jar loaded on Android 16 ART".into()),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![1, 2],
+                        class: "Landroid/util/Log;".into(),
+                        name: "i".into(),
+                        params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()],
+                        ret: "I".into(),
+                    },
+                    Op::ReturnVoid,
+                ],
+            )),
+        }];
+        let dex = build_dex(&[ClassSpec {
+            name: class,
+            super_name: Some("Ljava/lang/Object;".into()),
+            access: 0x0001,
+            source_file: Some("Probe.java".into()),
+            methods,
+        }]);
+        write_file(out, "FrameworkProbe.dex", &dex)?;
     }
 
     // --- HelloMain.dex: standalone DEX (no Android framework) executable by real ART

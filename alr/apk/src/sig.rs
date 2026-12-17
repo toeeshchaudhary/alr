@@ -18,6 +18,9 @@ const ALG_RSA_PSS_SHA512: u32 = 0x0102;
 const ALG_ECDSA_SHA256: u32 = 0x0201;
 const ALG_ECDSA_SHA512: u32 = 0x0202;
 const ALG_DSA_SHA256: u32 = 0x0301;
+const ALG_VERITY_RSA_PKCS1_SHA256: u32 = 0x0421;
+const ALG_VERITY_ECDSA_SHA256: u32 = 0x0423;
+const ALG_VERITY_DSA_SHA256: u32 = 0x0425;
 
 pub fn algorithm_name(a: u32) -> &'static str {
     match a {
@@ -28,6 +31,9 @@ pub fn algorithm_name(a: u32) -> &'static str {
         ALG_ECDSA_SHA256 => "ECDSA-SHA256",
         ALG_ECDSA_SHA512 => "ECDSA-SHA512",
         ALG_DSA_SHA256 => "DSA-SHA256",
+        ALG_VERITY_RSA_PKCS1_SHA256 => "VERITY-RSA-PKCS1-SHA256",
+        ALG_VERITY_ECDSA_SHA256 => "VERITY-ECDSA-SHA256",
+        ALG_VERITY_DSA_SHA256 => "VERITY-DSA-SHA256",
         _ => "unknown",
     }
 }
@@ -185,7 +191,24 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-fn parse_scheme_block(value: &[u8], computed_digest: &[u8]) -> Result<SchemeResult, String> {
+fn is_chunked_digest_alg(alg: u32) -> bool {
+    matches!(
+        alg,
+        ALG_RSA_PSS_SHA256
+            | ALG_RSA_PSS_SHA512
+            | ALG_RSA_PKCS1_SHA256
+            | ALG_RSA_PKCS1_SHA512
+            | ALG_ECDSA_SHA256
+            | ALG_ECDSA_SHA512
+            | ALG_DSA_SHA256
+    )
+}
+
+fn parse_scheme_block(
+    value: &[u8],
+    computed_digest: &[u8],
+    is_v3: bool,
+) -> Result<SchemeResult, String> {
     let mut r = SliceReader::new(value);
     let signers_bytes = r.lp()?;
     let mut signers = Vec::new();
@@ -194,13 +217,24 @@ fn parse_scheme_block(value: &[u8], computed_digest: &[u8]) -> Result<SchemeResu
         let signer = sr.lp()?;
         let mut signer_r = SliceReader::new(signer);
         let signed_data = signer_r.lp()?;
+        if is_v3 {
+            // v3 signer: signedData, minSdk (u32), maxSdk (u32), signatures, publicKey
+            let _min_sdk = signer_r.u32()?;
+            let _max_sdk = signer_r.u32()?;
+        }
         let signatures = signer_r.lp()?;
         let public_key = signer_r.lp()?;
-        // v3 signers carry minSdk/maxSdk after public_key; ignore them.
+        // v3.1 (rotation) signers carry rotation-min-sdk-version + rotation attributes after
+        // the public key; ignored here.
 
         let mut sd = SliceReader::new(signed_data);
         let digests = sd.lp()?;
         let certificates = sd.lp()?;
+        if is_v3 {
+            // v3 signed data: digests, certificates, minSdk (u32), maxSdk (u32), attributes
+            let _min_sdk = sd.u32()?;
+            let _max_sdk = sd.u32()?;
+        }
         let _attributes = sd.lp()?;
 
         // certificates
@@ -220,7 +254,8 @@ fn parse_scheme_block(value: &[u8], computed_digest: &[u8]) -> Result<SchemeResu
                 let item = sgr.lp()?;
                 let mut ir = SliceReader::new(item);
                 let alg = ir.u32()?;
-                let sig = ir.d[ir.p..].to_vec();
+                // record = alg u32 || length-prefixed signature bytes (APK Sig Scheme v2/v3 spec)
+                let sig = ir.lp()?.to_vec();
                 parsed_sigs.push((alg, sig));
             }
         }
@@ -231,12 +266,15 @@ fn parse_scheme_block(value: &[u8], computed_digest: &[u8]) -> Result<SchemeResu
                 let item = dr.lp()?;
                 let mut ir = SliceReader::new(item);
                 let alg = ir.u32()?;
-                let dig = ir.d[ir.p..].to_vec();
+                // record = alg u32 || length-prefixed digest bytes
+                let dig = ir.lp()?.to_vec();
                 parsed_digests.push((alg, dig));
             }
         }
 
-        // verify every signature entry
+        // Verify every signature entry (v2/v3 require all present signatures to verify).
+        // Signature algorithm ids share the same signature primitives across the CHUNKED
+        // and VERITY digest families (0x0xxx vs 0x04xx).
         let mut all_ok = true;
         let mut signature_ok_any = false;
         let mut algorithm = 0u32;
@@ -249,9 +287,12 @@ fn parse_scheme_block(value: &[u8], computed_digest: &[u8]) -> Result<SchemeResu
                 all_ok = false;
             }
         }
+        // Digest: the chunked-sha256 digest family is computed here. A signer verifies when
+        // at least one CHUNKED digest matches the computed digest (verity-only signers would
+        // need the fs-verity Merkle root digest, which is not computed yet).
         let digest_ok = parsed_digests
             .iter()
-            .any(|(alg, dig)| *alg == algorithm && dig.as_slice() == computed_digest);
+            .any(|(alg, dig)| is_chunked_digest_alg(*alg) && dig.as_slice() == computed_digest);
         let pubkey_matches_cert = match spki_from_cert(&cert_der) {
             Some(spki) => spki == public_key,
             None => false,
@@ -332,7 +373,7 @@ pub fn verify_apk(zip: &Zip) -> VerifyReport {
 
     for (id, value) in pairs {
         match id {
-            V2_BLOCK_ID => match parse_scheme_block(value, &digest) {
+            V2_BLOCK_ID => match parse_scheme_block(value, &digest, false) {
                 Ok(r) => {
                     if !r.verified {
                         report.notes.push("v2 verification failed".into());
@@ -341,7 +382,7 @@ pub fn verify_apk(zip: &Zip) -> VerifyReport {
                 }
                 Err(e) => report.notes.push(format!("v2 parse error: {e}")), // debug
             },
-            V3_BLOCK_ID => match parse_scheme_block(value, &digest) {
+            V3_BLOCK_ID => match parse_scheme_block(value, &digest, true) {
                 Ok(r) => {
                     if !r.verified {
                         report.notes.push("v3 verification failed".into());
@@ -781,7 +822,10 @@ fn ecdsa_verify(spki: &[u8], hash_alg: u32, msg: &[u8], sig: &[u8]) -> bool {
 
 fn verify_signature(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
     match alg {
-        ALG_RSA_PKCS1_SHA256 | ALG_RSA_PKCS1_SHA512 => rsa_pkcs1_verify(spki, alg, msg, sig),
+        ALG_RSA_PKCS1_SHA256 => rsa_pkcs1_verify(spki, ALG_RSA_PKCS1_SHA256, msg, sig),
+        ALG_RSA_PKCS1_SHA512 => rsa_pkcs1_verify(spki, ALG_RSA_PKCS1_SHA512, msg, sig),
+        ALG_VERITY_RSA_PKCS1_SHA256 => rsa_pkcs1_verify(spki, ALG_RSA_PKCS1_SHA256, msg, sig),
+        ALG_VERITY_ECDSA_SHA256 => ecdsa_verify(spki, ALG_ECDSA_SHA256, msg, sig),
         ALG_RSA_PSS_SHA256 => rsa_pss_verify(spki, ALG_RSA_PSS_SHA256, msg, sig),
         ALG_RSA_PSS_SHA512 => rsa_pss_verify(spki, ALG_RSA_PSS_SHA512, msg, sig),
         ALG_ECDSA_SHA256 => ecdsa_verify(spki, ALG_ECDSA_SHA256, msg, sig),
