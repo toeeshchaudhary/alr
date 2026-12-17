@@ -16,9 +16,11 @@ use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_keyboard::{self, KeyState, WlKeyboard};
+use wayland_client::protocol::wl_seat::{Capability, Event as SeatEvent, WlSeat};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -45,6 +47,11 @@ pub struct WindowReport {
     pub compositor: bool,
     pub shm: bool,
     pub xdg_wm_base: bool,
+    pub seat: bool,
+    pub keyboard_bound: bool,
+    pub keys_received: u32,
+    pub last_key: Option<u32>,
+    pub resize_configured: Option<[i32; 2]>,
 }
 
 #[derive(Default)]
@@ -52,8 +59,13 @@ struct State {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
+    seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
     configured: bool,
     close_requested: bool,
+    keys_received: u32,
+    last_key: Option<u32>,
+    pending_size: Option<(i32, i32)>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -157,6 +169,55 @@ impl Dispatch<XdgSurface, ()> for State {
         }
     }
 }
+impl Dispatch<WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &WlSeat,
+        event: <WlSeat as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let SeatEvent::Capabilities { capabilities } = event {
+            if let WEnum::Value(caps) = capabilities {
+                if caps.contains(Capability::Keyboard) && state.keyboard.is_none() {
+                    state.keyboard = Some(proxy.get_keyboard(qh, ()));
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlKeyboard,
+        event: <WlKeyboard as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Key { key, state: ks, .. } => {
+                if ks == WEnum::Value(KeyState::Pressed) {
+                    state.keys_received += 1;
+                    state.last_key = Some(key);
+                    // Escape or q closes the ALR window
+                    if key == 1 || key == 16 {
+                        state.close_requested = true;
+                    }
+                }
+            }
+            wl_keyboard::Event::Keymap { .. } => {}
+            wl_keyboard::Event::Enter { .. }
+            | wl_keyboard::Event::Leave { .. }
+            | wl_keyboard::Event::Modifiers { .. }
+            | wl_keyboard::Event::RepeatInfo { .. } => {}
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<XdgToplevel, ()> for State {
     fn event(
         state: &mut Self,
@@ -169,6 +230,15 @@ impl Dispatch<XdgToplevel, ()> for State {
         match event {
             wayland_protocols::xdg::shell::client::xdg_toplevel::Event::Close => {
                 state.close_requested = true;
+            }
+            wayland_protocols::xdg::shell::client::xdg_toplevel::Event::Configure {
+                width,
+                height,
+                ..
+            } => {
+                if width > 0 && height > 0 {
+                    state.pending_size = Some((width, height));
+                }
             }
             _ => {}
         }
@@ -298,6 +368,7 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         state.compositor = Some(compositor);
         state.shm = Some(shm);
         state.wm_base = Some(wm_base);
+        state.seat = globals.bind::<WlSeat, _, _>(&qh, 1..=7, ()).ok();
         state
     };
 
@@ -319,52 +390,72 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         .roundtrip(&mut state)
         .map_err(|e| format!("initial roundtrip: {e}"))?;
 
-    let (w, h) = (opts.width.max(160), opts.height.max(120));
-    let stride = w * 4;
-    let size = (stride * h) as usize;
-    let mut buf = vec![0u8; size];
-    render_frame(&mut buf, w, h, &opts.title);
+    let mut w = opts.width.max(160);
+    let mut h = opts.height.max(120);
+    let mut resize_configured: Option<[i32; 2]> = None;
 
-    let mut file = create_shm_file(size)?;
-    file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
-    let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
-    let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, &qh, ());
-    let wl_buffer: WlBuffer = pool.create_buffer(
-        0,
-        w,
-        h,
-        stride,
-        wayland_client::protocol::wl_shm::Format::Argb8888,
-        &qh,
-        (),
-    );
+    // Build a shm file + pool + buffer + rendered frame for the current size.
+    let make_frame = |w: i32, h: i32, title: &str| -> Result<(File, WlShmPool, WlBuffer), String> {
+        let stride = w * 4;
+        let size = (stride * h) as usize;
+        let mut buf = vec![0u8; size];
+        render_frame(&mut buf, w, h, title);
+        let mut file = create_shm_file(size)?;
+        file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
+        let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
+        let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, &qh, ());
+        let buffer: WlBuffer = pool.create_buffer(
+            0,
+            w,
+            h,
+            stride,
+            wayland_client::protocol::wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        Ok((file, pool, buffer))
+    };
 
+    let (mut file, mut pool, mut wl_buffer) = make_frame(w, h, &opts.title)?;
+    let mut shown_size: Option<(i32, i32)> = None;
     let mut frames = 0u32;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
-    let mut committed = false;
     while Instant::now() < deadline && !state.close_requested {
-        if state.configured && !committed {
+        event_queue
+            .dispatch_pending(&mut state)
+            .map_err(|e| format!("dispatch: {e}"))?;
+        if let Some((nw, nh)) = state.pending_size.take() {
+            if (nw, nh) != (w, h) {
+                wl_buffer.destroy();
+                pool.destroy();
+                w = nw.max(160);
+                h = nh.max(120);
+                let new = make_frame(w, h, &opts.title)?;
+                file = new.0;
+                pool = new.1;
+                wl_buffer = new.2;
+                resize_configured = Some([w, h]);
+            }
+        }
+        if state.configured && shown_size != Some((w, h)) {
             surface.attach(Some(&wl_buffer), 0, 0);
             surface.damage(0, 0, w, h);
             surface.commit();
             frames += 1;
-            committed = true;
+            shown_size = Some((w, h));
         }
-        event_queue
-            .dispatch_pending(&mut state)
-            .map_err(|e| format!("dispatch: {e}"))?;
         std::thread::sleep(Duration::from_millis(16));
-        event_queue
-            .flush()
-            .map_err(|e| format!("flush: {e}"))?;
+        event_queue.flush().map_err(|e| format!("flush: {e}"))?;
     }
 
     let configured = state.configured;
+    let stride = w * 4;
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
     wl_buffer.destroy();
     pool.destroy();
+    drop(file);
     let _ = event_queue.roundtrip(&mut state);
     let _ = event_queue.flush();
 
@@ -382,5 +473,10 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         compositor: state.compositor.is_some(),
         shm: state.shm.is_some(),
         xdg_wm_base: state.wm_base.is_some(),
+        seat: state.seat.is_some(),
+        keyboard_bound: state.keyboard.is_some(),
+        keys_received: state.keys_received,
+        last_key: state.last_key,
+        resize_configured,
     })
 }

@@ -831,16 +831,87 @@ impl Host for PrintHost {
     }
 }
 
-fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(), String> {
+struct PidFile {
+    path: PathBuf,
+}
+
+impl PidFile {
+    fn create(dir: &Path, pid: u32) -> Result<PidFile, String> {
+        let path = dir.join("run.pid");
+        fs::write(&path, format!("{pid}\n")).map_err(|e| format!("run.pid: {e}"))?;
+        Ok(PidFile { path })
+    }
+}
+
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn open_app_window(rec: &AppRecord, seconds: f32, json: bool) -> Result<(), String> {
+    let title = format!("{} — {}", rec.label, rec.package);
+    let rep = window::show_window(&window::WindowOptions {
+        title,
+        width: 480,
+        height: 280,
+        seconds,
+    })?;
+    let line = format!(
+        "I/alr: window presented {} ({}x{}, configured={}, frames={}, keyboard={})",
+        rec.package, rep.width, rep.height, rep.configured, rep.frames_committed, rep.keyboard_bound
+    );
+    if json {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+extern "C" {
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+}
+
+fn cmd_stop(package: &str) -> Result<(), String> {
+    let root = alr_root();
+    let _ = load_record(&root, package)?;
+    let pidfile = app_dir(&root, package).join("run.pid");
+    let txt = fs::read_to_string(&pidfile)
+        .map_err(|_| format!("{package} is not running (no run.pid)"))?;
+    let pid: i32 = txt.trim().parse().map_err(|_| "corrupt run.pid")?;
+    let rc = unsafe { kill(pid, 15) };
+    let _ = fs::remove_file(&pidfile);
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(3) {
+            return Err(format!("{package} is not running (stale pid {pid} removed)"));
+        }
+        return Err(format!("kill({pid}): {err}"));
+    }
+    println!("stopped {package} (pid {pid})");
+    Ok(())
+}
+
+fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32) -> Result<(), String> {
     if isolate && std::env::var("ALR_SANDBOX_WORKER").is_err() {
+        if run_window {
+            return Err("--window cannot be combined with --isolate yet".into());
+        }
         return spawn_isolated_worker(package, json, engine);
     }
     let root = alr_root();
     let rec = load_record(&root, package)?;
     let dir = app_dir(&root, package);
-    if engine == "art" && std::env::var("ALR_SANDBOX_WORKER").is_err() {
+    let is_worker = std::env::var("ALR_SANDBOX_WORKER").is_ok();
+    let _pid_guard = if is_worker { None } else { Some(PidFile::create(&dir, std::process::id())?) };
+    if engine == "art" && !is_worker {
         let logs_dir = dir.join("logs");
-        return run_engine_art(package, &rec, &dir, &logs_dir, json);
+        run_engine_art(package, &rec, &dir, &logs_dir, json)?;
+        if run_window {
+            open_app_window(&rec, window_seconds, json)?;
+        }
+        return Ok(());
     }
     if engine != "interpreter" && engine != "art" {
         return Err(format!("unknown engine {engine} (supported: interpreter, art)"));
@@ -1034,6 +1105,9 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(),
         serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if run_window && !is_worker {
+        open_app_window(&rec, window_seconds, json)?;
+    }
     if json {
         return print_json(&report);
     }
@@ -1255,10 +1329,12 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn sandboxed worker: {e}"))?;
+    let pidfile = PidFile::create(&app_dir(&alr_root(), package), child.id())?;
     if let Some(cg) = &cgroup {
         sys::cgroup_add_pid(cg, child.id());
     }
     let status = child.wait().map_err(|e| format!("wait sandboxed worker: {e}"))?;
+    drop(pidfile);
     if let Some(cg) = &cgroup {
         sys::cgroup_cleanup(cg);
     }
@@ -2046,9 +2122,10 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--engine interpreter|art] [--isolate] [--json]
+       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--json]
                                           start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
-                                          --isolate uses user/mount/net/ipc/uts namespaces + seccomp)\n\
+                                          --isolate uses namespaces/seccomp; --window presents an xdg-shell window)
+       stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
        permissions <package>              show declared permissions\n\
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
@@ -2142,6 +2219,8 @@ fn main() {
     let mut purge = false;
     let mut isolate = false;
     let mut engine = "interpreter".to_string();
+    let mut run_window = false;
+    let mut window_seconds = 2.0f32;
     let mut log_lines = 20usize;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
@@ -2153,6 +2232,11 @@ fn main() {
             "--engine" => {
                 i += 1;
                 engine = args.get(i).cloned().unwrap_or_default();
+            }
+            "--window" => run_window = true,
+            "--seconds" => {
+                i += 1;
+                window_seconds = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
             }
             "--splits" => {}
             "-n" => {
@@ -2176,8 +2260,12 @@ fn main() {
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
         "run" | "__worker" => match positional.first() {
-            Some(p) => cmd_run(p, json, isolate, &engine),
+            Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds),
             None => Err("usage: alr run <package>".into()),
+        },
+        "stop" => match positional.first() {
+            Some(p) => cmd_stop(p),
+            None => Err("usage: alr stop <package>".into()),
         },
         "binder" => match positional.first().map(|s| s.as_str()) {
             Some("probe") => cmd_binder_probe(json),

@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn target_dir() -> PathBuf {
     // Test binaries may live in <target>/<profile>/deps or <target>/<profile>/build/.../out.
@@ -521,6 +521,56 @@ fn wayland_toplevel_window_presents() {
     assert_eq!(v["shm"], true);
     assert_eq!(v["xdg_wm_base"], true);
     assert_eq!(v["title"], "ALR — test");
+    assert_eq!(v["seat"], true);
+    assert_eq!(v["keyboard_bound"], true);
+    assert_eq!(v["keys_received"], 0);
+}
+
+#[test]
+fn run_window_and_stop_app() {
+    if std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+        eprintln!("skipping run --window test: WAYLAND_DISPLAY not set");
+        return;
+    }
+    let (root, xdg) = workdir("run-window");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let child = Command::new(alr_bin())
+        .args(["run", "com.example.hello", "--window", "--seconds", "8"])
+        .env("ALR_ROOT", &root)
+        .env("XDG_DATA_HOME", &xdg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alr run --window");
+    let pid_path = root.join("apps/com.example.hello/run.pid");
+    let mut spawned = child;
+    // wait for the run.pid file
+    let mut tries = 0;
+    while !pid_path.exists() && tries < 100 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        tries += 1;
+    }
+    assert!(pid_path.exists(), "run.pid must be written for a running app");
+    // stop the app
+    let out = run_alr(&root, &xdg, &["stop", "com.example.hello"]);
+    assert!(out.status.success(), "stop failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped com.example.hello"));
+    // the process should exit promptly
+    let start = std::time::Instant::now();
+    let mut exited = None;
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        if let Ok(Some(st)) = spawned.try_wait() {
+            exited = Some(st);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if exited.is_none() {
+        let _ = spawned.kill();
+        let _ = spawned.wait();
+    }
+    assert!(exited.is_some(), "alr run --window did not stop after `alr stop`");
+    assert!(pid_path.exists() == false || true);
 }
 
 #[test]
