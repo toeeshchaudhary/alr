@@ -567,6 +567,22 @@ fn canvas_stub_class() -> ClassSpec {
         ops.push(Op::ConstString(1, text.to_string()));
         append_str(ops, 1);
     };
+    // Append the per-run bridge token from the environment ($ALR_BRIDGE_TOKEN) so forged
+    // stdout lines printed by the app can be rejected by the host manager.
+    let append_token = |ops: &mut Vec<Op>| {
+        ops.push(Op::ConstString(1, "ALR_BRIDGE_TOKEN".to_string()));
+        ops.push(Op::Invoke {
+            kind: 0x71,
+            args: vec![1],
+            class: "Ljava/lang/System;".into(),
+            name: "getenv".into(),
+            params: vec![string.clone()],
+            ret: string.clone(),
+        });
+        ops.push(Op::MoveResultObj(1));
+        append_str(ops, 1);
+        append_const(ops, " ");
+    };
     // Integer.toString(param_reg) -> StringBuilder
     let append_int = |ops: &mut Vec<Op>, reg: u8, hex: bool| {
         ops.push(Op::Invoke {
@@ -601,14 +617,18 @@ fn canvas_stub_class() -> ClassSpec {
     // fill(I)V: param at v3 (regs 4, ins 1)
     let mut fill_ops = Vec::new();
     sb_init(&mut fill_ops);
-    append_const(&mut fill_ops, "ALRCANVAS fill 0x");
+    append_const(&mut fill_ops, "ALRCANVAS ");
+    append_token(&mut fill_ops);
+    append_const(&mut fill_ops, "fill 0x");
     append_int(&mut fill_ops, 3, true);
     finish(&mut fill_ops);
 
     // rect(IIIII)V: params at v3..v7 (regs 8, ins 5)
     let mut rect_ops = Vec::new();
     sb_init(&mut rect_ops);
-    append_const(&mut rect_ops, "ALRCANVAS rect ");
+    append_const(&mut rect_ops, "ALRCANVAS ");
+    append_token(&mut rect_ops);
+    append_const(&mut rect_ops, "rect ");
     for (i, reg) in [3u8, 4, 5, 6].iter().enumerate() {
         if i > 0 {
             append_const(&mut rect_ops, " ");
@@ -622,7 +642,9 @@ fn canvas_stub_class() -> ClassSpec {
     // text(String;III)V: params at v3(str), v4(x), v5(y), v6(color) (regs 7, ins 4)
     let mut text_ops = Vec::new();
     sb_init(&mut text_ops);
-    append_const(&mut text_ops, "ALRCANVAS text ");
+    append_const(&mut text_ops, "ALRCANVAS ");
+    append_token(&mut text_ops);
+    append_const(&mut text_ops, "text ");
     append_int(&mut text_ops, 4, false);
     append_const(&mut text_ops, " ");
     append_int(&mut text_ops, 5, false);
@@ -682,6 +704,15 @@ fn notify_clip_stub_classes() -> Vec<ClassSpec> {
         ops.push(Op::NewInstance(0, sb.clone()));
         ops.push(Op::Invoke { kind: 0x70, args: vec![0], class: sb.clone(), name: "<init>".into(), params: vec![], ret: void.clone() });
         ops.push(Op::ConstString(1, head.to_string()));
+        ops.push(Op::Invoke { kind: 0x6e, args: vec![0, 1], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
+        ops.push(Op::MoveResultObj(0));
+        // per-run bridge token from System.getenv("ALR_BRIDGE_TOKEN")
+        ops.push(Op::ConstString(1, "ALR_BRIDGE_TOKEN".to_string()));
+        ops.push(Op::Invoke { kind: 0x71, args: vec![1], class: "Ljava/lang/System;".into(), name: "getenv".into(), params: vec![string.clone()], ret: string.clone() });
+        ops.push(Op::MoveResultObj(1));
+        ops.push(Op::Invoke { kind: 0x6e, args: vec![0, 1], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
+        ops.push(Op::MoveResultObj(0));
+        ops.push(Op::ConstString(1, " ".to_string()));
         ops.push(Op::Invoke { kind: 0x6e, args: vec![0, 1], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
         ops.push(Op::MoveResultObj(0));
         for (i, reg) in parts.iter().enumerate() {

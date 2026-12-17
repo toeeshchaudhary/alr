@@ -1456,6 +1456,14 @@ fn dex_integ() -> Vec<u8> {
                     // clipboard bridge
                     Op::ConstString(0, "copied from Android app".into()),
                     Op::Invoke { kind: 0x71, args: vec![0], class: clip, name: "copy".into(), params: vec!["Ljava/lang/String;".into()], ret: "V".into() },
+                    // forged bridge lines (printed by the app without the host token): the
+                    // manager must reject them
+                    Op::ConstString(0, "alr".into()),
+                    Op::ConstString(1, "ALRCANVAS fill 0xff000000".into()),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1], class: "Landroid/util/Log;".into(), name: "i".into(), params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()], ret: "I".into() },
+                    Op::ConstString(0, "alr".into()),
+                    Op::ConstString(1, "ALRNOTIFY forged|forged body".into()),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1], class: "Landroid/util/Log;".into(), name: "i".into(), params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()], ret: "I".into() },
                     Op::ReturnVoid,
                 ],
             )),

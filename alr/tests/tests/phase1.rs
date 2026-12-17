@@ -74,6 +74,21 @@ fn workdir(name: &str) -> (PathBuf, PathBuf) {
     (root, xdg)
 }
 
+fn tool_in_path(name: &str) -> bool {
+    std::env::var("PATH")
+        .map(|p| p.split(':').any(|d| Path::new(d).join(name).exists()))
+        .unwrap_or(false)
+}
+
+fn grant(root: &Path, xdg: &Path, pkg: &str, perm: &str) {
+    let out = run_alr(root, xdg, &["grant", pkg, perm]);
+    assert!(
+        out.status.success(),
+        "grant {pkg} {perm} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn run_alr(root: &Path, xdg: &Path, args: &[&str]) -> Output {
     run_alr_env(root, xdg, &[], args)
 }
@@ -266,6 +281,7 @@ fn install_and_run_native_app_with_jni_bridge() {
     let (root, xdg) = workdir("run-native");
     let out = run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    grant(&root, &xdg, "com.example.nativeapp", "CAMERA");
     let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -369,7 +385,9 @@ fn permissions_and_doctor() {
     assert!(out.status.success());
     let v = json_of(&out);
     assert!(v["checks"].as_array().unwrap().iter().any(|c| c["name"] == "host-arch"));
-    assert_eq!(v["capabilities"]["native-cross-isa-dbt"], "no (Phase 4; translation candidates not integrated)");
+    assert!(v["capabilities"]["native-cross-isa-dbt"].as_str().unwrap().contains("qemu-aarch64"));
+    assert!(v["capabilities"]["art-integration"].as_str().unwrap().starts_with("yes"));
+    assert!(v["capabilities"]["wayland-presentation"].as_str().unwrap().starts_with("yes"));
     assert!(v["host_arch"] == "x86_64" || v["host_arch"] == "aarch64");
 }
 
@@ -459,8 +477,10 @@ fn engine_art_runs_apk_activity_lifecycle_and_jni() {
     assert_eq!(report["engine"], "art");
     assert!(report["runtime"].as_str().unwrap().contains("dalvikvm64"));
 
-    // Native APK: real Bionic linker loads the APK's .so and the JNI method runs
+    // Native APK: real Bionic linker loads the APK's .so (per-app lib dir) and the JNI method
+    // runs, all inside the ART sandbox.
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
+    grant(&root, &xdg, "com.example.nativeapp", "CAMERA");
     let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "art"]);
     assert!(out.status.success(), "art native run failed: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -472,6 +492,23 @@ fn engine_art_runs_apk_activity_lifecycle_and_jni() {
     .unwrap();
     assert_eq!(report["engine"], "art");
     assert_eq!(report["native_libs"][0], "libnativeapp.so");
+    // ART engine runs sandboxed (namespaces, per-app UID, pid 1, seccomp, loopback net)
+    let iso = &report["isolation"];
+    assert_eq!(iso["sandboxed"], true, "isolation: {iso}");
+    assert_eq!(iso["pid_inside"], "1");
+    assert_eq!(iso["hostname"], "alr-sandbox");
+    assert_eq!(iso["net_interfaces"], "lo");
+    assert_eq!(iso["seccomp_filter"], true);
+    let uid = iso["uid_inside"].as_str().unwrap();
+    assert!(uid.parse::<u32>().unwrap() >= 10000, "per-app uid: {uid}");
+    // per-app native library dir: the shared system/lib64 must stay clean
+    let sysroot = std::env::var("ALR_ANDROID_SYSROOT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default())
+    });
+    assert!(
+        !Path::new(&sysroot).join("system/lib64/libnativeapp.so").exists(),
+        "ART run must not write app libraries into the shared system/lib64"
+    );
 
     // Unknown engine is rejected, no silent fallback
     let out = run_alr(&root, &xdg, &["run", "com.example.hello", "--engine", "wasm"]);
@@ -629,6 +666,13 @@ fn arm64_only_apk_runs_on_x86_via_qemu_dbt() {
         .unwrap();
         assert_eq!(rep["dbt"], "qemu-aarch64");
         assert_eq!(rep["native_libs"][0], "libarm64native.so");
+        assert_eq!(rep["isolation"]["sandboxed"], true, "isolation: {}", rep["isolation"]);
+        assert_eq!(rep["isolation"]["net_interfaces"], "lo");
+        assert_eq!(rep["isolation"]["pid_inside"], "1");
+        assert!(
+            !Path::new(&arm_sysroot).join("system/lib64/libarm64native.so").exists(),
+            "ARM64 ART run must not write app libraries into the shared system/lib64"
+        );
     } else {
         eprintln!("skipping translated-JNI assertion: arm64-native.apk not generated (run scripts/fetch-arm64-cross.sh)");
     }
@@ -675,10 +719,11 @@ fn canvas_app_draws_its_own_frame_in_window() {
     let v = json_of(&out);
     assert_eq!(v["engine"], "art");
     assert_eq!(v["canvas_ops"], 4, "report: {v}");
+    assert_eq!(v["bridge"]["rejected_lines"], 0);
     let output = v["output"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n");
-    assert!(output.contains("ALRCANVAS fill 0xff101418"), "output: {output}");
-    assert!(output.contains("ALRCANVAS rect 40 150 440 230 0xffff4d00"), "output: {output}");
-    assert!(output.contains("ALRCANVAS text 60 80 0xffffffff HELLO FROM ANDROID CANVAS"), "output: {output}");
+    assert!(output.contains(" fill 0xff101418"), "output: {output}");
+    assert!(output.contains(" rect 40 150 440 230 0xffff4d00"), "output: {output}");
+    assert!(output.contains(" text 60 80 0xffffffff HELLO FROM ANDROID CANVAS"), "output: {output}");
     assert!(output.contains("alr: displayed com.example.canvas.MainActivity"), "output: {output}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("window presented com.example.canvas"), "stderr: {stderr}");
@@ -694,43 +739,58 @@ fn integration_app_bridges_notifications_and_clipboard() {
     }
     let (root, xdg) = workdir("integ");
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-integ.apk")]).status.success());
+    // POST_NOTIFICATIONS is a sensitive permission: default enforcement requires a grant
+    let out = run_alr(&root, &xdg, &["run", "com.example.integ", "--engine", "art"]);
+    assert!(!out.status.success(), "un-granted notification permission must block by default");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("POST_NOTIFICATIONS"));
+    grant(&root, &xdg, "com.example.integ", "POST_NOTIFICATIONS");
     let out = run_alr(&root, &xdg, &["run", "com.example.integ", "--engine", "art", "--json"]);
     assert!(out.status.success(), "integ run failed: {}", String::from_utf8_lossy(&out.stderr));
     let v = json_of(&out);
     assert_eq!(v["canvas_ops"], 3);
+    // bridge lines are token-checked: the fixture prints 2 forged lines without the token
+    assert_eq!(v["bridge"]["token_checked"], true);
+    assert_eq!(v["bridge"]["rejected_lines"], 2);
     let notifs = v["notifications"].as_array().unwrap();
     assert_eq!(notifs.len(), 1);
     assert_eq!(notifs[0]["title"], "ALR Integration");
     assert_eq!(notifs[0]["body"], "Hello from the Android app");
-    assert!(notifs[0]["delivered"].is_boolean());
+    if tool_in_path("notify-send") {
+        assert_eq!(notifs[0]["delivered"], true, "notification delivery must succeed: {}", notifs[0]);
+    }
     let clip = &v["clipboard"];
     assert_eq!(clip["text"], "copied from Android app");
-    assert!(clip["delivered"].is_boolean());
+    if tool_in_path("wl-copy") && !std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+        assert_eq!(clip["delivered"], true, "clipboard delivery must succeed");
+    }
     let output = v["output"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n");
-    assert!(output.contains("ALRNOTIFY ALR Integration|Hello from the Android app"), "output: {output}");
-    assert!(output.contains("ALRCLIP copied from Android app"), "output: {output}");
+    assert!(output.contains("ALR Integration|Hello from the Android app"), "output: {output}");
+    assert!(output.contains("ALRCLIP "), "output: {output}");
 }
 
 #[test]
 fn permissions_grant_revoke_and_enforcement() {
     let (root, xdg) = workdir("perms");
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
-    // camera is sensitive -> enforced run is denied until granted
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    // camera is sensitive -> a normal run is denied by default until granted
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("CAMERA"));
+    // explicit opt-out still works
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--no-enforce-permissions"]);
+    assert!(out.status.success(), "opt-out run failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("not granted"));
     // grant (short name accepted)
     assert!(run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "CAMERA"]).status.success());
     let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("[    granted] android.permission.CAMERA"));
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
     assert!(out.status.success(), "enforced run failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello from native JNI"));
     // revoke effective on next launch
     assert!(run_alr(&root, &xdg, &["revoke", "com.example.nativeapp", "android.permission.CAMERA"]).status.success());
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
     assert!(!out.status.success());
     // unknown permission rejected
     let out = run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "ACCESS_FINE_LOCATION"]);
@@ -746,6 +806,7 @@ fn compat_run_reports_engine_matrix() {
     }
     let (root, xdg) = workdir("compat");
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-draw.apk")]).status.success());
     let out = run_alr(&root, &xdg, &["compat", "run", "--json"]);
     assert!(out.status.success(), "compat failed: {}", String::from_utf8_lossy(&out.stderr));
     let v = json_of(&out);
@@ -753,7 +814,15 @@ fn compat_run_reports_engine_matrix() {
     let entries = v["entries"].as_array().unwrap();
     let hello = entries.iter().find(|e| e["package"] == "com.example.hello").unwrap();
     assert_eq!(hello["engines"]["interpreter"]["status"], "working");
+    assert_eq!(hello["engines"]["interpreter"]["evidence"]["unresolved"], 0);
     assert_eq!(hello["engines"]["art"]["status"], "working");
+    assert_eq!(hello["engines"]["art"]["evidence"]["displayed"], true);
+    // Canvas stub calls are unresolved for the interpreter -> partial (not "working")
+    let draw = entries.iter().find(|e| e["package"] == "com.example.canvas").unwrap();
+    assert_eq!(draw["engines"]["interpreter"]["status"], "partial", "entry: {draw}");
+    assert!(draw["engines"]["interpreter"]["evidence"]["unresolved"].as_u64().unwrap() > 0);
+    assert_eq!(draw["engines"]["art"]["status"], "working");
+    assert_eq!(draw["engines"]["art"]["evidence"]["displayed"], true);
 }
 
 #[test]

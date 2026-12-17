@@ -252,7 +252,7 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                                 let mut samples = Vec::new();
                                 for _ in 0..iterations {
                                     let t = Instant::now();
-                                    if crate::run_in_sysroot_output(&armsr, &cmd).is_ok() {
+                                    if crate::run_dalvik(&armsr, "bench-arm64", &cmd, &[], &[], None).is_ok() {
                                         samples.push(t.elapsed().as_secs_f64() * 1000.0);
                                     }
                                 }
@@ -262,7 +262,7 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                                         workload: "ARM64 dalvikvm64 + HelloMain.dex under qemu-aarch64-static".into(),
                                         unit: "ms/process".into(),
                                         result: stats(samples),
-                                        notes: "whole-process DBT (ARM64 ART translated); compare with x86_64 art-startup".into(),
+                                        notes: "whole-process DBT (ARM64 ART translated, sandboxed); compare with x86_64 art-startup".into(),
                                     });
                                 }
                             }
@@ -293,7 +293,7 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                     let mut err = None;
                     for _ in 0..iterations {
                         let t = Instant::now();
-                        match crate::run_in_sysroot_output(sr, &cmd) {
+                        match crate::run_dalvik(sr, "bench-art", &cmd, &[], &[], None) {
                             Ok(_) => samples.push(t.elapsed().as_secs_f64() * 1000.0),
                             Err(e) => {
                                 err = Some(e);
@@ -304,23 +304,22 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                     if err.is_none() && !samples.is_empty() {
                         benches.push(BenchEntry {
                             name: "art-startup".into(),
-                            workload: "dalvikvm64 -cp HelloMain.dex Hello (Android 16 ART boot + DEX verify + execute + exit)".into(),
+                            workload: "dalvikvm64 -cp HelloMain.dex Hello (Android 16 ART boot + DEX verify + execute + exit, sandboxed)".into(),
                             unit: "ms/process".into(),
                             result: stats(samples),
-                            notes: "no boot image in emulator sysroot -> interpreter/JIT startup path; includes sysroot runner setup".into(),
+                            notes: "no boot image in emulator sysroot -> interpreter/JIT startup; includes sandbox namespaces/chroot/seccomp setup".into(),
                         });
                     } else if let Some(e) = err {
                         notes.push(format!("art-startup skipped: {e}"));
                     }
-                    // JNI variant
+                    // JNI variant: per-app library dir (never shared system/lib64)
                     let jni_dex = find_first(&[PathBuf::from("../demo/fixtures/HelloJni.dex"), PathBuf::from("demo/fixtures/HelloJni.dex"), PathBuf::from("../../demo/fixtures/HelloJni.dex")]);
                     let jni_lib = find_first(&[PathBuf::from("../demo/fixtures/jni/libhello.so"), PathBuf::from("demo/fixtures/jni/libhello.so"), PathBuf::from("../../demo/fixtures/jni/libhello.so")]);
                     if let (Some(jd), Some(jl)) = (jni_dex, jni_lib) {
-                        let ldir = sr.join("system/lib64");
-                        let _ = fs::create_dir_all(&ldir);
-                        let _ = fs::copy(&jl, ldir.join("libhello.so"));
                         let jn = jd.file_name().unwrap().to_string_lossy().to_string();
                         fs::copy(&jd, run_dir.join(&jn)).map_err(|e| e.to_string())?;
+                        let lib_bytes = fs::read(&jl).map_err(|e| e.to_string())?;
+                        let libs = vec![("libhello.so".to_string(), lib_bytes)];
                         let cmd = vec![
                             "/apex/com.android.art/bin/dalvikvm64".to_string(),
                             "-cp".to_string(),
@@ -331,7 +330,7 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                         let mut err = None;
                         for _ in 0..iterations {
                             let t = Instant::now();
-                            match crate::run_in_sysroot_output(sr, &cmd) {
+                            match crate::run_dalvik(sr, "bench-art-jni", &cmd, &libs, &[], None) {
                                 Ok(_) => samples.push(t.elapsed().as_secs_f64() * 1000.0),
                                 Err(e) => {
                                     err = Some(e);
@@ -342,10 +341,10 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                         if err.is_none() && !samples.is_empty() {
                             benches.push(BenchEntry {
                                 name: "art-jni-startup".into(),
-                                workload: "dalvikvm64 + System.loadLibrary (Bionic linker) + JNI native method".into(),
+                                workload: "dalvikvm64 + System.loadLibrary (Bionic linker) + JNI native method (sandboxed, per-app lib dir)".into(),
                                 unit: "ms/process".into(),
                                 result: stats(samples),
-                                notes: "real ART + real Bionic linker loading a freestanding JNI .so".into(),
+                                notes: "real ART + real Bionic linker loading a freestanding JNI .so from /data/alr-run/<key>/lib".into(),
                             });
                         } else if let Some(e) = err {
                             notes.push(format!("art-jni-startup skipped: {e}"));

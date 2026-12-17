@@ -31,6 +31,7 @@ const PR_SET_NO_NEW_PRIVS: c_int = 38;
 const PR_CAP_AMBIENT: c_int = 47;
 const PR_CAP_AMBIENT_RAISE: c_ulong = 2;
 const CAP_SYS_ADMIN: u32 = 21;
+const CAP_SYS_CHROOT: u32 = 18;
 const SYS_CAPSET: c_long = 126; // x86_64
 const SYS_CAPSET_AARCH64: c_long = 91;
 const PR_SET_SECCOMP: c_int = 22;
@@ -189,11 +190,15 @@ pub unsafe fn sandbox_setup_uid(app_uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Grant CAP_SYS_ADMIN as an ambient capability so it survives execve with a non-zero UID.
-unsafe fn enable_ambient_sys_admin() -> Result<(), String> {
-    let bit = 1u32 << CAP_SYS_ADMIN;
+/// Grant a set of capabilities (all < 32) as ambient capabilities so they survive
+/// execve with a non-zero UID (mount + chroot for the sandboxed ART sysroot runner).
+unsafe fn enable_ambient_caps(caps: &[u32]) -> Result<(), String> {
+    let mut mask = 0u32;
+    for c in caps {
+        mask |= 1u32 << *c;
+    }
     let mut data = [
-        CapData { effective: bit, permitted: bit, inheritable: bit },
+        CapData { effective: mask, permitted: mask, inheritable: mask },
         CapData::default(),
     ];
     let header = CapHeader { version: 0x2008_0522, pid: 0 };
@@ -207,10 +212,16 @@ unsafe fn enable_ambient_sys_admin() -> Result<(), String> {
         return Err(format!("capset: {}", last_err()));
     }
     let _ = prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
-    if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_SYS_ADMIN as c_ulong, 0, 0) != 0 {
-        return Err(format!("prctl(PR_CAP_AMBIENT_RAISE): {}", last_err()));
+    for c in caps {
+        if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, *c as c_ulong, 0, 0) != 0 {
+            return Err(format!("prctl(PR_CAP_AMBIENT_RAISE {c}): {}", last_err()));
+        }
     }
     Ok(())
+}
+
+unsafe fn enable_ambient_sys_admin() -> Result<(), String> {
+    enable_ambient_caps(&[CAP_SYS_ADMIN, CAP_SYS_CHROOT])
 }
 
 /// Deterministic per-app UID inside the sandbox namespace (>= 10000).
@@ -455,6 +466,92 @@ pub fn apply_limits_and_seccomp() -> SandboxLimits {
         out.denied_syscalls = n;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed sysroot runner helpers (ART engine + qemu)
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn chroot(path: *const c_char) -> c_int;
+    fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+}
+const LOCK_EX: c_int = 2;
+
+/// Make the current process a process-group leader (so `alr stop` can kill the whole
+/// sandboxed ART process tree with kill(-pid)).
+pub fn become_process_group_leader() {
+    unsafe {
+        let _ = setpgid(0, 0);
+    }
+}
+
+/// chroot(2) into `sysroot` (requires ambient CAP_SYS_CHROOT).
+pub fn chroot_into(sysroot: &Path) -> Result<(), String> {
+    let c = CString::new(sysroot.to_string_lossy().as_bytes()).map_err(|_| "bad chroot path")?;
+    unsafe {
+        if chroot(c.as_ptr()) != 0 {
+            return Err(format!("chroot {}: {}", sysroot.display(), last_err()));
+        }
+    }
+    std::env::set_current_dir("/").map_err(|e| format!("chdir /: {e}"))
+}
+
+/// Mount the runtime filesystems inside the sysroot before chroot: fresh /proc for the
+/// sandbox PID namespace, /dev/{null,zero,urandom,random} bind mounts, tmpfs /tmp.
+pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
+    let proc_target = sysroot.join("proc");
+    let _ = std::fs::create_dir_all(&proc_target);
+    let ctarget = CString::new(proc_target.to_string_lossy().as_bytes()).unwrap();
+    let fstype = CString::new("proc").unwrap();
+    unsafe {
+        if mount(fstype.as_ptr(), ctarget.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) != 0 {
+            return Err(format!("mount proc: {}", last_err()));
+        }
+    }
+    let _ = std::fs::create_dir_all(sysroot.join("dev"));
+    for d in ["null", "zero", "urandom", "random"] {
+        let target = sysroot.join("dev").join(d);
+        if !target.exists() {
+            let _ = std::fs::write(&target, b"");
+        }
+        let src = CString::new(format!("/dev/{d}")).unwrap();
+        let dst = CString::new(target.to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            if mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0 {
+                return Err(format!("bind /dev/{d}: {}", last_err()));
+            }
+        }
+    }
+    let tmp = sysroot.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    let ctmp = CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
+    let tmpfs = CString::new("tmpfs").unwrap();
+    unsafe {
+        if mount(tmpfs.as_ptr(), ctmp.as_ptr(), tmpfs.as_ptr(), 0, std::ptr::null()) != 0 {
+            return Err(format!("mount tmpfs /tmp: {}", last_err()));
+        }
+    }
+    Ok(())
+}
+
+/// Advisory exclusive lock file (flock LOCK_EX) around shared-sysroot mutations (linker
+/// config per-run search paths, ART staging). Hold the returned File for the lock.
+pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open lock {}: {e}", path.display()))?;
+    unsafe {
+        if flock(f.as_raw_fd(), LOCK_EX) != 0 {
+            return Err(format!("flock {}: {}", path.display(), last_err()));
+        }
+    }
+    Ok(f)
 }
 
 // ---------------------------------------------------------------------------

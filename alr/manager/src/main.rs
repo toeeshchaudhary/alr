@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PHASE: &str = "Phase 1 (native foundation)";
+const PHASE: &str = "Phases 0–5 slices (desktop alpha)";
 const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
 
 extern "C" {
@@ -353,23 +353,23 @@ fn cmd_doctor(json: bool) -> Result<(), String> {
 
     let mut capabilities = BTreeMap::new();
     capabilities.insert("package-parsing".into(), "yes (AXML, ARSC, ZIP, DEX, ELF)".into());
-    capabilities.insert("signature-v2-v3".into(), "yes (RSA PKCS#1 v1.5 SHA-256/512); ECDSA/PSS pending".into());
+    capabilities.insert("signature-v2-v3".into(), "yes — RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256/P-384 (v1 PKCS#7 pending)".into());
     capabilities.insert("dex-execution".into(), "yes — Phase 1 interpreter (subset, see docs/phase1-report.md)".into());
     capabilities.insert("native-same-isa".into(), "yes — host dlopen + minimal JNIEnv + JNI_OnLoad".into());
-    capabilities.insert("native-cross-isa-dbt".into(), "no (Phase 4; translation candidates not integrated)".into());
+    capabilities.insert("native-cross-isa-dbt".into(), "yes — qemu-aarch64 DBT when the qemu/arm64-sysroot cache is present (ALR_DISABLE_DBT=1 disables)".into());
     capabilities.insert("bionic-spike".into(), "yes — `alr bionic` runs Android 16 linker64/libc binaries from the extracted sysroot on the host kernel (no translation)".into());
     capabilities.insert("art-spike".into(), "yes — `alr art` runs a standalone DEX on the real Android 16 ART (dalvikvm64) from the sysroot".into());
-    capabilities.insert("art-integration".into(), "partial — real ART runs standalone DEX; integrating it behind `alr run` (Activity/framework boot) is the remaining Phase 1 item".into());
+    capabilities.insert("art-integration".into(), "yes — `alr run --engine art` executes APK Activities on real Android 16 ART, sandboxed".into());
     capabilities.insert(
         "process-sandbox".into(),
-        "partial — user/mount/net/ipc/uts namespaces via `alr run --isolate`; seccomp and per-app UID pending".into(),
+        "yes — interpreter `--isolate` and ART engine (always sandboxed): user/mount/net/ipc/uts/pid namespaces, per-app UID, seccomp deny-list, rlimits, cgroup v2 caps when delegated, per-app native lib dirs".into(),
     );
     capabilities.insert(
         "binder-device".into(),
         "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
     );
-    capabilities.insert("binder-service-plane".into(), "no — servicemanager/system_server come in Phase 2".into());
-    capabilities.insert("wayland-presentation".into(), "no — Phase 2".into());
+    capabilities.insert("binder-service-plane".into(), "partial — binderfs device + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
+    capabilities.insert("wayland-presentation".into(), "yes — `alr window` / `alr run --window` xdg-shell toplevel with keyboard input and Canvas draw bridge".into());
 
     let report = DoctorReport {
         alr_version: env!("CARGO_PKG_VERSION").into(),
@@ -803,8 +803,10 @@ fn is_sensitive_permission(perm: &str) -> bool {
 
 fn save_record(root: &Path, rec: &AppRecord) -> Result<(), String> {
     let p = app_dir(root, &rec.package).join("app.json");
-    fs::write(&p, serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("write {}: {e}", p.display()))
+    let tmp = app_dir(root, &rec.package).join("app.json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &p).map_err(|e| format!("commit {}: {e}", p.display()))
 }
 
 fn cmd_permissions(package: &str) -> Result<(), String> {
@@ -945,11 +947,34 @@ fn tool_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Parse `ALRCANVAS ...` lines emitted by the alr.Canvas DEX framework stub into draw ops.
-fn parse_canvas_ops(lines: &[String]) -> Vec<window::DrawOp> {
+/// Per-run bridge token: stub draw/notification/clipboard lines carry it (read from
+/// ALR_BRIDGE_TOKEN via System.getenv), so arbitrary app stdout lines are rejected.
+fn bridge_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let c = CTR.fetch_add(1, Ordering::SeqCst) as u128;
+    let v = n ^ ((std::process::id() as u128) << 64) ^ (c << 32);
+    format!("{v:x}")
+}
+
+/// Parse `ALRCANVAS <token> ...` lines emitted by the alr.Canvas stub. Returns (ops, rejected).
+fn parse_canvas_ops(lines: &[String], token: &str) -> (Vec<window::DrawOp>, usize) {
     let mut ops = Vec::new();
+    let mut rejected = 0usize;
     for l in lines {
         let Some(rest) = l.strip_prefix("ALRCANVAS ") else { continue };
+        let Some((tok, rest)) = rest.split_once(' ') else {
+            rejected += 1;
+            continue;
+        };
+        if tok != token {
+            rejected += 1;
+            continue;
+        }
         let mut parts = rest.splitn(6, ' ');
         let kind = parts.next().unwrap_or("");
         match kind {
@@ -983,7 +1008,7 @@ fn parse_canvas_ops(lines: &[String]) -> Vec<window::DrawOp> {
             _ => {}
         }
     }
-    ops
+    (ops, rejected)
 }
 
 fn open_app_window(rec: &AppRecord, seconds: f32, json: bool, draw_ops: Vec<window::DrawOp>) -> Result<(), String> {
@@ -1018,7 +1043,22 @@ fn cmd_stop(package: &str) -> Result<(), String> {
     let txt = fs::read_to_string(&pidfile)
         .map_err(|_| format!("{package} is not running (no run.pid)"))?;
     let pid: i32 = txt.trim().parse().map_err(|_| "corrupt run.pid")?;
-    let rc = unsafe { kill(pid, 15) };
+    // Verify the pid still belongs to an alr process (guards against stale pid reuse).
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default();
+    if !cmdline.contains("alr") {
+        let _ = fs::remove_file(&pidfile);
+        return Err(format!(
+            "{package} is not running (stale pid {pid} removed; cmdline: {})",
+            cmdline.trim()
+        ));
+    }
+    // Sandboxed ART runs are process-group leaders: signal the whole tree first.
+    let mut rc = unsafe { kill(-pid, 15) };
+    if rc != 0 {
+        rc = unsafe { kill(pid, 15) };
+    }
     let _ = fs::remove_file(&pidfile);
     if rc != 0 {
         let err = std::io::Error::last_os_error();
@@ -1032,24 +1072,17 @@ fn cmd_stop(package: &str) -> Result<(), String> {
 }
 
 fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32, enforce_perms: bool) -> Result<(), String> {
-    if isolate && std::env::var("ALR_SANDBOX_WORKER").is_err() {
-        if run_window {
-            return Err("--window cannot be combined with --isolate yet".into());
-        }
-        if enforce_perms {
-            let rec = load_record(&alr_root(), package)?;
-            check_permissions_enforced(&rec)?;
-        }
-        return spawn_isolated_worker(package, json, engine);
-    }
+    let is_worker = std::env::var("ALR_SANDBOX_WORKER").is_ok();
     let root = alr_root();
     let rec = load_record(&root, package)?;
     if enforce_perms {
         check_permissions_enforced(&rec)?;
     }
     let dir = app_dir(&root, package);
-    let is_worker = std::env::var("ALR_SANDBOX_WORKER").is_ok();
-    let _pid_guard = if is_worker { None } else { Some(PidFile::create(&dir, std::process::id())?) };
+
+    // Engine ART: always executed through the sandboxed sysroot runner (namespaces, per-app
+    // UID, seccomp, rlimits, cgroup, per-app library dir). `--isolate` is therefore satisfied
+    // for ART runs; there is no separate unsandboxed ART path.
     if engine == "art" && !is_worker {
         let logs_dir = dir.join("logs");
         let ops = run_engine_art(package, &rec, &dir, &logs_dir, json)?;
@@ -1061,13 +1094,19 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: b
     if engine != "interpreter" && engine != "art" {
         return Err(format!("unknown engine {engine} (supported: interpreter, art)"));
     }
-    if engine == "art" && std::env::var("ALR_SANDBOX_WORKER").is_ok() {
-        return Err("engine art is not combined with --isolate yet (run without --isolate)".into());
+    if isolate && !is_worker {
+        if run_window {
+            return Err("--window cannot be combined with --isolate for the interpreter engine (use --engine art or run without --window)".into());
+        }
+        return spawn_isolated_worker(package, json, engine);
     }
+    // interpreter engine: non-worker (or isolated worker) execution. ART workers are
+    // unreachable because the art branch above handles them.
     let activity = rec
         .activity
         .clone()
         .ok_or_else(|| format!("{} has no launchable activity (declares no activity with MAIN/LAUNCHER intent filter)", package))?;
+    let _pid_guard = PidFile::create(&dir, std::process::id())?;
 
     // Collect DEX files from base + splits
     let mut dex_files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1342,13 +1381,8 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         cp_parts.push(format!("/data/alr-run/{package}/app-{i}.dex"));
     }
 
-    // Native libraries must be visible to the ART classloader namespace search path
-    // (/system/lib64 is in the generated ld.config.txt default namespace).
-    let libdir = sysroot_path.join("system/lib64");
-    fs::create_dir_all(&libdir).map_err(|e| e.to_string())?;
-    for (name, bytes) in &native_libs {
-        fs::write(libdir.join(name), bytes).map_err(|e| format!("write lib {name}: {e}"))?;
-    }
+    // Native libraries are staged per-app by run_dalvik into /data/alr-run/<pkg>/lib and
+    // exposed through a per-run linker search path (never the shared system/lib64).
 
     fs::create_dir_all(logs_dir).map_err(|e| e.to_string())?;
     let log_path = logs_dir.join("latest.log");
@@ -1376,7 +1410,34 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         cp_parts.join(":"),
         "AlrLauncher".to_string(),
     ];
-    let (stdout, stderr) = run_in_sysroot_output(&sysroot_path, &cmd)?;
+    let pid_path = dir.join("run.pid");
+    let token = bridge_token();
+    let bridge_env = [("ALR_BRIDGE_TOKEN", token.as_str())];
+    let (stdout, stderr, isolation) = run_dalvik(
+        &sysroot_path,
+        package,
+        &cmd,
+        &native_libs,
+        &bridge_env,
+        Some(&pid_path),
+    )?;
+    let iso_get = |k: &str| isolation.get(k).map(|v| v.to_string()).unwrap_or_default();
+    host.log(
+        'I',
+        "Sandbox",
+        &format!(
+            "art isolation: sandboxed={} uid={} pid={} hostname={} net={} seccomp={} ({}) rlimit_nofile={} cgroup={}",
+            iso_get("sandboxed"),
+            iso_get("uid_inside"),
+            iso_get("pid_inside"),
+            iso_get("hostname").trim_matches('"'),
+            iso_get("net_interfaces").trim_matches('"'),
+            iso_get("seccomp_filter"),
+            iso_get("seccomp_denied_syscalls"),
+            iso_get("rlimit_nofile"),
+            iso_get("cgroup").trim_matches('"'),
+        ),
+    );
     let mut output_lines: Vec<String> = Vec::new();
     for line in stdout.lines() {
         let l = line.trim_end();
@@ -1388,22 +1449,44 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         }
         output_lines.push(l.to_string());
     }
-    let draw_ops = parse_canvas_ops(&output_lines);
-    // Desktop notification + clipboard bridges (alr.Notify / alr.Clip stubs).
+    let (draw_ops, mut rejected_bridge) = parse_canvas_ops(&output_lines, &token);
+    // Desktop notification + clipboard bridges (alr.Notify / alr.Clip stubs, token-checked).
     let mut notices: Vec<(String, String)> = Vec::new();
     let mut clipboard: Option<String> = None;
     for l in &output_lines {
         if let Some(rest) = l.strip_prefix("ALRNOTIFY ") {
-            if let Some((t, b)) = rest.split_once('|') {
-                notices.push((t.to_string(), b.to_string()));
+            match rest.split_once(' ') {
+                Some((tok, payload)) if tok == token => {
+                    if let Some((t, b)) = payload.split_once('|') {
+                        notices.push((t.to_string(), b.to_string()));
+                    } else {
+                        rejected_bridge += 1;
+                    }
+                }
+                _ => rejected_bridge += 1,
             }
         } else if let Some(rest) = l.strip_prefix("ALRCLIP ") {
-            clipboard = Some(rest.to_string());
+            match rest.split_once(' ') {
+                Some((tok, text)) if tok == token => clipboard = Some(text.to_string()),
+                _ => rejected_bridge += 1,
+            }
         }
     }
+    // Notification permission gate (POST_NOTIFICATIONS when declared by the package).
+    let declares_post_notifications = rec
+        .permissions
+        .iter()
+        .any(|p| p.rsplit('.').next() == Some("POST_NOTIFICATIONS"));
+    let has_post_notifications = rec
+        .granted_permissions
+        .iter()
+        .any(|p| p.rsplit('.').next() == Some("POST_NOTIFICATIONS"));
+    let notify_permitted = !declares_post_notifications || has_post_notifications;
     let mut delivered_notices = Vec::new();
     for (title, body) in &notices {
-        let ok = if tool_exists("notify-send") {
+        let ok = if !notify_permitted {
+            false
+        } else if tool_exists("notify-send") {
             std::process::Command::new("notify-send")
                 .args(["--app-name=ALR", "--expire-time=3000", title, body])
                 .status()
@@ -1412,8 +1495,20 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         } else {
             false
         };
-        host.log('I', "Bridge", &format!("notification \"{title}\": {body} (delivered={ok})"));
-        delivered_notices.push(serde_json::json!({"title": title, "body": body, "delivered": ok}));
+        let reason = if !notify_permitted {
+            Some("POST_NOTIFICATIONS not granted")
+        } else if !tool_exists("notify-send") {
+            Some("notify-send not found")
+        } else if !ok {
+            Some("notify-send failed")
+        } else {
+            None
+        };
+        host.log('I', "Bridge", &format!("notification \"{title}\": {body} (delivered={ok}{})", reason.map(|r| format!(", reason={r}")).unwrap_or_default()));
+        delivered_notices.push(serde_json::json!({"title": title, "body": body, "delivered": ok, "reason": reason}));
+    }
+    if rejected_bridge > 0 {
+        host.log('W', "Bridge", &format!("rejected {rejected_bridge} forged/malformed bridge line(s) (token mismatch)"));
     }
     let mut clipboard_delivered = false;
     if let Some(text) = &clipboard {
@@ -1463,6 +1558,8 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         "canvas_ops": draw_ops.len(),
         "notifications": delivered_notices,
         "clipboard": clipboard.as_ref().map(|t| serde_json::json!({"text": t, "delivered": clipboard_delivered})),
+        "isolation": isolation,
+        "bridge": {"token_checked": true, "rejected_lines": rejected_bridge},
         "status": "ok",
     });
     fs::write(
@@ -1526,12 +1623,10 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn sandboxed worker: {e}"))?;
-    let pidfile = PidFile::create(&app_dir(&alr_root(), package), child.id())?;
     if let Some(cg) = &cgroup {
         sys::cgroup_add_pid(cg, child.id());
     }
     let status = child.wait().map_err(|e| format!("wait sandboxed worker: {e}"))?;
-    drop(pidfile);
     if let Some(cg) = &cgroup {
         sys::cgroup_cleanup(cg);
     }
@@ -1553,17 +1648,56 @@ fn cmd_compat_run(out: Option<&str>, json: bool) -> Result<(), String> {
                 .args(["run", &rec.package, "--engine", engine, "--json"])
                 .output()
                 .map_err(|e| format!("spawn compat run: {e}"))?;
-            let ok = outcmd.status.success();
-            let detail = if ok {
-                serde_json::Value::Null
+            let exit_ok = outcmd.status.success();
+            let stderr_s = String::from_utf8_lossy(&outcmd.stderr).trim().to_string();
+            let permission_denied = stderr_s.contains("permission denied");
+            let parsed: Option<serde_json::Value> = serde_json::from_slice(&outcmd.stdout).ok();
+            let mut unresolved_n: u64 = 0;
+            let mut displayed = false;
+            let status: &str;
+            let mut detail = serde_json::Value::Null;
+            if !exit_ok {
+                status = if permission_denied { "blocked" } else { "failed" };
+                let line = stderr_s.lines().last().unwrap_or("").chars().take(200).collect::<String>();
+                detail = serde_json::Value::String(if line.is_empty() { "non-zero exit".into() } else { line });
+            } else if let Some(v) = &parsed {
+                if engine == "interpreter" {
+                    unresolved_n = v["unresolved"].as_array().map(|a| a.len() as u64).unwrap_or(0);
+                    if unresolved_n == 0 {
+                        status = "working";
+                    } else {
+                        status = "partial";
+                        detail = serde_json::Value::String(format!("{unresolved_n} unresolved stub call(s)"));
+                    }
+                } else {
+                    displayed = v["output"]
+                        .as_array()
+                        .map(|a| a.iter().any(|s| s.as_str().unwrap_or("").contains("alr: displayed ")))
+                        .unwrap_or(false);
+                    if displayed && v["status"].as_str() == Some("ok") {
+                        status = "working";
+                    } else {
+                        status = "partial";
+                        detail = serde_json::Value::String("activity not reported displayed".into());
+                    }
+                }
             } else {
-                let se = String::from_utf8_lossy(&outcmd.stderr).trim().to_string();
-                let line = se.lines().last().unwrap_or("").chars().take(200).collect::<String>();
-                serde_json::Value::String(line)
-            };
+                status = "partial";
+                detail = serde_json::Value::String("run report not parseable".into());
+            }
             engines.insert(
                 engine.to_string(),
-                serde_json::json!({"status": if ok { "working" } else { "failed" }, "detail": detail}),
+                serde_json::json!({
+                    "status": status,
+                    "detail": detail,
+                    "evidence": {
+                        "exit_ok": exit_ok,
+                        "report_parsed": parsed.is_some(),
+                        "unresolved": unresolved_n,
+                        "displayed": displayed,
+                        "permission_denied": permission_denied,
+                    }
+                }),
             );
         }
         entries.push(serde_json::json!({
@@ -1924,13 +2058,7 @@ fn lib_search_path(sysroot: &Path) -> String {
 /// Write a linker configuration for the extracted Android sysroot if it is missing.
 /// Bionic's libnativeloader requires per-APEX exported namespaces during ART startup;
 /// this reproduces the relevant subset of what linkerconfig generates on-device.
-fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
-    let dir = sysroot.join("linkerconfig");
-    let cfg = dir.join("ld.config.txt");
-    if cfg.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("linkerconfig: {e}"))?;
+fn render_linker_config(sysroot: &Path, extra_search: Option<&str>) -> String {
     let mut apexes: Vec<String> = Vec::new();
     if let Ok(rd) = fs::read_dir(sysroot.join("apex")) {
         for e in rd.flatten() {
@@ -1957,6 +2085,9 @@ fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
                 if i == 0 { "=" } else { "+=" }
             ));
         }
+        if let Some(extra) = extra_search {
+            out.push_str(&format!("namespace.default.search.paths += {extra}\n"));
+        }
         for (i, d) in permitted.iter().enumerate() {
             out.push_str(&format!(
                 "namespace.default.permitted.paths {} {d}\n",
@@ -1982,8 +2113,26 @@ fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
         }
         out.push('\n');
     }
-    fs::write(&cfg, out).map_err(|e| format!("write ld.config.txt: {e}"))?;
+    out
+}
+
+fn write_linker_config(sysroot: &Path, extra_search: Option<&str>) -> Result<(), String> {
+    let dir = sysroot.join("linkerconfig");
+    fs::create_dir_all(&dir).map_err(|e| format!("linkerconfig: {e}"))?;
+    let cfg = dir.join("ld.config.txt");
+    let tmp = dir.join("ld.config.txt.tmp");
+    fs::write(&tmp, render_linker_config(sysroot, extra_search))
+        .map_err(|e| format!("write ld.config: {e}"))?;
+    fs::rename(&tmp, &cfg).map_err(|e| format!("install ld.config: {e}"))?;
     Ok(())
+}
+
+fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
+    let cfg = sysroot.join("linkerconfig/ld.config.txt");
+    if cfg.exists() {
+        return Ok(());
+    }
+    write_linker_config(sysroot, None)
 }
 
 /// Run a Bionic ELF binary (or ART) from the extracted Android sysroot inside a
@@ -2176,6 +2325,219 @@ exit $?
     Ok((stdout, stderr))
 }
 
+
+// ---------------------------------------------------------------------------
+// Sandboxed ART / sysroot runner: per-app native library dir + isolated execution
+// ---------------------------------------------------------------------------
+
+/// Spawned with pre_exec `sandbox_setup_uid(app_uid)`; it is in the new user/mount/net/
+/// ipc/uts namespaces but still the parent PID namespace. It forks the `__sysroot-exec`
+/// child (which becomes PID 1 of the sandbox PID namespace) and waits for it.
+fn cmd_sysroot_init(raw: &[String]) -> Result<(), String> {
+    if raw.len() < 3 {
+        return Err("__sysroot-init: expected <sysroot> <uid> <program> [args...]".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = std::process::Command::new(exe);
+    c.arg("__sysroot-exec").arg(&raw[0]).arg("--");
+    for a in &raw[2..] {
+        c.arg(a);
+    }
+    let st = c.status().map_err(|e| format!("spawn __sysroot-exec: {e}"))?;
+    std::process::exit(st.code().unwrap_or(1));
+}
+
+/// Runs as PID 1 inside the sandbox PID namespace: mounts fresh /proc + tmpfs /tmp +
+/// /dev binds inside the sysroot, chroots, applies rlimits + seccomp deny-list, reports
+/// `ALRISOLATION {...}` on stdout, then execs the ART target (dalvikvm64 or qemu).
+fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
+    if raw.len() < 3 || raw[1] != "--" {
+        return Err("__sysroot-exec: expected <sysroot> -- <program> [args...]".into());
+    }
+    let sysroot = PathBuf::from(&raw[0]);
+    let prog = raw[2].clone();
+    let rest: Vec<String> = raw[3..].to_vec();
+    let mut libpath = lib_search_path(&sysroot);
+    if let Ok(extra) = std::env::var("ALR_EXTRA_LIB_DIR") {
+        if !extra.is_empty() {
+            libpath = format!("{extra}:{libpath}");
+        }
+    }
+    let art = "/apex/com.android.art";
+    let boot = format!(
+        "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
+    );
+    sys::mount_sysroot_runtime(&sysroot)?;
+    sys::chroot_into(&sysroot)?;
+    let limits = sys::apply_limits_and_seccomp();
+    let ev = sys::sandbox_evidence();
+    let get = |k: &str| {
+        ev.iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let iso = serde_json::json!({
+        "sandboxed": true,
+        "uid_inside": get("uid_inside"),
+        "pid_inside": get("pid_inside"),
+        "hostname": get("hostname"),
+        "net_interfaces": get("net_interfaces"),
+        "home_masked": get("home_masked"),
+        "seccomp_filter": limits.seccomp_filter,
+        "seccomp_denied_syscalls": limits.denied_syscalls,
+        "rlimit_nofile": limits.rlimit_nofile,
+        "rlimit_nproc": limits.rlimit_nproc,
+        "cgroup": std::env::var("ALR_CGROUP").unwrap_or_else(|_| "none".into()),
+    });
+    println!("ALRISOLATION {}", iso);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+
+    let mut c = std::process::Command::new(&prog);
+    c.args(&rest);
+    c.env("LD_LIBRARY_PATH", &libpath)
+        .env("DEX2OATBOOTCLASSPATH", &boot)
+        .env(
+            "BOOTCLASSPATH",
+            format!("{boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar"),
+        )
+        .env("ANDROID_ROOT", "/system")
+        .env("ANDROID_DATA", "/data")
+        .env("ANDROID_ART_ROOT", "/apex/com.android.art")
+        .env("ANDROID_I18N_ROOT", "/apex/com.android.i18n")
+        .env("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata")
+        .env("ANDROID_CONSCRYPT_ROOT", "/apex/com.android.conscrypt")
+        .env("PATH", "/system/bin:/system/xbin");
+    let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
+    if !st.success() {
+        let code = st.code().unwrap_or(1);
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Run an ART (dalvikvm64) command in the sandbox:
+///   - per-app native libraries staged in `/data/alr-run/<key>/lib` (never the shared
+///     `system/lib64`), exposed to the ART linker namespace through a per-run
+///     `ld.config.txt` search-path entry written under an exclusive lock on the sysroot;
+///   - user/mount/net/ipc/uts/PID namespaces with per-app UID, fresh /proc + /tmp,
+///     chroot into the sysroot, rlimits + seccomp deny-list, cgroup caps when delegated,
+///     process-group leader (so `alr stop` kills the whole translated ART tree).
+/// Returns (stdout without the isolation line, stderr, isolation json).
+pub(crate) fn run_dalvik(
+    sysroot: &Path,
+    key: &str,
+    cmd: &[String],
+    libs: &[(String, Vec<u8>)],
+    extra_env: &[(&str, &str)],
+    pid_file: Option<&Path>,
+) -> Result<(String, String, serde_json::Value), String> {
+    use std::os::unix::process::CommandExt;
+    if !sysroot.join("system/bin").is_dir() {
+        return Err(format!(
+            "sysroot {} does not look like an extracted Android system image (missing system/bin)",
+            sysroot.display()
+        ));
+    }
+    let qemu = qemu_for_sysroot(sysroot);
+    ensure_linker_config(sysroot)?;
+    let lock = sys::lock_file(&sysroot.join(".alr-art.lock"))?;
+    let extra = format!("/data/alr-run/{key}/lib");
+    let libdir = sysroot.join(format!("data/alr-run/{key}/lib"));
+    if libdir.exists() {
+        let _ = fs::remove_dir_all(&libdir);
+    }
+    fs::create_dir_all(&libdir).map_err(|e| format!("create {}: {e}", libdir.display()))?;
+    for (name, bytes) in libs {
+        fs::write(libdir.join(name), bytes).map_err(|e| format!("stage lib {name}: {e}"))?;
+    }
+    write_linker_config(sysroot, Some(&extra))?;
+
+    let mut full_cmd: Vec<String> = Vec::with_capacity(cmd.len() + 1);
+    if let Some(q) = &qemu {
+        full_cmd.push(q.clone());
+    }
+    full_cmd.extend(cmd.iter().cloned());
+    if full_cmd.is_empty() {
+        return Err("empty ART command".into());
+    }
+    let uid = sys::app_uid_for(key);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cgroup = sys::cgroup_prepare(key);
+    let mut c = std::process::Command::new(&exe);
+    c.arg("__sysroot-init")
+        .arg(sysroot)
+        .arg(uid.to_string());
+    for a in &full_cmd {
+        c.arg(a);
+    }
+    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    c.env("ALR_EXTRA_LIB_DIR", &extra);
+    for (k, v) in extra_env {
+        c.env(k, v);
+    }
+    if let Some(cg) = &cgroup {
+        c.env("ALR_CGROUP", cg.path.display().to_string());
+        c.env(
+            "ALR_CGROUP_LIMITS",
+            format!("memory.max={},pids.max={}", cg.memory_max, cg.pids_max),
+        );
+    }
+    unsafe {
+        c.pre_exec(move || {
+            sys::sandbox_setup_uid(uid)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            sys::become_process_group_leader();
+            Ok(())
+        });
+    }
+    let child = c.spawn().map_err(|e| format!("spawn __sysroot-init: {e}"))?;
+    let child_pid = child.id();
+    if let Some(pf) = pid_file {
+        let _ = fs::write(pf, format!("{child_pid}\n"));
+    }
+    if let Some(cg) = &cgroup {
+        sys::cgroup_add_pid(cg, child_pid);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("wait __sysroot-init: {e}"))?;
+    if let Some(pf) = pid_file {
+        let _ = fs::remove_file(pf);
+    }
+    if let Some(cg) = &cgroup {
+        sys::cgroup_cleanup(cg);
+    }
+    // restore the shared base config and drop the per-run library directory
+    if std::env::var("ALR_KEEP_ART_DEBUG").is_err() {
+        let _ = write_linker_config(sysroot, None);
+        let _ = fs::remove_dir_all(&libdir);
+    }
+    drop(lock);
+
+    let stdout_raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut isolation = serde_json::Value::Null;
+    let mut stdout = String::new();
+    for line in stdout_raw.lines() {
+        if let Some(rest) = line.strip_prefix("ALRISOLATION ") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
+                isolation = v;
+            }
+        } else {
+            stdout.push_str(line);
+            stdout.push('\n');
+        }
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "command exited with {}{}",
+            out.status,
+            if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) }
+        ));
+    }
+    Ok((stdout, stderr, isolation))
+}
+
 /// `alr bionic --sysroot DIR <program> [args...]`
 fn cmd_bionic(args: &[String], json: bool) -> Result<(), String> {
     let (sysroot, rest) = sysroot_default(args);
@@ -2219,7 +2581,7 @@ fn cmd_bionic(args: &[String], json: bool) -> Result<(), String> {
 /// `alr art --sysroot DIR <dex> <MainClass> [args...]` — run a standalone DEX on the real
 /// Android 16 ART runtime (dalvikvm64) from the extracted sysroot.
 fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
-    // --lib <path> installs a JNI .so into the sysroot before running (for System.loadLibrary).
+    // --lib <path> stages a JNI .so in the per-run library dir (never shared system/lib64).
     let (sysroot, rest_all) = sysroot_default(args);
     let mut libs: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
@@ -2245,11 +2607,12 @@ fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
     let extra = &rest[2..];
     let sysroot_path = PathBuf::from(&sysroot);
     ensure_linker_config(&sysroot_path)?;
-    let run_dir = sysroot_path.join("data/alr-run");
+    let run_dir = sysroot_path.join("data/alr-run/art-cli");
+    let _ = fs::remove_dir_all(&run_dir);
     fs::create_dir_all(&run_dir).map_err(|e| format!("create {}: {e}", run_dir.display()))?;
     let name = dex.file_name().and_then(|n| n.to_str()).unwrap_or("app.dex").to_string();
-    let dest = run_dir.join(&name);
-    fs::copy(&dex, &dest).map_err(|e| format!("copy dex: {e}"))?;
+    fs::copy(&dex, run_dir.join(&name)).map_err(|e| format!("copy dex: {e}"))?;
+    let mut lib_bytes: Vec<(String, Vec<u8>)> = Vec::new();
     for l in &libs {
         let lp = PathBuf::from(l);
         let lname = lp
@@ -2257,30 +2620,33 @@ fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .ok_or("bad --lib name")?
             .to_string();
-        let destdir = sysroot_path.join("system/lib64");
-        fs::create_dir_all(&destdir).map_err(|e| e.to_string())?;
-        fs::copy(&lp, destdir.join(&lname)).map_err(|e| format!("copy lib {l}: {e}"))?;
+        let bytes = fs::read(&lp).map_err(|e| format!("read lib {l}: {e}"))?;
+        lib_bytes.push((lname, bytes));
     }
     let mut cmd = vec![
         "/apex/com.android.art/bin/dalvikvm64".to_string(),
         "-cp".to_string(),
-        format!("/data/alr-run/{name}"),
+        format!("/data/alr-run/art-cli/{name}"),
         main_class.clone(),
     ];
     cmd.extend(extra.iter().cloned());
     let started = std::time::Instant::now();
-    run_in_sysroot(&sysroot_path, &cmd)?;
+    let (stdout, _stderr, isolation) = run_dalvik(&sysroot_path, "art-cli", &cmd, &lib_bytes, &[], None)?;
     if json {
+        let out_lines: Vec<String> = stdout.lines().map(|s| s.to_string()).filter(|l| !l.is_empty()).collect();
         print_json(&serde_json::json!({
             "mode": "art",
             "sysroot": sysroot,
             "dex": dex.display().to_string(),
             "main_class": main_class,
             "runtime": "/apex/com.android.art/bin/dalvikvm64",
+            "output": out_lines,
+            "isolation": isolation,
             "exit": "ok",
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
     } else {
+        print!("{stdout}");
         eprintln!("alr art: dalvikvm64 finished ok in {} ms (real ART from Android 16 system image)", started.elapsed().as_millis());
         Ok(())
     }
@@ -2433,7 +2799,7 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--enforce-permissions] [--json]
+       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--no-enforce-permissions] [--json]
                                           start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
                                           --isolate uses namespaces/seccomp; --window presents an xdg-shell window)
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
@@ -2465,6 +2831,15 @@ fn main() {
         std::process::exit(2);
     }
     let command = args[0].as_str();
+    if command == "__sysroot-init" || command == "__sysroot-exec" {
+        let raw: Vec<String> = args[1..].to_vec();
+        let res = if command == "__sysroot-init" { cmd_sysroot_init(&raw) } else { cmd_sysroot_exec(&raw) };
+        if let Err(e) = res {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if command == "bionic" || command == "art" {
         let positional_or_flags: Vec<String> = args[1..]
             .iter()
@@ -2562,7 +2937,7 @@ fn main() {
     let mut isolate = false;
     let mut engine = "interpreter".to_string();
     let mut run_window = false;
-    let mut enforce_perms = false;
+    let mut enforce_perms = true;
     let mut window_seconds = 2.0f32;
     let mut log_lines = 20usize;
     let mut positional: Vec<String> = Vec::new();
@@ -2578,6 +2953,7 @@ fn main() {
             }
             "--window" => run_window = true,
             "--enforce-permissions" => enforce_perms = true,
+            "--no-enforce-permissions" => enforce_perms = false,
             "--seconds" => {
                 i += 1;
                 window_seconds = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);

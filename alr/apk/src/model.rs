@@ -184,6 +184,27 @@ fn translation_backends_enabled() -> Vec<Backend> {
     v
 }
 
+/// Validate an Android package name used as a filesystem path component by the registry.
+pub fn is_valid_package_name(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 255 {
+        return false;
+    }
+    for seg in pkg.split('.') {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let first = chars.next().unwrap();
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        if !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+    }
+    true
+}
+
 fn normalize_component_name(package: &str, name: &str) -> String {
     if let Some(rest) = name.strip_prefix('.') {
         format!("{package}{rest}")
@@ -217,6 +238,9 @@ fn parse_manifest(
     let package = root
         .attr_str("package")
         .ok_or("manifest: missing package attribute")?;
+    if !is_valid_package_name(&package) {
+        return Err(format!("manifest: invalid package name {package:?}"));
+    }
     let version_code = root.attr_i32("versionCode").map(|v| v as i64).unwrap_or(0);
     let version_name = root.attr_str("versionName");
     let split = root.attr_str("split");
@@ -535,5 +559,23 @@ pub struct Backend {
 impl Backend {
     pub fn supports(&self, abi: &str, host_arch: &str) -> bool {
         self.guest_abi == abi && self.host_arch == host_arch
+    }
+}
+
+#[cfg(test)]
+mod pkg_tests {
+    use super::*;
+
+    #[test]
+    fn validates_package_names() {
+        assert!(is_valid_package_name("com.example.hello"));
+        assert!(is_valid_package_name("a"));
+        assert!(is_valid_package_name("com.example.arm64_native"));
+        assert!(!is_valid_package_name(""));
+        assert!(!is_valid_package_name("../../escape"));
+        assert!(!is_valid_package_name("com/example"));
+        assert!(!is_valid_package_name("com..example"));
+        assert!(!is_valid_package_name("com.1example"));
+        assert!(!is_valid_package_name("com.example-app"));
     }
 }

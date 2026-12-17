@@ -15,3 +15,5 @@ compile_commands.json
 /demo/.work/
 /demo/fixtures/
 dist/
+/docs/
+/platform/
