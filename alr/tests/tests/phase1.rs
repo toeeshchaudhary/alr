@@ -612,6 +612,27 @@ fn arm64_only_apk_runs_on_x86_via_qemu_dbt() {
     assert_eq!(report["engine"], "art");
     assert_eq!(report["dbt"], "qemu-aarch64");
 
+    // ARM64-only APK with a real cross-compiled ARM64 JNI .so: System.loadLibrary -> ARM64
+    // Bionic linker -> JNI native method, all translated by qemu
+    let arm_native_apk = fixture("arm64-native.apk");
+    if Path::new(&arm_native_apk).exists() {
+        let out = run_alr(&root, &xdg, &["install", &arm_native_apk]);
+        assert!(out.status.success(), "arm64-native install failed: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run_alr(&root, &xdg, &["run", "com.example.arm64native", "--engine", "art"]);
+        assert!(out.status.success(), "arm64-native dbt run failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("hello from native JNI"), "stdout: {stdout}");
+        assert!(stdout.contains("alr: displayed com.example.arm64native.MainActivity"), "stdout: {stdout}");
+        let rep: Value = serde_json::from_slice(
+            &std::fs::read(root.join("apps/com.example.arm64native/logs/last-run.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep["dbt"], "qemu-aarch64");
+        assert_eq!(rep["native_libs"][0], "libarm64native.so");
+    } else {
+        eprintln!("skipping translated-JNI assertion: arm64-native.apk not generated (run scripts/fetch-arm64-cross.sh)");
+    }
+
     // direct ARM64 Bionic binary under qemu
     let out = run_alr(&root, &xdg, &["bionic", "--sysroot", &arm_sysroot, "/system/bin/toybox", "echo", "arm64-dbt-ok"]);
     assert!(out.status.success(), "bionic arm64 failed: {}", String::from_utf8_lossy(&out.stderr));

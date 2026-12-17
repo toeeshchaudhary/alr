@@ -1186,7 +1186,6 @@ fn build_manifest(
 // ---------------------------------------------------------------------------
 
 const HELLO_C: &str = r#"
-#include <stddef.h>
 typedef struct JNIEnv_ { void** functions; } JNIEnv_;
 typedef struct JavaVM_ { void** functions; } JavaVM_;
 
@@ -1355,6 +1354,32 @@ fn dex_canvas() -> Vec<u8> {
         source_file: Some("MainActivity.java".into()),
         methods,
     }])
+}
+
+/// Cross-compile a freestanding AArch64 JNI library with the cached clang wrapper
+/// (`scripts/fetch-arm64-cross.sh`). Returns None when no cross compiler is available.
+fn compile_native_arm64(dir: &Path, class_sym: &str, out_name: &str) -> Option<Vec<u8>> {
+    let cc = std::env::var("ALR_ARM64_CC").ok().filter(|p| Path::new(p).exists()).unwrap_or_else(|| {
+        format!("{}/.cache/alr/qemu/cross/arm64-clang", std::env::var("HOME").unwrap_or_default())
+    });
+    if !Path::new(&cc).exists() {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let src = dir.join(format!("{class_sym}.arm64.c"));
+    let obj = dir.join(out_name);
+    std::fs::write(&src, HELLO_C.replace("@@CLASS@@", class_sym)).ok()?;
+    let status = Command::new(&cc)
+        .args(["-shared", "-fPIC", "-O2", "-fno-stack-protector", "-Wl,-soname,libhello.so", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .status()
+        .ok()?;
+    if !status.success() {
+        eprintln!("alr-fixtures: warning: arm64 cross compile failed for {out_name}");
+        return None;
+    }
+    std::fs::read(&obj).ok()
 }
 
 fn dex_hello(pkg_class: &str) -> Vec<u8> {
@@ -1566,7 +1591,8 @@ fn main() {
         ("hello-dex.apk", "DEX-only app com.example.hello (label @string/app_name -> Hello DEX)"),
         ("hello-draw.apk", "Canvas app com.example.canvas (alr.Canvas draw-command Surface bridge)"),
         ("hello-native.apk", "DEX + x86_64 native lib + synthetic arm64 lib (com.example.nativeapp)"),
-        ("arm64-only.apk", "ARM64-only native APK (com.example.armonly) — requires DBT on x86_64"),
+        ("arm64-only.apk", "ARM64-only APK (com.example.armonly, DEX Activity + synthetic arm64 lib)"),
+        ("arm64-native.apk", "ARM64-only APK with real cross-compiled arm64 JNI .so (needs arm64 cross clang)"),
         ("split-base.apk", "base APK of split set com.example.splitapp (no native libs)"),
         ("split_config.x86_64.apk", "split config split for x86_64 of com.example.splitapp"),
         ("hello-dex-v2.apk", "com.example.hello versionCode 2 (update fixture, same signer)"),
@@ -1697,6 +1723,31 @@ fn run(out: &Path) -> Result<(), String> {
             &signer,
         )?;
         write_file(out, "arm64-only.apk", &apk)?;
+    }
+
+    // --- arm64-native.apk: ARM64-only APK with a real translated JNI .so (needs cross clang)
+    if let Some(so) = compile_native_arm64(&native_dir, "com_example_arm64native_MainActivity", "libarm64native.so") {
+        let manifest = build_manifest(
+            "com.example.arm64native",
+            1,
+            "1.0",
+            0x7f01_0000u32,
+            &[],
+            "com.example.arm64native.MainActivity",
+            None,
+        );
+        let arsc = build_arsc("com.example.arm64native", "ARM64 Native");
+        let dex = dex_native("com/example/arm64native/MainActivity", "arm64native");
+        let apk = apk_with_entries(
+            vec![
+                ("AndroidManifest.xml".into(), manifest),
+                ("resources.arsc".into(), arsc),
+                ("classes.dex".into(), dex),
+                ("lib/arm64-v8a/libarm64native.so".into(), so),
+            ],
+            &signer,
+        )?;
+        write_file(out, "arm64-native.apk", &apk)?;
     }
 
     // --- split set

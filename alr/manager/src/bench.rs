@@ -210,6 +210,67 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
                 notes.push(format!("bionic-startup skipped: {e}"));
             }
 
+            // DBT entries: ARM64 Android 16 under qemu-aarch64 (Phase 4 backend).
+            if let Some(armsr) = crate::arm64_sysroot() {
+                if armsr.join("system/bin").is_dir() && crate::qemu_for_sysroot(&armsr).is_some() {
+                    let bold = vec![
+                        "/system/bin/linker64".to_string(),
+                        "/system/bin/toybox".to_string(),
+                        "true".to_string(),
+                    ];
+                    let mut samples = Vec::new();
+                    for _ in 0..iterations {
+                        let t = Instant::now();
+                        if crate::run_in_sysroot_output(&armsr, &bold).is_ok() {
+                            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    if !samples.is_empty() {
+                        benches.push(BenchEntry {
+                            name: "bionic-arm64-dbt".into(),
+                            workload: "ARM64 toybox under qemu-aarch64-static (Phase 4 DBT backend)".into(),
+                            unit: "ms/process".into(),
+                            result: stats(samples),
+                            notes: "includes sysroot runner + qemu startup".into(),
+                        });
+                    }
+                    let ddir = armsr.join("data/alr-run-bench");
+                    if fs::create_dir_all(&ddir).is_ok() {
+                        let hdex = find_first(&[
+                            PathBuf::from("../demo/fixtures/HelloMain.dex"),
+                            PathBuf::from("demo/fixtures/HelloMain.dex"),
+                            PathBuf::from("../../demo/fixtures/HelloMain.dex"),
+                        ]);
+                        if let Some(hd) = hdex {
+                            if fs::copy(&hd, ddir.join("HelloMain.dex")).is_ok() {
+                                let cmd = vec![
+                                    "/apex/com.android.art/bin/dalvikvm64".to_string(),
+                                    "-cp".to_string(),
+                                    "/data/alr-run-bench/HelloMain.dex".to_string(),
+                                    "Hello".to_string(),
+                                ];
+                                let mut samples = Vec::new();
+                                for _ in 0..iterations {
+                                    let t = Instant::now();
+                                    if crate::run_in_sysroot_output(&armsr, &cmd).is_ok() {
+                                        samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                }
+                                if !samples.is_empty() {
+                                    benches.push(BenchEntry {
+                                        name: "art-startup-arm64-dbt".into(),
+                                        workload: "ARM64 dalvikvm64 + HelloMain.dex under qemu-aarch64-static".into(),
+                                        unit: "ms/process".into(),
+                                        result: stats(samples),
+                                        notes: "whole-process DBT (ARM64 ART translated); compare with x86_64 art-startup".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // ART process start + DEX execute (+ optional JNI)
             let dex = opts
                 .dex
@@ -303,6 +364,16 @@ pub fn run(opts: &BenchOpts) -> Result<BenchReport, String> {
         notes.push("sysroot-backed benchmarks skipped: no Android sysroot (run scripts/fetch-android16-sysroot.sh)".into());
     }
 
+    if let (Some(native), Some(dbt)) = (
+        benches.iter().find(|b| b.name == "art-startup"),
+        benches.iter().find(|b| b.name == "art-startup-arm64-dbt"),
+    ) {
+        let ratio = if dbt.result.p50_ms > 0.0 { native.result.p50_ms / dbt.result.p50_ms * 100.0 } else { 0.0 };
+        notes.push(format!(
+            "translated / native art-startup p50: {:.1}% ({} ms native vs {} ms ARM64 DBT); PRD §11 translated-compute gate (>=50%) is for portable compute workloads, not process startup — suite TBD",
+            ratio, native.result.p50_ms, dbt.result.p50_ms
+        ));
+    }
     notes.push("PRD §11 targets are proposed gates; these are absolute measurements of our own paths. The matched-AOSP/Waydroid reference baseline (Phase 0 open item) is not yet run.".into());
 
     let now = std::time::SystemTime::now()
