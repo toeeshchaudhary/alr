@@ -561,6 +561,31 @@ pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
 /// Mount binderfs at `dir` and create a binder device named `dev_name` via the
 /// BINDER_CTL_ADD ioctl. Returns the device path. Must be called in a mount namespace the
 /// caller is allowed to mount in (e.g. an unprivileged user namespace).
+/// Mount binderfs devices for the three Binder domains into `<sysroot>/dev`:
+/// `/dev/binder` (servicemanager), `/dev/hwbinder` (HIDL) and `/dev/vndbinder`.
+/// Must run inside a mount namespace with CAP_SYS_ADMIN before chroot.
+pub fn mount_binder_roles(sysroot: &Path) -> Result<(), String> {
+    let devdir = sysroot.join("dev");
+    std::fs::create_dir_all(&devdir).map_err(|e| format!("mkdir {}: {e}", devdir.display()))?;
+    for (i, node) in ["binder", "hwbinder", "vndbinder"].iter().enumerate() {
+        let staging = sysroot.join(format!("dev/.alr-binderfs-{i}"));
+        let staging_s = staging.to_string_lossy().to_string();
+        let dev = mount_binderfs_and_add(&staging_s, "alr")?;
+        let target = devdir.join(node);
+        if !target.exists() {
+            std::fs::write(&target, b"").map_err(|e| format!("touch {}: {e}", target.display()))?;
+        }
+        let src = CString::new(dev.as_bytes()).map_err(|_| "bad binder device path")?;
+        let dst = CString::new(target.to_string_lossy().as_bytes()).map_err(|_| "bad binder target path")?;
+        unsafe {
+            if mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0 {
+                return Err(format!("bind {} -> /dev/{node}: {}", dev, last_err()));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn mount_binderfs_and_add(dir: &str, dev_name: &str) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
     let cdir = CString::new(dir).map_err(|_| "bad dir")?;

@@ -948,3 +948,86 @@ pub fn build_activity_launcher(activity_binary_name: &str) -> Vec<u8> {
     classes.push(launcher);
     build_dex(&classes)
 }
+
+/// Minimal DEX whose `PropInit.main` loads `libpropinit.so` (JNI_OnLoad boots the
+/// Bionic property area in `/dev/__properties__` using the generated `property_info`).
+pub fn build_propinit() -> Vec<u8> {
+    let cls = "LPropInit;".to_string();
+    let methods = vec![MethodSpec {
+        class: cls.clone(),
+        name: "main".into(),
+        params: vec!["[Ljava/lang/String;".into()],
+        ret: "V".into(),
+        access: 0x0009,
+        virtual_: false,
+        code: Some((
+            3,
+            1,
+            vec![
+                Op::ConstString(1, "propinit".into()),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![1],
+                    class: "Ljava/lang/System;".into(),
+                    name: "loadLibrary".into(),
+                    params: vec!["Ljava/lang/String;".into()],
+                    ret: "V".into(),
+                },
+                Op::ReturnVoid,
+            ],
+        )),
+    }];
+    build_dex(&[ClassSpec {
+        name: cls,
+        super_name: Some("Ljava/lang/Object;".into()),
+        access: 0x0001,
+        methods,
+    }])
+}
+
+/// Minimal DEX whose `Probe.main` loads `libandroid_runtime.so` and calls the real
+/// framework `android.util.Log.i` (requires `framework.jar` on BOOTCLASSPATH and
+/// `app_process64` so `AndroidRuntime::startReg` has registered the JNI natives).
+pub fn build_framework_probe() -> Vec<u8> {
+    let cls = "LProbe;".to_string();
+    let methods = vec![MethodSpec {
+        class: cls.clone(),
+        name: "main".into(),
+        params: vec!["[Ljava/lang/String;".into()],
+        ret: "V".into(),
+        access: 0x0009,
+        virtual_: false,
+        code: Some((
+            3,
+            1,
+            vec![
+                Op::ConstString(1, "android_runtime".into()),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![1],
+                    class: "Ljava/lang/System;".into(),
+                    name: "loadLibrary".into(),
+                    params: vec!["Ljava/lang/String;".into()],
+                    ret: "V".into(),
+                },
+                Op::ConstString(1, "ALRProbe".into()),
+                Op::ConstString(2, "real framework.jar Log.i via libandroid_runtime JNI on Android 16 ART".into()),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![1, 2],
+                    class: "Landroid/util/Log;".into(),
+                    name: "i".into(),
+                    params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()],
+                    ret: "I".into(),
+                },
+                Op::ReturnVoid,
+            ],
+        )),
+    }];
+    build_dex(&[ClassSpec {
+        name: cls,
+        super_name: Some("Ljava/lang/Object;".into()),
+        access: 0x0001,
+        methods,
+    }])
+}

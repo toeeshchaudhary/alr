@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PHASE: &str = "Phases 0–5 slices (desktop alpha)";
+const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot step 1";
 const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
 
 extern "C" {
@@ -368,7 +368,8 @@ fn cmd_doctor(json: bool) -> Result<(), String> {
         "binder-device".into(),
         "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
     );
-    capabilities.insert("binder-service-plane".into(), "partial — binderfs device + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
+    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI (captured on logd)".into());
+    capabilities.insert("binder-service-plane".into(), "partial — binderfs devices (/dev/binder,/dev/hwbinder,/dev/vndbinder) mounted per session + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
     capabilities.insert("wayland-presentation".into(), "yes — `alr window` / `alr run --window` xdg-shell toplevel with keyboard input and Canvas draw bridge".into());
 
     let report = DoctorReport {
@@ -2354,9 +2355,10 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     if raw.len() < 3 || raw[1] != "--" {
         return Err("__sysroot-exec: expected <sysroot> -- <program> [args...]".into());
     }
-    let sysroot = PathBuf::from(&raw[0]);
+    let sysroot = fs::canonicalize(PathBuf::from(&raw[0])).unwrap_or_else(|_| PathBuf::from(&raw[0]));
     let prog = raw[2].clone();
     let rest: Vec<String> = raw[3..].to_vec();
+    let framework_boot = std::env::var("ALR_FRAMEWORK").map(|v| v == "1").unwrap_or(false);
     let mut libpath = lib_search_path(&sysroot);
     if let Ok(extra) = std::env::var("ALR_EXTRA_LIB_DIR") {
         if !extra.is_empty() {
@@ -2368,6 +2370,9 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
         "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
     );
     sys::mount_sysroot_runtime(&sysroot)?;
+    if std::env::var("ALR_FRAMEWORK_BINDER").map(|v| v == "1").unwrap_or(false) {
+        sys::mount_binder_roles(&sysroot)?;
+    }
     sys::chroot_into(&sysroot)?;
     let limits = sys::apply_limits_and_seccomp();
     let ev = sys::sandbox_evidence();
@@ -2397,11 +2402,6 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     let mut c = std::process::Command::new(&prog);
     c.args(&rest);
     c.env("LD_LIBRARY_PATH", &libpath)
-        .env("DEX2OATBOOTCLASSPATH", &boot)
-        .env(
-            "BOOTCLASSPATH",
-            format!("{boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar"),
-        )
         .env("ANDROID_ROOT", "/system")
         .env("ANDROID_DATA", "/data")
         .env("ANDROID_ART_ROOT", "/apex/com.android.art")
@@ -2409,6 +2409,26 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
         .env("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata")
         .env("ANDROID_CONSCRYPT_ROOT", "/apex/com.android.conscrypt")
         .env("PATH", "/system/bin:/system/xbin");
+    if framework_boot {
+        // Use the canonical Android 16 classpath exports produced by derive_classpath.
+        let envfile = fs::read_to_string("/data/classpath.env")
+            .map_err(|e| format!("read /data/classpath.env (run `alr framework setup`): {e}"))?;
+        for line in envfile.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("export ") {
+                if let Some((k, v)) = rest.split_once(' ') {
+                    if !k.is_empty() && !v.is_empty() {
+                        c.env(k, v);
+                    }
+                }
+            }
+        }
+    } else {
+        c.env("DEX2OATBOOTCLASSPATH", &boot).env(
+            "BOOTCLASSPATH",
+            format!("{boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar"),
+        );
+    }
     let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
     if !st.success() {
         let code = st.code().unwrap_or(1);
@@ -2590,6 +2610,363 @@ fn cmd_bionic(args: &[String], json: bool) -> Result<(), String> {
         Err(e) => return Err(format!("{e}")),
     }
     if json { Ok(()) } else { result }
+}
+
+// ---------------------------------------------------------------------------
+// Framework boot (ADR docs/adr-framework-boot.md): property area + classpath + app_process
+// ---------------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// Build a stored-method ZIP (APK/JAR) around `classes.dex`. ART's class loader requires
+/// CLASSPATH entries to be ZIP archives; `app_process64` tools parse `-cp` jars.
+fn stored_jar(name: &str, data: &[u8]) -> Vec<u8> {
+    let nb = name.as_bytes();
+    let crc = crc32(data);
+    let mut out: Vec<u8> = Vec::new();
+    let mut u16le = |v: u16, o: &mut Vec<u8>| o.extend_from_slice(&v.to_le_bytes());
+    let mut u32le = |v: u32, o: &mut Vec<u8>| o.extend_from_slice(&v.to_le_bytes());
+    // local file header
+    u32le(0x0403_4b50, &mut out);
+    u16le(20, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out); // stored
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u32le(crc, &mut out);
+    u32le(data.len() as u32, &mut out);
+    u32le(data.len() as u32, &mut out);
+    u16le(nb.len() as u16, &mut out);
+    u16le(0, &mut out);
+    out.extend_from_slice(nb);
+    out.extend_from_slice(data);
+    let cd_offset = out.len() as u32;
+    // central directory entry
+    u32le(0x0201_4b50, &mut out);
+    u16le(20, &mut out);
+    u16le(20, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u32le(crc, &mut out);
+    u32le(data.len() as u32, &mut out);
+    u32le(data.len() as u32, &mut out);
+    u16le(nb.len() as u16, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u32le(0, &mut out);
+    u32le(0, &mut out);
+    out.extend_from_slice(nb);
+    let cd_size = out.len() as u32 - cd_offset;
+    // end of central directory
+    u32le(0x0605_4b50, &mut out);
+    u16le(0, &mut out);
+    u16le(0, &mut out);
+    u16le(1, &mut out);
+    u16le(1, &mut out);
+    u32le(cd_size, &mut out);
+    u32le(cd_offset, &mut out);
+    u16le(0, &mut out);
+    out
+}
+
+fn find_bootstrap_script() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ALR_BOOTSTRAP_SCRIPT") {
+        if !p.is_empty() {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    let rel = PathBuf::from("scripts/bootstrap-framework.sh");
+    if rel.is_file() {
+        return Some(rel);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..8 {
+            if let Some(dir) = cur {
+                let cand = dir.join("scripts/bootstrap-framework.sh");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn bootstrap_cache_dir() -> PathBuf {
+    if let Ok(b) = std::env::var("ALR_BOOTSTRAP_CACHE") {
+        if !b.is_empty() {
+            return PathBuf::from(b);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".cache/alr/bootstrap")
+}
+
+fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
+    let mut sub: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    for a in args {
+        if a == "--json" {
+            continue;
+        }
+        if sub.is_none() && !a.starts_with("--") {
+            sub = Some(a.clone());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let sub = sub.ok_or("usage: alr framework setup|probe [--sysroot <dir>] [--json]")?;
+    let (sysroot_s, _) = sysroot_default(&rest);
+    let sysroot_s = sysroot_s.ok_or("alr framework: pass --sysroot <android-sysroot> (or fetch one with scripts/fetch-android16-sysroot.sh)")?;
+    let sysroot = fs::canonicalize(&sysroot_s).unwrap_or_else(|_| PathBuf::from(&sysroot_s));
+    match sub.as_str() {
+        "setup" => cmd_framework_setup(&sysroot, json),
+        "probe" => cmd_framework_probe(&sysroot, json),
+        other => Err(format!("alr framework: unknown subcommand {other} (expected setup|probe)")),
+    }
+}
+
+/// `alr framework setup`: build helpers, generate property_info, create the Bionic
+/// property area (via libpropinit.so JNI_OnLoad on real ART), and run Android's own
+/// derive_classpath to materialise `/data/classpath.env` (BOOTCLASSPATH etc).
+fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
+    let script = find_bootstrap_script().ok_or(
+        "bootstrap script scripts/bootstrap-framework.sh not found (set ALR_BOOTSTRAP_SCRIPT)",
+    )?;
+    // Rebuild the generated property area from scratch so setup is deterministic: the
+    // script writes property_info, then libpropinit's __system_property_area_init()
+    // creates the per-context files and adds every build.prop entry.
+    let propdir = sysroot.join("dev/__properties__");
+    if propdir.is_dir() {
+        let _ = fs::remove_dir_all(&propdir);
+    }
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(sysroot)
+        .output()
+        .map_err(|e| format!("run bootstrap script: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "bootstrap script failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let cache = bootstrap_cache_dir();
+    let libp = cache.join("libpropinit.so");
+    let lib_bytes = fs::read(&libp).map_err(|e| format!("read {}: {e}", libp.display()))?;
+
+    let fwdir = sysroot.join("data/alr-framework");
+    fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    let dex = alr_runtime::build_propinit();
+    fs::write(fwdir.join("PropInit.dex"), &dex).map_err(|e| format!("write PropInit.dex: {e}"))?;
+
+    let started = std::time::Instant::now();
+    let cmd = vec![
+        "/apex/com.android.art/bin/dalvikvm64".to_string(),
+        "-cp".to_string(),
+        "/data/alr-framework/PropInit.dex".to_string(),
+        "PropInit".to_string(),
+    ];
+    let (stdout, stderr, iso) = run_dalvik_uid(
+        sysroot,
+        "framework-setup",
+        Some(0),
+        &cmd,
+        &[("libpropinit.so".to_string(), lib_bytes)],
+        &[],
+        None,
+    )?;
+    let _ = (stdout, stderr);
+
+    let prop_log = fs::read_to_string(sysroot.join("data/propinit.log")).unwrap_or_default();
+    let addfails: Vec<&str> = prop_log.lines().filter(|l| l.starts_with("addfail")).collect();
+    if !addfails.is_empty() {
+        return Err(format!("property bootstrap had {} add failures: {:?}", addfails.len(), addfails));
+    }
+    let prop_files = fs::read_dir(sysroot.join("dev/__properties__"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+
+    // derive_classpath writes the authoritative Android 16 BOOTCLASSPATH exports.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dc = std::process::Command::new(&exe)
+        .arg("bionic")
+        .arg("--sysroot")
+        .arg(sysroot)
+        .arg("/apex/com.android.sdkext/bin/derive_classpath")
+        .arg("/data/classpath.env")
+        .output()
+        .map_err(|e| format!("run derive_classpath: {e}"))?;
+    if !dc.status.success() {
+        return Err(format!(
+            "derive_classpath failed: {}",
+            String::from_utf8_lossy(&dc.stderr).trim()
+        ));
+    }
+    let cp_file = sysroot.join("data/classpath.env");
+    let cp_text = fs::read_to_string(&cp_file).map_err(|e| format!("read classpath.env: {e}"))?;
+    let mut exports: Vec<String> = Vec::new();
+    for line in cp_text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("export ") {
+            if let Some((k, v)) = rest.split_once(' ') {
+                exports.push(format!("{k}={} entries", v.split(':').count()));
+            }
+        }
+    }
+    if !cp_text.contains("BOOTCLASSPATH") {
+        return Err("classpath.env missing BOOTCLASSPATH".into());
+    }
+
+    if json {
+        print_json(&serde_json::json!({
+            "mode": "framework-setup",
+            "sysroot": sysroot.display().to_string(),
+            "property_info": true,
+            "property_files": prop_files,
+            "classpath_exports": exports,
+            "isolation": iso,
+            "exit": "ok",
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+    } else {
+        println!("framework setup complete in {} ms:", started.elapsed().as_millis());
+        println!("  property area: {} files in {}/dev/__properties__", prop_files, sysroot.display());
+        println!("  classpath.env: {}", exports.join(", "));
+        Ok(())
+    }
+}
+
+/// `alr framework probe`: run the real `app_process64` (RuntimeInit + framework.jar on
+/// the canonical BOOTCLASSPATH) with a probe class whose `main` calls real
+/// `android.util.Log.i`; capture the logd socket to prove the JNI path executed.
+fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
+    if !sysroot.join("dev/__properties__/property_info").is_file()
+        || !sysroot.join("data/classpath.env").is_file()
+    {
+        return Err(format!(
+            "framework bootstrap not ready for {}: run `alr framework setup --sysroot {}`",
+            sysroot.display(),
+            sysroot.display()
+        ));
+    }
+    let fwdir = sysroot.join("data/alr-framework");
+    fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    let dex = alr_runtime::build_framework_probe();
+    let jar = stored_jar("classes.dex", &dex);
+    fs::write(fwdir.join("probe.jar"), &jar).map_err(|e| format!("write probe.jar: {e}"))?;
+
+    // Capture logd writes (liblog -> /dev/socket/logdw datagram socket).
+    let sockdir = sysroot.join("dev/socket");
+    fs::create_dir_all(&sockdir).map_err(|e| format!("mkdir {}: {e}", sockdir.display()))?;
+    let sockpath = sockdir.join("logdw");
+    let _ = fs::remove_file(&sockpath);
+    let sock = std::os::unix::net::UnixDatagram::bind(&sockpath)
+        .map_err(|e| format!("bind {}: {e}", sockpath.display()))?;
+    let _ = fs::set_permissions(&sockpath, std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(100))).map_err(|e| e.to_string())?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_rx = stop.clone();
+    let reader = std::thread::spawn(move || -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut buf = [0u8; 8192];
+        while !stop_rx.load(std::sync::atomic::Ordering::Relaxed) {
+            match sock.recv(&mut buf) {
+                Ok(n) => {
+                    let txt: String = buf[..n]
+                        .iter()
+                        .map(|&b| if (32..127).contains(&b) { b as char } else { ' ' })
+                        .collect();
+                    let txt = txt.trim().to_string();
+                    if !txt.is_empty() {
+                        lines.push(txt);
+                    }
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    if kind == std::io::ErrorKind::WouldBlock || kind == std::io::ErrorKind::TimedOut {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        lines
+    });
+
+    let extra: [(&str, &str); 3] = [
+        ("ALR_FRAMEWORK", "1"),
+        ("ALR_FRAMEWORK_BINDER", "1"),
+        ("CLASSPATH", "/data/alr-framework/probe.jar"),
+    ];
+    let cmd = vec![
+        "/system/bin/linker64".to_string(),
+        "/system/bin/app_process64".to_string(),
+        "/system/bin".to_string(),
+        "Probe".to_string(),
+    ];
+    let started = std::time::Instant::now();
+    let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &[], &extra, None);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::thread::sleep(std::time::Duration::from_millis(150));
+    let logs = reader.join().unwrap_or_default();
+    let _ = fs::remove_file(&sockpath);
+    let (stdout, stderr, iso) = res.map_err(|e| {
+        format!("app_process64 probe failed: {e}; logd tail: {}", logs.join(" | "))
+    })?;
+    let probe_lines: Vec<&String> = logs
+        .iter()
+        .filter(|l| l.contains("ALRProbe") || l.contains("AndroidRuntime") || l.contains("FATAL"))
+        .collect();
+    let saw_log = logs
+        .iter()
+        .any(|l| l.contains("ALRProbe") && l.contains("real framework.jar"));
+    if !saw_log {
+        return Err(format!(
+            "framework probe did not observe ALRProbe Log.i on logd (stdout={:?}, stderr={:?}, logs={:?})",
+            stdout.trim(),
+            stderr.trim(),
+            logs
+        ));
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    if json {
+        print_json(&serde_json::json!({
+            "mode": "framework-probe",
+            "sysroot": sysroot.display().to_string(),
+            "runtime": "app_process64 + framework.jar (Android 16 BOOTCLASSPATH)",
+            "framework_log": probe_lines,
+            "logd_lines": logs.len(),
+            "isolation": iso,
+            "exit": "ok",
+            "elapsed_ms": elapsed,
+        }))
+    } else {
+        println!("framework probe OK in {elapsed} ms");
+        println!("  runtime: /system/bin/app_process64 (RuntimeInit) with canonical Android 16 BOOTCLASSPATH");
+        for l in &probe_lines {
+            println!("  logd: {l}");
+        }
+        println!("  logd datagrams captured: {}", logs.len());
+        Ok(())
+    }
 }
 
 /// `alr art --sysroot DIR <dex> <MainClass> [args...]` — run a standalone DEX on the real
@@ -2842,6 +3219,8 @@ fn usage() -> &'static str {
        audio probe [--json]               host PipeWire capability probe (Phase 3)
        bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
+       framework setup [--sysroot <dir>] [--json]   bootstrap Bionic property area + Android 16 classpath exports
+       framework probe [--sysroot <dir>] [--json]   boot app_process64/RuntimeInit + real framework.jar Log.i probe
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
                                           Phase 0 dependency inventory, profile closure, coverage
        version                            print version and phase"
@@ -2858,6 +3237,15 @@ fn main() {
         let raw: Vec<String> = args[1..].to_vec();
         let res = if command == "__sysroot-init" { cmd_sysroot_init(&raw) } else { cmd_sysroot_exec(&raw) };
         if let Err(e) = res {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "framework" {
+        let fw_args: Vec<String> = args[1..].to_vec();
+        let json = fw_args.iter().any(|a| a == "--json");
+        if let Err(e) = cmd_framework(&fw_args, json) {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }

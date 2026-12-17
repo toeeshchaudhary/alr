@@ -883,3 +883,28 @@ fn real_bionic_and_art_spikes() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn framework_probe_boots_real_framework() {
+    let sysroot = std::env::var("ALR_ANDROID_SYSROOT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default())
+    });
+    if !Path::new(&sysroot).join("system/bin").is_dir() {
+        eprintln!("skipping framework probe test: no sysroot at {sysroot}");
+        return;
+    }
+    let (root, xdg) = workdir("framework");
+
+    // Bootstrap property area + Android 16 classpath exports (idempotent).
+    let out = run_alr(&root, &xdg, &["framework", "setup", "--sysroot", &sysroot]);
+    assert!(out.status.success(), "framework setup failed: {}", String::from_utf8_lossy(&out.stderr));
+    let setup_out = String::from_utf8_lossy(&out.stdout);
+    assert!(setup_out.contains("property area"), "setup stdout: {setup_out}");
+
+    // Boot real app_process64 (RuntimeInit + framework.jar) and observe Log.i on logd.
+    let out = run_alr(&root, &xdg, &["framework", "probe", "--sysroot", &sysroot]);
+    assert!(out.status.success(), "framework probe failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("framework probe OK"), "stdout: {stdout}");
+    assert!(stdout.contains("ALRProbe real framework.jar Log.i"), "stdout: {stdout}");
+}

@@ -1,0 +1,62 @@
+typedef struct JNIEnv_ { void** functions; } JNIEnv_;
+typedef struct JavaVM_ { void** functions; } JavaVM_;
+extern int __system_property_area_init(void);
+extern int __system_property_add(const char* name, unsigned int namelen, const char* value, unsigned int valuelen);
+extern int open(const char*, int, ...);
+extern long write(int, const void*, unsigned long);
+extern int snprintf(char*, unsigned long, const char*, ...);
+extern int close(int);
+extern void* fopen(const char*, const char*);
+extern char* fgets(char*, int, void*);
+extern int fclose(void*);
+static unsigned slen(const char* s) { unsigned n = 0; while (s[n]) n++; return n; }
+static int logfd = -1;
+static void L(const char* s) { if (logfd >= 0) write(logfd, s, slen(s)); }
+static void add(const char* n, unsigned nl, const char* v, unsigned vl) {
+    int r = __system_property_add(n, nl, v, vl);
+    if (r != 0) {
+        char b[300]; int k = snprintf(b, sizeof b, "addfail %s -> %d\n", n, r); write(logfd, b, k);
+    }
+}
+static void addz(const char* n, const char* v) { add(n, slen(n), v, slen(v)); }
+static void load_props(const char* path) {
+    void* f = fopen(path, "re");
+    if (!f) { char b[200]; int k = snprintf(b, sizeof b, "no %s\n", path); write(logfd, b, k); return; }
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        unsigned len = slen(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
+        if (len == 0 || line[0] == '#') continue;
+        char* eq = 0;
+        for (unsigned i = 0; i < len; i++) if (line[i] == '=') { eq = &line[i]; break; }
+        if (!eq) continue;
+        *eq = 0;
+        char* val = eq + 1;
+        add(line, slen(line), val, slen(val));
+    }
+    fclose(f);
+}
+int JNI_OnLoad(JavaVM_* vm, void* reserved) {
+    (void)vm; (void)reserved;
+    logfd = open("/data/propinit.log", 1 | 64 | 512, 0644);
+    int rc = __system_property_area_init();
+    char b[128]; int k = snprintf(b, sizeof b, "area_init -> %d\n", rc); write(logfd, b, k);
+    // overrides / essentials first
+    addz("ro.product.cpu.abilist64", "x86_64");
+    addz("ro.product.cpu.abilist32", "x86");
+    addz("ro.product.cpu.abi", "x86_64");
+    addz("ro.product.cpu.abilist", "x86_64,x86");
+    addz("ro.zygote", "zygote64");
+    addz("ro.debuggable", "1");
+    addz("ro.secure", "0");
+    addz("ro.dalvik.vm.native.bridge", "0");
+    addz("ro.kernel.qemu", "1");
+    // everything from the image's build.prop files
+    load_props("/system/build.prop");
+    load_props("/vendor/build.prop");
+    load_props("/product/build.prop");
+    load_props("/system_ext/build.prop");
+    addz("sys.boot_completed", "1");
+    close(logfd);
+    return 0x00010006;
+}
