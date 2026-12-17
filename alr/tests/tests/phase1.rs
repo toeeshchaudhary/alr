@@ -39,7 +39,7 @@ fn fixtures_dir() -> PathBuf {
     let _guard = LOCK.lock().unwrap();
     DIR.get_or_init(|| {
         let dir = target_dir().join("test-fixtures");
-        let marker = dir.join("HelloJni.dex");
+        let marker = dir.join("hello-draw.apk");
         if !marker.exists() {
             let status = Command::new(target_dir().join("alr-fixtures"))
                 .arg(&dir)
