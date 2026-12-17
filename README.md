@@ -16,8 +16,8 @@
 **Run** — Android 16's own `linker64` and `dalvikvm64` natively on the host kernel  
 **Isolate** — user / mount / net / ipc / uts namespaces, masked `/home`, fresh `/tmp`  
 **Connect** — Linux kernel Binder via `binderfs`: probe, real transaction + FD passing + death notification  
-**Present** — per-app Wayland xdg-shell window (`alr run --window`), keyboard + resize handling  
-**Translate** — ARM64 APKs on x86-64 via QEMU DBT (ARM64 Bionic + ART under `qemu-aarch64`)
+**Present** — per-app Wayland xdg-shell window (`alr run --window`), keyboard/resize, `alr.Canvas` draw bridge into the app's own frame  
+**Translate** — ARM64 APKs on x86-64 via QEMU DBT (ARM64 Bionic + ART + JNI under `qemu-aarch64`)
 
 ```sh
 scripts/fetch-android16-sysroot.sh      # Android 16 sysroot, no SDK required
