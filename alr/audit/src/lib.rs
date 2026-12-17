@@ -144,8 +144,8 @@ fn load_rules(tsv: &str) -> Rules {
             notes: cols.get(5).unwrap_or(&"").to_string(),
         };
         let id = cols[0];
-        if let Some(prefix) = id.strip_suffix('*') {
-            rules.globs.push((prefix.to_string(), row));
+        if id.contains('*') {
+            rules.globs.push((id.to_string(), row));
         } else {
             rules.exact.insert(id.to_string(), row);
         }
@@ -153,12 +153,45 @@ fn load_rules(tsv: &str) -> Rules {
     rules
 }
 
+/// Simple wildcard match supporting `*` anywhere (e.g. `native:*-aidl-cpp.so`).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut pos = 0usize;
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            if !text.starts_with(first) {
+                return false;
+            }
+            pos = first.len();
+        }
+    }
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        if part.is_empty() {
+            continue;
+        }
+        let is_last = i == parts.len() - 1;
+        match text[pos..].find(part) {
+            Some(idx) => {
+                if is_last && idx + part.len() != text.len() - pos {
+                    return false;
+                }
+                pos += idx + part.len();
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
 impl Rules {
     fn apply(&self, node: &mut Node) {
         let row = self
             .exact
             .get(&node.id)
-            .or_else(|| self.globs.iter().find(|(p, _)| node.id.starts_with(p)).map(|(_, r)| r));
+            .or_else(|| self.globs.iter().find(|(p, _)| wildcard_match(p, &node.id)).map(|(_, r)| r));
         if let Some(r) = row {
             node.disposition = r.disposition.clone();
             node.profile = r.profile.clone();
@@ -938,6 +971,19 @@ interface IDemo {
         assert_eq!(c.missing_dependencies, vec!["native:libmissing.so".to_string()]);
         assert_eq!(c.total, 2);
         assert_eq!(c.classified, 2);
+    }
+
+    #[test]
+    fn wildcard_rules_match() {
+        assert!(wildcard_match("native:libmedia*.so", "native:libmedia.so"));
+        assert!(wildcard_match("native:libmedia*.so", "native:libmedia_jni_utils.so"));
+        assert!(wildcard_match("native:*-aidl-cpp.so", "native:audioflinger-aidl-cpp.so"));
+        assert!(wildcard_match("native:android.hardware.*", "native:android.hardware.common-V2-cpp.so"));
+        assert!(!wildcard_match("native:libmedia*.so", "native:libstagefright.so"));
+        let rules = load_rules(DEFAULT_CLASSIFY);
+        let mut n = Node { id: "native:audioflinger-aidl-cpp.so".into(), disposition: String::new(), ..Default::default() };
+        rules.apply(&mut n);
+        assert_eq!(n.disposition, "reuse");
     }
 
     #[test]

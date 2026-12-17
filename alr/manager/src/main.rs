@@ -3,6 +3,7 @@
 //! Commands: doctor, inspect, install, list, run, logs, permissions, uninstall, version.
 //! The CLI is the canonical v0 interface from PRD §5.
 
+mod bench;
 mod binder_ipc;
 mod sys;
 mod window;
@@ -1255,6 +1256,56 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
     Ok(())
 }
 
+fn cmd_bench(args: &[String], json: bool) -> Result<(), String> {
+    let mut opts = bench::BenchOpts { iterations: 7, dex: None, apk: None, sysroot: None };
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iterations" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    opts.iterations = v;
+                }
+            }
+            "--dex" => {
+                i += 1;
+                opts.dex = args.get(i).cloned();
+            }
+            "--apk" => {
+                i += 1;
+                opts.apk = args.get(i).cloned();
+            }
+            "--sysroot" => {
+                i += 1;
+                opts.sysroot = args.get(i).cloned();
+            }
+            "--out" => {
+                i += 1;
+                out = args.get(i).cloned();
+            }
+            other => return Err(format!("bench: unknown option {other}")),
+        }
+        i += 1;
+    }
+    let report = bench::run(&opts)?;
+    if let Some(path) = &out {
+        let p = PathBuf::from(path);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&p, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write {}: {e}", p.display()))?;
+        eprintln!("benchmark written to {}", p.display());
+    }
+    if json {
+        print_json(&report)?;
+    } else {
+        print!("{}", bench::render_human(&report));
+    }
+    Ok(())
+}
+
 fn cmd_window(args: &[String], json: bool) -> Result<(), String> {
     let mut opts = window::WindowOptions {
         title: "ALR — Android on Linux".into(),
@@ -1409,7 +1460,7 @@ fn run_binder_probe_child() -> Result<(), String> {
 // Bionic / ART spike (real Android 16 userspace on the Linux host)
 // ---------------------------------------------------------------------------
 
-fn default_sysroot() -> Option<String> {
+pub(crate) fn default_sysroot() -> Option<String> {
     if let Ok(s) = std::env::var("ALR_ANDROID_SYSROOT") {
         if !s.is_empty() {
             return Some(s);
@@ -1598,7 +1649,7 @@ exit $?
 }
 
 /// Like run_in_sysroot but captures the target's stdout/stderr.
-fn run_in_sysroot_output(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
+pub(crate) fn run_in_sysroot_output(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
     use std::os::unix::process::CommandExt;
     if !sysroot.join("system/bin").is_dir() {
         return Err(format!(
@@ -1924,8 +1975,12 @@ fn usage() -> &'static str {
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
        window [--title T] [--width W] [--height H] [--seconds N] [--json]
                                           present an ALR window as a Wayland xdg-shell toplevel
+       bench [--iterations N] [--out file.json] [--json] [--dex p] [--apk p]
+                                          benchmark harness (p50/p95 + host/AOSP provenance)
        window [--title T] [--width W] [--height H] [--seconds N] [--json]
                                           present an ALR window as a Wayland xdg-shell toplevel
+       bench [--iterations N] [--out file.json] [--json] [--dex p] [--apk p]
+                                          benchmark harness (p50/p95 + host/AOSP provenance)
        binder probe [--json]              mount binderfs in a user namespace and probe the Binder driver
        binder test [--json]               two-process Binder IPC: transaction, FD passing, death notification
        bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
@@ -1956,6 +2011,15 @@ fn main() {
             cmd_art(&positional_or_flags, json)
         };
         if let Err(e) = result {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "bench" {
+        let bench_args: Vec<String> = args[1..].iter().filter(|a| *a != "--json").cloned().collect();
+        let json = args[1..].iter().any(|a| a == "--json");
+        if let Err(e) = cmd_bench(&bench_args, json) {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }

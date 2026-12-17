@@ -1,86 +1,212 @@
 # id_or_glob	disposition	profile	host_backends	license_review	notes
 # disposition: reuse | port | bridge | replace | optional | unclassified
-native:libc.so	reuse	bionic-core		approved	Bionic libc; host-ABI boundary library
-native:libm.so	reuse	bionic-core		approved	Bionic libm
-native:libdl.so	reuse	bionic-core		approved	Bionic libdl
-native:liblog.so	reuse	bionic-core		approved	Android logging
-native:libc++.so	reuse	bionic-core		approved	libc++_shared
-native:libc++_shared.so	reuse	bionic-core		approved	libc++_shared
-native:libbase.so	reuse	bionic-core		approved	AOSP base helpers
-native:libutils.so	reuse	bionic-core		approved	AOSP utils
-native:libcutils.so	reuse	bionic-core		approved	AOSP cutils
-native:libziparchive.so	reuse	bionic-core		approved	APK/ZIP access
-native:libandroidfw.so	reuse	bionic-core		approved	Resource/APK framework
-native:libnativehelper.so	reuse	bionic-core		approved	JNI helpers
-native:libnativewindow.so	port	core-graphics	wayland,dmabuf	approved	ANativeWindow
-native:libgui.so	port	core-graphics	wayland,dmabuf	approved	SurfaceFlinger client API
-native:libui.so	reuse	core-graphics		approved	Graphics types
-native:libEGL.so	bridge	core-graphics	wayland,mesa	approved	EGL over host Mesa
-native:libGLESv2.so	bridge	core-graphics	wayland,mesa	approved	GLES2 over host Mesa
-native:libGLESv3.so	bridge	core-graphics	wayland,mesa	approved	GLES3 over host Mesa
-native:libvulkan.so	bridge	core-graphics	wayland,mesa	approved	Vulkan loader
-native:libbinder.so	reuse	core-ipc	linux-binderfs	approved	Binder IPC
-native:libbinder_ndk.so	reuse	core-ipc	linux-binderfs	approved	Binder NDK stable ABI
-native:libhidlbase.so	reuse	core-ipc	linux-binderfs	approved	HIDL base
-native:libsysutils.so	reuse	core-ipc		approved	Socket listeners
-native:libprocessgroup.so	port	core-ipc		approved	cgroup v2 port
-native:libaudioclient.so	port	core-audio	pipewire	approved	Audio client
-native:libaaudio.so	port	core-audio	pipewire	approved	AAudio
-native:libmedia.so	reuse	core-media		approved	Media framework
-native:libmediandk.so	reuse	core-media		approved	Media NDK
-native:libart.so	port	core-runtime		approved	ART runtime
-native:libartbase.so	port	core-runtime		approved	ART base
-native:libartpalette.so	port	core-runtime		approved	ART palette
-native:libdexfile.so	port	core-runtime		approved	DEX file
-native:libprofile.so	port	core-runtime		approved	ART profiles
-native:libnativebridge.so	reuse	core-runtime		approved	Native Bridge interface
-native:libnativebridge2.so	reuse	core-runtime		approved	Native Bridge interface
-native:dex2oat64	port	core-runtime		approved	ART AOT compiler
-native:dex2oat	port	core-runtime		approved	ART AOT compiler
-native:linker64	reuse	bionic-core		approved	Android dynamic linker
-native:linker	reuse	bionic-core		approved	Android dynamic linker
-native:servicemanager	reuse	core-ipc	linux-binderfs	approved	Binder service manager
-native:ld-android.so	reuse	bionic-core		approved	Android dynamic linker dependency
-native:libdl_android.so	reuse	bionic-core		approved	Android private libdl
-native:libcrypto.so	reuse	bionic-core		approved	BoringSSL (AOSP)
-native:libz.so	reuse	bionic-core		approved	zlib
-native:liblz4.so	reuse	bionic-core		approved	LZ4
-native:liblzma.so	reuse	bionic-core		approved	XZ utils
-native:libselinux.so	port	bionic-core		approved	SELinux policy translations (PRD 8.1) - do not disable enforcement
-native:libpcre2.so	reuse	bionic-core		approved	PCRE2
-native:libunwindstack.so	reuse	bionic-core		approved	Stack unwinding for crash reporting
-native:libprocinfo.so	reuse	bionic-core		approved	Process info helpers
-native:libsigchain.so	reuse	bionic-core		approved	Signal chaining for ART
-native:libnativeloader.so	reuse	core-runtime		approved	JNI native library namespace loader
-native:libpackagelistparser.so	reuse	bionic-core		approved	Package list parsing
-native:libapexsupport.so	port	core-runtime		approved	APEX support helpers
-native:libvndksupport.so	reuse	core-ipc		approved	VNDK namespace helpers
-native:libstatspull.so	reuse	core-runtime		approved	Statsd pull client
-native:libstatssocket.so	reuse	core-runtime		approved	Statsd socket
-native:heapprofd_client_api.so	optional	core-runtime		approved	Perfetto heap profiler client
-native:libincfs.so	optional	bionic-core		approved	Incremental FS (optional)
-native:libtinyxml2.so	reuse	core-ipc		approved	TinyXML2
-native:libvintf.so	port	core-ipc		approved	VINTF manifest compatibility checks
-native:libhwbinder.so	reuse	core-ipc	linux-binderfs	approved	HIDL binder transport
-native:libperfetto_c.so	optional	core-runtime		approved	Perfetto C API
-native:libpng.so	reuse	core-graphics		approved	libpng
-native:libexpat.so	reuse	core-runtime		approved	Expat XML
-native:libui.so	reuse	core-graphics		approved	Graphics types
-native:libGLESv3.so	bridge	core-graphics	wayland,mesa	approved	GLES3 over host Mesa
-native:surfaceflinger	port	core-graphics	wayland,dmabuf	approved	Compositor (per-task surface export in later phase)
-native:libhwui.so	port	core-graphics	wayland,mesa,skia	approved	Hardware UI renderer (Skia/EGL)
-native:libaudiopolicy.so	port	core-audio	pipewire	approved	Audio policy service library
-native:libaudiopolicycomponents.so	port	core-audio	pipewire	approved	Audio policy components
-native:libaudiopolicyenginedefault.so	port	core-audio	pipewire	approved	Default audio policy engine
-native:libmedia_helper.so	reuse	core-media		approved	Media helpers
-native:libaudioclient_aidl_conversion.so	reuse	core-audio		approved	Audio AIDL conversion
-native:libmediaextractorservice.so	reuse	core-media		approved	Media extractor service
-native:libmediandk_utils.so	reuse	core-media		approved	Media NDK utils
-native:libcodec2_client.so	reuse	core-media		approved	Codec2 client
-native:libstagefright_bufferqueue_helper.so	reuse	core-media		approved	BufferQueue helpers
-native:audioserver	port	core-audio	pipewire	approved	Audio server daemon
-native:android.hardware.*	reuse	core-ipc	linux-binderfs	approved	AIDL/HIDL HAL interface libraries (interface inventory; HAL backends are bridges)
-native:android.hidl.*	reuse	core-ipc	linux-binderfs	approved	HIDL runtime/base libraries
-native:libandroid	reuse	core-runtime		approved	android platform runtime library
-native:libjnigraphics.so	reuse	core-graphics		approved	Bitmap/native graphics JNI
-native:libclang_rt.*	optional	core-runtime		approved	Sanitizer runtime variants (HWASan/ASan) shipped per ABI; not needed for functional runs
+native:libc.so	reuse	bionic-core		audited: Apache-2.0	Bionic libc; host-ABI boundary library
+native:libm.so	reuse	bionic-core		audited: Apache-2.0	Bionic libm
+native:libdl.so	reuse	bionic-core		audited: Apache-2.0	Bionic libdl
+native:liblog.so	reuse	bionic-core		audited: Apache-2.0	Android logging
+native:libc++.so	reuse	bionic-core		audited: Apache-2.0	libc++_shared
+native:libc++_shared.so	reuse	bionic-core		audited: Apache-2.0	libc++_shared
+native:libbase.so	reuse	bionic-core		audited: Apache-2.0	AOSP base helpers
+native:libutils.so	reuse	bionic-core		audited: Apache-2.0	AOSP utils
+native:libcutils.so	reuse	bionic-core		audited: Apache-2.0	AOSP cutils
+native:libziparchive.so	reuse	bionic-core		audited: Apache-2.0	APK/ZIP access
+native:libandroidfw.so	reuse	bionic-core		audited: Apache-2.0	Resource/APK framework
+native:libnativehelper.so	reuse	bionic-core		audited: Apache-2.0	JNI helpers
+native:libnativewindow.so	port	core-graphics	wayland,dmabuf	audited: Apache-2.0	ANativeWindow
+native:libgui.so	port	core-graphics	wayland,dmabuf	audited: Apache-2.0	SurfaceFlinger client API
+native:libui.so	reuse	core-graphics		audited: Apache-2.0	Graphics types
+native:libEGL.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	EGL over host Mesa
+native:libGLESv2.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	GLES2 over host Mesa
+native:libGLESv3.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	GLES3 over host Mesa
+native:libvulkan.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	Vulkan loader
+native:libbinder.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	Binder IPC
+native:libbinder_ndk.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	Binder NDK stable ABI
+native:libhidlbase.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	HIDL base
+native:libsysutils.so	reuse	core-ipc		audited: Apache-2.0	Socket listeners
+native:libprocessgroup.so	port	core-ipc		audited: Apache-2.0	cgroup v2 port
+native:libaudioclient.so	port	core-audio	pipewire	audited: Apache-2.0	Audio client
+native:libaaudio.so	port	core-audio	pipewire	audited: Apache-2.0	AAudio
+native:libmedia.so	reuse	core-media		audited: Apache-2.0	Media framework
+native:libmediandk.so	reuse	core-media		audited: Apache-2.0	Media NDK
+native:libart.so	port	core-runtime		audited: Apache-2.0	ART runtime
+native:libartbase.so	port	core-runtime		audited: Apache-2.0	ART base
+native:libartpalette.so	port	core-runtime		audited: Apache-2.0	ART palette
+native:libdexfile.so	port	core-runtime		audited: Apache-2.0	DEX file
+native:libprofile.so	port	core-runtime		audited: Apache-2.0	ART profiles
+native:libnativebridge.so	reuse	core-runtime		audited: Apache-2.0	Native Bridge interface
+native:libnativebridge2.so	reuse	core-runtime		audited: Apache-2.0	Native Bridge interface
+native:dex2oat64	port	core-runtime		audited: Apache-2.0	ART AOT compiler
+native:dex2oat	port	core-runtime		audited: Apache-2.0	ART AOT compiler
+native:linker64	reuse	bionic-core		audited: Apache-2.0	Android dynamic linker
+native:linker	reuse	bionic-core		audited: Apache-2.0	Android dynamic linker
+native:servicemanager	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	Binder service manager
+native:ld-android.so	reuse	bionic-core		audited: Apache-2.0	Android dynamic linker dependency
+native:libdl_android.so	reuse	bionic-core		audited: Apache-2.0	Android private libdl
+native:libcrypto.so	reuse	bionic-core		audited: ISC (BoringSSL)	BoringSSL (AOSP)
+native:libz.so	reuse	bionic-core		audited: Zlib	zlib
+native:liblz4.so	reuse	bionic-core		audited: BSD-2-Clause	LZ4
+native:liblzma.so	reuse	bionic-core		audited: public-domain (XZ Utils)	XZ utils
+native:libselinux.so	port	bionic-core		audited: public-domain (libselinux)	SELinux policy translations (PRD 8.1) - do not disable enforcement
+native:libpcre2.so	reuse	bionic-core		audited: BSD-3-Clause	PCRE2
+native:libunwindstack.so	reuse	bionic-core		audited: Apache-2.0	Stack unwinding for crash reporting
+native:libprocinfo.so	reuse	bionic-core		audited: Apache-2.0	Process info helpers
+native:libsigchain.so	reuse	bionic-core		audited: Apache-2.0	Signal chaining for ART
+native:libnativeloader.so	reuse	core-runtime		audited: Apache-2.0	JNI native library namespace loader
+native:libpackagelistparser.so	reuse	bionic-core		audited: Apache-2.0	Package list parsing
+native:libapexsupport.so	port	core-runtime		audited: Apache-2.0	APEX support helpers
+native:libvndksupport.so	reuse	core-ipc		audited: Apache-2.0	VNDK namespace helpers
+native:libstatspull.so	reuse	core-runtime		audited: Apache-2.0	Statsd pull client
+native:libstatssocket.so	reuse	core-runtime		audited: Apache-2.0	Statsd socket
+native:heapprofd_client_api.so	optional	core-runtime		audited: Apache-2.0	Perfetto heap profiler client
+native:libincfs.so	optional	bionic-core		audited: Apache-2.0	Incremental FS (optional)
+native:libtinyxml2.so	reuse	core-ipc		audited: Zlib	TinyXML2
+native:libvintf.so	port	core-ipc		audited: Apache-2.0	VINTF manifest compatibility checks
+native:libhwbinder.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	HIDL binder transport
+native:libperfetto_c.so	optional	core-runtime		audited: Apache-2.0	Perfetto C API
+native:libpng.so	reuse	core-graphics		audited: libpng-2.0	libpng
+native:libexpat.so	reuse	core-runtime		audited: MIT	Expat XML
+native:libui.so	reuse	core-graphics		audited: Apache-2.0	Graphics types
+native:libGLESv3.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	GLES3 over host Mesa
+native:surfaceflinger	port	core-graphics	wayland,dmabuf	audited: Apache-2.0	Compositor (per-task surface export in later phase)
+native:libhwui.so	port	core-graphics	wayland,mesa,skia	audited: Apache-2.0	Hardware UI renderer (Skia/EGL)
+native:libaudiopolicy.so	port	core-audio	pipewire	audited: Apache-2.0	Audio policy service library
+native:libaudiopolicycomponents.so	port	core-audio	pipewire	audited: Apache-2.0	Audio policy components
+native:libaudiopolicyenginedefault.so	port	core-audio	pipewire	audited: Apache-2.0	Default audio policy engine
+native:libmedia_helper.so	reuse	core-media		audited: Apache-2.0	Media helpers
+native:libaudioclient_aidl_conversion.so	reuse	core-audio		audited: Apache-2.0	Audio AIDL conversion
+native:libmediaextractorservice.so	reuse	core-media		audited: Apache-2.0	Media extractor service
+native:libmediandk_utils.so	reuse	core-media		audited: Apache-2.0	Media NDK utils
+native:libcodec2_client.so	reuse	core-media		audited: Apache-2.0	Codec2 client
+native:libstagefright_bufferqueue_helper.so	reuse	core-media		audited: Apache-2.0	BufferQueue helpers
+native:audioserver	port	core-audio	pipewire	audited: Apache-2.0	Audio server daemon
+native:android.hardware.*	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL/HIDL HAL interface libraries (interface inventory; HAL backends are bridges)
+native:android.hidl.*	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	HIDL runtime/base libraries
+native:libandroid	reuse	core-runtime		audited: Apache-2.0	android platform runtime library
+native:libjnigraphics.so	reuse	core-graphics		audited: Apache-2.0	Bitmap/native graphics JNI
+native:libclang_rt.*	optional	core-runtime		audited: Apache-2.0	Sanitizer runtime variants (HWASan/ASan) shipped per ABI; not needed for functional runs
+native:*-aidl-cpp.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL generated C++ bindings
+native:*-aidl-ndk.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL generated NDK bindings
+native:*-aidl-java.so	reuse	core-ipc		audited: Apache-2.0	AIDL generated JNI glue
+native:*-aconfig-cc.so	reuse	core-runtime		audited: Apache-2.0	Aconfig flag library
+native:*-aconfig-c-lib.so	reuse	core-runtime		audited: Apache-2.0	Aconfig flag library
+native:aconfig_*	reuse	core-runtime		audited: Apache-2.0	Aconfig flag library
+native:com.android.*-aconfig-*	reuse	core-runtime		audited: Apache-2.0	Aconfig flag library
+native:server_configurable_flags.so	reuse	core-runtime		audited: Apache-2.0	Configurable flags service
+native:libSurfaceFlingerProp.so	reuse	core-graphics		audited: Apache-2.0	SurfaceFlinger properties
+native:libgraphicsenv.so	reuse	core-graphics		audited: Apache-2.0	Graphics environment
+native:libgralloctypes.so	reuse	core-graphics		audited: Apache-2.0	Gralloc metadata types
+native:libgrallocmapper.so	reuse	core-graphics		audited: Apache-2.0	Gralloc mapper
+native:libdmabufheap.so	port	core-graphics	wayland,dmabuf	audited: Apache-2.0	DMA-BUF heaps wrapper (host udmabuf/dmabuf)
+native:libion.so	bridge	core-graphics	wayland,dmabuf	audited: Apache-2.0	Legacy ION allocator shim (compat path, PRD 8.7)
+native:libsync.so	port	core-graphics	wayland,explicit-sync	audited: Apache-2.0	sync_file fences -> explicit sync
+native:libegl_flags.so	reuse	core-graphics		audited: Apache-2.0	EGL aconfig flags
+native:libGLESv1_CM.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	GLES1 over host Mesa
+native:libandroid_gles.so	bridge	core-graphics	wayland,mesa	audited: Apache-2.0	GLES JNI
+native:libgralloc4.so	reuse	core-graphics		audited: Apache-2.0	Gralloc4 helpers
+native:libgraphicscommon.so	reuse	core-graphics		audited: Apache-2.0	Graphics common
+native:libicuuc.so	reuse	core-runtime		audited: Unicode-3.0	ICU common
+native:libicui18n.so	reuse	core-runtime		audited: Unicode-3.0	ICU i18n
+native:libandroidicu.so	reuse	core-runtime		audited: Unicode-3.0	ICU JNI wrapper
+native:libnativeloader_lazy.so	reuse	core-runtime		audited: Apache-2.0	APEX lazy nativeloader shim
+native:libnativebridge_lazy.so	reuse	core-runtime		audited: Apache-2.0	APEX lazy nativebridge shim
+native:libandroid_runtime_lazy.so	reuse	core-runtime		audited: Apache-2.0	APEX lazy android_runtime shim
+native:libplatform-compat-native-api.so	reuse	core-runtime		audited: Apache-2.0	Platform compat native API
+native:libhardware.so	reuse	core-ipc		audited: Apache-2.0	Legacy hw_get_module shim
+native:libpermission.so	reuse	core-ipc		audited: Apache-2.0	Permission helpers
+native:libpowermanager.so	port	core-ipc	logind,upower	audited: Apache-2.0	Power manager client (host logind/UPower bridge)
+native:libshmemcompat.so	reuse	core-runtime		audited: Apache-2.0	Shared memory compat
+native:libshmemutil.so	reuse	core-runtime		audited: Apache-2.0	Shared memory helpers
+native:libnblog.so	reuse	core-runtime		audited: Apache-2.0	Logging helper
+native:libfmq.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	Fast Message Queue (HIDL)
+native:libprotobuf-cpp-lite.so	reuse	core-runtime		audited: BSD-3-Clause	Protobuf C++ lite
+native:libaudiofoundation.so	reuse	core-audio		audited: Apache-2.0	Audio foundation types
+native:libaudiomanager.so	reuse	core-audio		audited: Apache-2.0	Audio manager client
+native:libaudioutils.so	reuse	core-audio		audited: Apache-2.0	Audio utilities
+native:libaudio_aidl_conversion_common_cpp.so	reuse	core-audio		audited: Apache-2.0	Audio AIDL conversion
+native:libspeexresampler.so	reuse	core-audio		audited: BSD-3-Clause	Speex resampler
+native:audio_permission_aidl.so	reuse	core-audio		audited: Apache-2.0	Audio permission AIDL
+native:libcodec2.so	reuse	core-media		audited: Apache-2.0	Codec2 framework
+native:libcodec2_*.so	reuse	core-media		audited: Apache-2.0	Codec2 components/clients
+native:libstagefright*.so	reuse	core-media		audited: Apache-2.0	Stagefright media framework
+native:libmedia_*.so	reuse	core-media		audited: Apache-2.0	Media framework helpers
+native:libmedia*.so	reuse	core-media		audited: Apache-2.0	Media framework
+native:libmediadrm*.so	bridge	core-media		audited: Apache-2.0	Media DRM (no Widevine claims; explicit panics/errors)
+native:libdatasource.so	reuse	core-media		audited: Apache-2.0	Data source abstraction
+native:libcamera_client.so	port	core-media	v4l2,libcamera	audited: Apache-2.0	Camera client -> host libcamera/V4L2
+native:libcamera_metadata.so	reuse	core-media		audited: Apache-2.0	Camera metadata
+native:libmediacodec*.so	reuse	core-media		audited: Apache-2.0	MediaCodec helpers
+native:libmedia_omx*.so	reuse	core-media		audited: Apache-2.0	OMX compatibility
+native:libmediaextractor*.so	reuse	core-media		audited: Apache-2.0	Media extractor
+native:libmediadrm.so	bridge	core-media		audited: Apache-2.0	MediaDRM
+native:libmediaplayerservice.so	reuse	core-media		audited: Apache-2.0	MediaPlayerService
+native:libstagefright_foundation.so	reuse	core-media		audited: Apache-2.0	Stagefright foundation
+native:libstagefright_bufferqueue_helper*.so	reuse	core-media		audited: Apache-2.0	BufferQueue helpers
+native:libstagefright_codecbase.so	reuse	core-media		audited: Apache-2.0	Codec base
+native:libstagefright_aidl_bufferpool2.so	reuse	core-media		audited: Apache-2.0	BufferPool2 AIDL
+native:libstagefright_bufferpool@*.so	reuse	core-media		audited: Apache-2.0	BufferPool AIDL
+native:libsfplugin_ccodec*.so	reuse	core-media		audited: Apache-2.0	CCodec Codec2 plugin
+native:libmediadrmmetrics_lite.so	reuse	core-media		audited: Apache-2.0	Media DRM metrics
+native:libmedia_quality_include.so	reuse	core-media		audited: Apache-2.0	Media quality
+native:libcodec2_hal_common.so	reuse	core-media		audited: Apache-2.0	Codec2 HAL common
+native:*-aidl.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL generated bindings
+native:*-cpp.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL/HAL generated C++ bindings
+native:*-ndk.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	AIDL generated NDK bindings
+native:*-aconfig-cc-host.so	reuse	core-runtime		audited: Apache-2.0	Aconfig flag library (host)
+native:*_c_lib.so	reuse	core-runtime		audited: Apache-2.0	Aconfig C flag library
+native:libaconfig_storage_read_api_cc.so	reuse	core-runtime		audited: Apache-2.0	Aconfig storage read API
+native:libplatform-compat-native-api.so	reuse	core-runtime		audited: Apache-2.0	Platform compat native API
+native:libmedia_omx.so	reuse	core-media		audited: Apache-2.0	OMX compatibility
+native:libmedia_omx_client.so	reuse	core-media		audited: Apache-2.0	OMX client
+native:libstagefright_graphicbuffersource_aidl.so	reuse	core-media		audited: Apache-2.0	GraphicBufferSource AIDL
+native:libhidlallocatorutils.so	reuse	core-ipc		audited: Apache-2.0	HIDL allocator utils
+native:libhidlmemory.so	reuse	core-ipc		audited: Apache-2.0	HIDL memory
+native:libmemunreachable.so	reuse	core-runtime		audited: Apache-2.0	Unreachable memory detector
+native:libicu.so	reuse	core-runtime		audited: Unicode-3.0	ICU NDK
+native:libft2.so	port	core-graphics		pending	FreeType (FTL/BSD-style) - license review pending
+native:libharfbuzz_ng.so	port	core-graphics		pending	HarfBuzz (MIT) text shaping
+native:libharfbuzz_subset.so	port	core-graphics		pending	HarfBuzz subsetter (MIT)
+native:libjpeg.so	reuse	core-graphics		audited: BSD-3-Clause	libjpeg-turbo style
+native:libimage_io.so	reuse	core-graphics		pending	Image I/O helpers
+native:libdng_sdk.so	optional	core-media		pending	Adobe DNG SDK (DNG SDK license)
+native:libheif.so	optional	core-media		pending	HEIF codec (LGPL-3.0 - review pending)
+native:lib-platform-compat-native-api.so	reuse	core-runtime		audited: Apache-2.0	Platform compat native API
+native:libPlatformProperties.so	reuse	core-audio		audited: Apache-2.0	Audio platform properties
+native:libaaudio_internal.so	port	core-audio	pipewire	audited: Apache-2.0	AAudio internal (client side)
+native:libactivitymanager_aidl.so	reuse	core-ipc	linux-binderfs	audited: Apache-2.0	ActivityManager AIDL
+native:libandroid_net.so	port	core-media		audited: Apache-2.0	Android net JNI helpers
+native:libaudio_aidl_conversion_common_ndk.so	reuse	core-audio		audited: Apache-2.0	Audio AIDL conversion (NDK)
+native:libaudioflinger_datapath.so	port	core-audio	pipewire	audited: Apache-2.0	AudioFlinger datapath (server side)
+native:libaudioflinger_fastpath.so	port	core-audio	pipewire	audited: Apache-2.0	AudioFlinger fastpath
+native:libaudioflinger_timing.so	port	core-audio	pipewire	audited: Apache-2.0	AudioFlinger timing
+native:libaudioflinger_utils.so	port	core-audio	pipewire	audited: Apache-2.0	AudioFlinger utils
+native:libaudiohal.so	bridge	core-audio	pipewire,alsa	audited: Apache-2.0	Audio HAL client (host PipeWire/ALSA adapter)
+native:libaudiopermission.so	reuse	core-audio		audited: Apache-2.0	Audio permission checks
+native:libaudiopolicymanagerdefault.so	port	core-audio	pipewire	audited: Apache-2.0	Default audio policy manager
+native:libaudioprocessing.so	port	core-audio	pipewire	audited: Apache-2.0	Audio processing
+native:libaudiospdif.so	reuse	core-audio		audited: Apache-2.0	S/PDIF audio
+native:libaudiousecasevalidation.so	reuse	core-audio		audited: Apache-2.0	Audio usecase validation
+native:libdrmframework.so	bridge	core-media		audited: Apache-2.0	DRM framework (explicit errors, no Widevine claim)
+native:libdrmframeworkcommon.so	bridge	core-media		audited: Apache-2.0	DRM framework common
+native:libeffectsconfig.so	reuse	core-audio		audited: Apache-2.0	Audio effect config
+native:libhardware_legacy.so	reuse	core-ipc		audited: Apache-2.0	Legacy hardware module shim
+native:libheadtracking-binding.so	optional	core-audio		audited: Apache-2.0	Spatial audio head tracking
+native:libheadtracking.so	optional	core-audio		audited: Apache-2.0	Spatial audio head tracking
+native:libjpegdecoder.so	reuse	core-graphics		audited: Apache-2.0	JPEG decoder helper
+native:libjpegencoder.so	reuse	core-graphics		audited: Apache-2.0	JPEG encoder helper
+native:libminikin.so	reuse	core-graphics		audited: Apache-2.0	Minikin text layout
+native:libnativedisplay.so	port	core-graphics	wayland	audited: Apache-2.0	Native display manager (Wayland output bridge)
+native:libnbaio.so	reuse	core-audio		audited: Apache-2.0	Non-blocking audio I/O
+native:libnetd_client.so	bridge	core-media		audited: Apache-2.0	netd client (host networking bridge)
+native:libpdfium.so	optional	core-graphics		audited: BSD-3-Clause	PDFium PDF renderer
+native:libpiex.so	optional	core-media		audited: Apache-2.0	PIEX raw image decoder
+native:libsensor.so	port	core-media	iio	audited: Apache-2.0	Sensor HAL client (host IIO)
+native:libsensorprivacy.so	port	core-media	iio	audited: Apache-2.0	Sensor privacy
+native:libsonic.so	reuse	core-audio		audited: Apache-2.0	Sonic audio speed/pitch
+native:libsounddose.so	reuse	core-audio		audited: Apache-2.0	Sound dose measurement
+native:libstatsbootstrap.so	reuse	core-runtime		audited: Apache-2.0	Stats bootstrap
+native:libstatslog_surfaceflinger.so	reuse	core-graphics		audited: Apache-2.0	SurfaceFlinger stats logging
+native:libtimestats_atoms_proto.so	optional	core-runtime		audited: Apache-2.0	Time stats atoms
+native:libtracing_perfetto.so	optional	core-runtime		audited: Apache-2.0	Perfetto tracing
+native:libultrahdr.so	optional	core-graphics		pending	Ultra HDR library (license review pending)
+native:libvibrator.so	port	core-media	evdev	audited: Apache-2.0	Vibrator HAL client (evdev force feedback)
+native:libxml2.so	reuse	core-runtime		audited: MIT	libxml2
