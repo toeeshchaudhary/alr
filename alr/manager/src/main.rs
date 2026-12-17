@@ -1063,10 +1063,21 @@ fn cmd_logs(package: &str, lines: usize) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, json: bool) -> Result<(), String> {
-    let sysroot = default_sysroot().ok_or(
-        "engine art needs the extracted Android 16 sysroot; run scripts/fetch-android16-sysroot.sh or set ALR_ANDROID_SYSROOT (no silent fallback to the interpreter)",
-    )?;
+    // Cross-ISA (DBT): an arm64-v8a package on an x86-64 host runs ARM64 ART under qemu.
+    let cross_isa = rec.abi.as_deref() == Some("arm64-v8a") && host_arch() == "x86_64";
+    let sysroot = if cross_isa {
+        arm64_sysroot()
+            .map(|p| p.display().to_string())
+            .ok_or("engine art (arm64-v8a on x86_64) needs the ARM64 sysroot: run scripts/fetch-android16-sysroot.sh ~/.cache/alr/android16-arm64 arm64-v8a and scripts/fetch-qemu-aarch64.sh")?
+    } else {
+        default_sysroot().ok_or(
+            "engine art needs the extracted Android 16 sysroot; run scripts/fetch-android16-sysroot.sh or set ALR_ANDROID_SYSROOT (no silent fallback to the interpreter)",
+        )?
+    };
     let sysroot_path = PathBuf::from(&sysroot);
+    if cross_isa && qemu_for_sysroot(&sysroot_path).is_none() {
+        return Err("engine art (arm64-v8a on x86_64) needs qemu-aarch64-static: run scripts/fetch-qemu-aarch64.sh".into());
+    }
     ensure_linker_config(&sysroot_path)?;
     let activity = rec
         .activity
@@ -1172,6 +1183,7 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
     );
     let report = serde_json::json!({
         "engine": "art",
+        "dbt": if cross_isa { serde_json::Value::String("qemu-aarch64".into()) } else { serde_json::Value::Null },
         "runtime": "/apex/com.android.art/bin/dalvikvm64",
         "sysroot": sysroot,
         "package": rec.package,
@@ -1591,6 +1603,16 @@ fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
 /// user-namespace chroot. Bionic's linker, libc and the ART runtime execute natively on
 /// the host Linux kernel; no instruction translation is involved.
 fn run_in_sysroot(sysroot: &Path, cmd: &[String]) -> Result<(), String> {
+    if let Some(q) = qemu_for_sysroot(sysroot) {
+        let mut wrapped = Vec::with_capacity(cmd.len() + 1);
+        wrapped.push(q);
+        wrapped.extend(cmd.iter().cloned());
+        return run_in_sysroot_inner(sysroot, &wrapped);
+    }
+    run_in_sysroot_inner(sysroot, cmd)
+}
+
+fn run_in_sysroot_inner(sysroot: &Path, cmd: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if !sysroot.join("system/bin/linker64").exists() && !sysroot.join("system/bin").is_dir() {
         return Err(format!(
@@ -1648,8 +1670,65 @@ exit $?
     Ok(())
 }
 
+/// Locate the qemu-aarch64-static translator for a sysroot (ARM64 sysroot on an x86-64
+/// host = Phase 4 DBT route). Copies it into the sysroot root if found in the cache.
+fn qemu_for_sysroot(sysroot: &Path) -> Option<String> {
+    if sysroot.join("qemu-aarch64-static").exists() {
+        return Some("/qemu-aarch64-static".to_string());
+    }
+    if cfg!(target_arch = "x86_64") && (sysroot.join("apex").is_dir() || sysroot.join("system/bin").is_dir()) {
+        // ARM64 sysroot heuristic: presence of an arm64 ELF linker64, or no x86 qemu marker
+        let linker = sysroot.join("apex/com.android.runtime/bin/linker64");
+        let is_arm = fs::read(&linker)
+            .ok()
+            .map(|b| alr_apk::elf::parse(&b).map(|e| e.abi == "arm64-v8a").unwrap_or(false))
+            .unwrap_or(false);
+        if is_arm {
+            let cands = [
+                std::env::var("ALR_QEMU_AARCH64").unwrap_or_default(),
+                format!("{}/.cache/alr/qemu/qemu-aarch64-static", std::env::var("HOME").unwrap_or_default()),
+                format!("{}/.cache/alr/qemu/usr/bin/qemu-aarch64-static", std::env::var("HOME").unwrap_or_default()),
+            ];
+            for c in cands {
+                if !c.is_empty() && Path::new(&c).exists() {
+                    let dest = sysroot.join("qemu-aarch64-static");
+                    if fs::copy(&c, &dest).is_ok() {
+                        return Some("/qemu-aarch64-static".to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ARM64 sysroot path for cross-ISA (DBT) runs on an x86-64 host.
+fn arm64_sysroot() -> Option<PathBuf> {
+    if let Ok(s) = std::env::var("ALR_ANDROID_SYSROOT_ARM64") {
+        if !s.is_empty() && Path::new(&s).is_dir() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    let p = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+        .join(".cache/alr/android16-arm64/sysroot");
+    if p.join("system/bin").is_dir() {
+        return Some(p);
+    }
+    None
+}
+
 /// Like run_in_sysroot but captures the target's stdout/stderr.
 pub(crate) fn run_in_sysroot_output(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
+    if let Some(q) = qemu_for_sysroot(sysroot) {
+        let mut wrapped = Vec::with_capacity(cmd.len() + 1);
+        wrapped.push(q);
+        wrapped.extend(cmd.iter().cloned());
+        return run_in_sysroot_output_inner(sysroot, &wrapped);
+    }
+    run_in_sysroot_output_inner(sysroot, cmd)
+}
+
+fn run_in_sysroot_output_inner(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
     use std::os::unix::process::CommandExt;
     if !sysroot.join("system/bin").is_dir() {
         return Err(format!(

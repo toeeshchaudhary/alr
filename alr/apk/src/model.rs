@@ -156,10 +156,32 @@ fn host_native_abis(host_arch: &str) -> Vec<&'static str> {
     }
 }
 
-/// Phase 1 translator backends: none are integrated yet, so translation routes report
-/// `translation_available = false` (PRD §9.3, honest capability reporting).
+/// Translator backends integrated for cross-ISA execution. Currently the Phase 4
+/// `qemu-aarch64` user-mode backend (ARM64 guest on x86-64 host) when its static binary is
+/// installed (ALR_QEMU_AARCH64, or the default ~/.cache/alr/qemu/aarch64 cache, or the
+/// ARM64 sysroot). Setting ALR_DISABLE_DBT=1 forces translation off (used by tests).
 fn translation_backends_enabled() -> Vec<Backend> {
-    Vec::new()
+    if std::env::var("ALR_DISABLE_DBT").map(|v| !v.is_empty()).unwrap_or(false) {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    let qemu_present = std::env::var("ALR_QEMU_AARCH64")
+        .map(|p| std::path::Path::new(&p).exists())
+        .unwrap_or(false)
+        || {
+            let home = std::env::var("HOME").unwrap_or_default();
+            [
+                format!("{home}/.cache/alr/qemu/qemu-aarch64-static"),
+                format!("{home}/.cache/alr/qemu/usr/bin/qemu-aarch64-static"),
+                format!("{home}/.cache/alr/android16-arm64/qemu-aarch64-static"),
+            ]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+        };
+    if qemu_present {
+        v.push(Backend { name: "qemu-aarch64", guest_abi: "arm64-v8a", host_arch: "x86_64" });
+    }
+    v
 }
 
 fn normalize_component_name(package: &str, name: &str) -> String {

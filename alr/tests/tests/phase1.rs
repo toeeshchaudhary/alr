@@ -75,12 +75,16 @@ fn workdir(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn run_alr(root: &Path, xdg: &Path, args: &[&str]) -> Output {
-    Command::new(alr_bin())
-        .args(args)
-        .env("ALR_ROOT", root)
-        .env("XDG_DATA_HOME", xdg)
-        .output()
-        .expect("run alr")
+    run_alr_env(root, xdg, &[], args)
+}
+
+fn run_alr_env(root: &Path, xdg: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut c = Command::new(alr_bin());
+    c.args(args).env("ALR_ROOT", root).env("XDG_DATA_HOME", xdg);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    c.output().expect("run alr")
 }
 
 fn json_of(out: &Output) -> Value {
@@ -97,7 +101,8 @@ fn inspect_json(paths: &[&str]) -> Value {
     let (root, xdg) = workdir("inspect");
     let mut args = vec!["inspect", "--json"];
     args.extend_from_slice(paths);
-    let out = run_alr(&root, &xdg, &args);
+    // deterministic ABI route reporting: hide the optional DBT backend unless a test opts in
+    let out = run_alr_env(&root, &xdg, &[("ALR_DISABLE_DBT", "1")], &args);
     assert!(
         out.status.success(),
         "inspect failed: {}",
@@ -282,7 +287,7 @@ fn install_and_run_native_app_with_jni_bridge() {
 #[test]
 fn install_rejects_arm64_only_without_translator() {
     let (root, xdg) = workdir("arm64");
-    let out = run_alr(&root, &xdg, &["install", &fixture("arm64-only.apk")]);
+    let out = run_alr_env(&root, &xdg, &[("ALR_DISABLE_DBT", "1")], &["install", &fixture("arm64-only.apk")]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("DBT"), "stderr: {err}");
@@ -516,6 +521,51 @@ fn wayland_toplevel_window_presents() {
     assert_eq!(v["shm"], true);
     assert_eq!(v["xdg_wm_base"], true);
     assert_eq!(v["title"], "ALR — test");
+}
+
+#[test]
+fn arm64_only_apk_runs_on_x86_via_qemu_dbt() {
+    let arm_sysroot = format!(
+        "{}/.cache/alr/android16-arm64/sysroot",
+        std::env::var("HOME").unwrap_or_default()
+    );
+    let qemu = format!("{}/.cache/alr/qemu/qemu-aarch64-static", std::env::var("HOME").unwrap_or_default());
+    if !Path::new(&arm_sysroot).join("system/bin").is_dir() || !Path::new(&qemu).exists() {
+        eprintln!("skipping DBT test: ARM64 sysroot or qemu-aarch64-static not installed");
+        return;
+    }
+    let (root, xdg) = workdir("dbt");
+
+    // inspection reports the DBT route as available
+    let v = json_of(&run_alr(&root, &xdg, &["inspect", "--json", &fixture("arm64-only.apk")]));
+    assert_eq!(v["selected_abi"], "arm64-v8a");
+    assert_eq!(v["selected_route"], "dbt");
+    assert_eq!(v["candidates"][0]["translation_available"], true);
+
+    // installs on x86-64 via the translated profile
+    let out = run_alr(&root, &xdg, &["install", &fixture("arm64-only.apk")]);
+    assert!(out.status.success(), "install failed: {}", String::from_utf8_lossy(&out.stderr));
+    let list = json_of(&run_alr(&root, &xdg, &["list", "--json"]));
+    assert_eq!(list[0]["route"], "dbt");
+    assert_eq!(list[0]["abi"], "arm64-v8a");
+
+    // runs on ARM64 Android 16 ART translated by qemu-aarch64
+    let out = run_alr(&root, &xdg, &["run", "com.example.armonly", "--engine", "art"]);
+    assert!(out.status.success(), "dbt run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hello from DEX (com/example/armonly/MainActivity)"), "stdout: {stdout}");
+    assert!(stdout.contains("alr: displayed com.example.armonly.MainActivity"), "stdout: {stdout}");
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(root.join("apps/com.example.armonly/logs/last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["engine"], "art");
+    assert_eq!(report["dbt"], "qemu-aarch64");
+
+    // direct ARM64 Bionic binary under qemu
+    let out = run_alr(&root, &xdg, &["bionic", "--sysroot", &arm_sysroot, "/system/bin/toybox", "echo", "arm64-dbt-ok"]);
+    assert!(out.status.success(), "bionic arm64 failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("arm64-dbt-ok"));
 }
 
 #[test]

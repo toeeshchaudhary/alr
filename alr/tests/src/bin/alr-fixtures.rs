@@ -1538,7 +1538,10 @@ fn run(out: &Path) -> Result<(), String> {
             None,
         );
         let arsc = build_arsc("com.example.armonly", "ARM Only");
-        let dex = dex_native("com/example/armonly/MainActivity", "armonly");
+        // DEX-only Activity logging through the framework stub (the synthetic ARM64 .so
+        // keeps the package ARM64-only for ABI/DBT selection; arm64 JNI needs a cross C
+        // compiler which is not installed here).
+        let dex = dex_hello("com/example/armonly/MainActivity");
         let arm = synthetic_aarch64_so("libarmonly.so");
         let apk = apk_with_entries(
             vec![
