@@ -461,6 +461,38 @@ pub fn apply_limits_and_seccomp() -> SandboxLimits {
 // cgroup v2 limits (best effort: requires a delegated user-writable subtree)
 // ---------------------------------------------------------------------------
 
+/// Mount binderfs at `dir` and create a binder device named `dev_name` via the
+/// BINDER_CTL_ADD ioctl. Returns the device path. Must be called in a mount namespace the
+/// caller is allowed to mount in (e.g. an unprivileged user namespace).
+pub fn mount_binderfs_and_add(dir: &str, dev_name: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    let cdir = CString::new(dir).map_err(|_| "bad dir")?;
+    let fstype = CString::new("binder").unwrap();
+    unsafe {
+        if mount(fstype.as_ptr(), cdir.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) != 0 {
+            return Err(format!("mount binderfs {dir}: {}", last_err()));
+        }
+    }
+    let ctrl = format!("{dir}/binder-control");
+    let cctrl = CString::new(ctrl.clone()).unwrap();
+    unsafe {
+        let fd = open(cctrl.as_ptr(), O_RDWR);
+        if fd < 0 {
+            return Err(format!("open {ctrl}: {}", last_err()));
+        }
+        let mut dev = BinderfsDevice { name: [0u8; 256], major: 0, minor: 0 };
+        let nb = dev_name.as_bytes();
+        let n = nb.len().min(255);
+        dev.name[..n].copy_from_slice(&nb[..n]);
+        let rc = ioctl(fd, BINDER_CTL_ADD, &mut dev as *mut BinderfsDevice);
+        close(fd);
+        if rc != 0 {
+            return Err(format!("BINDER_CTL_ADD: {}", last_err()));
+        }
+    }
+    Ok(format!("{dir}/{dev_name}"))
+}
+
 fn cgroup_candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(p) = std::env::var("ALR_CGROUP_ROOT") {

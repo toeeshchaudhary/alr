@@ -475,6 +475,30 @@ fn engine_art_runs_apk_activity_lifecycle_and_jni() {
 }
 
 #[test]
+fn binder_ipc_transaction_fd_passing_and_death_notification() {
+    let (root, xdg) = workdir("binder-ipc");
+    let out = run_alr(&root, &xdg, &["binder", "test", "--json"]);
+    assert!(out.status.success(), "binder test failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    if v["kernel_binderfs"] == false {
+        eprintln!("skipping binder IPC test: kernel has no binder filesystem");
+        return;
+    }
+    assert_eq!(v["ok"], true, "report: {v}");
+    assert_eq!(v["binderfs_mounted"], true);
+    assert_eq!(v["server"]["context_manager"], true);
+    assert_eq!(v["server"]["client_handle"], 1);
+    assert_eq!(v["server"]["client_fd_content"], "hello-fd-from-client");
+    assert_eq!(v["client"]["reply_received"], true);
+    assert_eq!(v["client"]["reply_fd_content"], "binder-fd-from-server");
+    assert_eq!(v["server"]["death_received"], true);
+    assert_eq!(v["server"]["death_cookie"], 0xdead_beefu64);
+    assert_eq!(v["transaction_ok"], true);
+    assert_eq!(v["fd_passing_ok"], true);
+    assert_eq!(v["death_notification_ok"], true);
+}
+
+#[test]
 fn alternate_v2_signature_schemes_verify() {
     let (root, xdg) = workdir("sigschemes");
     // ECDSA-P256-SHA256

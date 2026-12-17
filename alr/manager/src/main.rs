@@ -3,6 +3,7 @@
 //! Commands: doctor, inspect, install, list, run, logs, permissions, uninstall, version.
 //! The CLI is the canonical v0 interface from PRD §5.
 
+mod binder_ipc;
 mod sys;
 
 use alr_apk::model::{analyze_package, PackageSet};
@@ -1253,6 +1254,55 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
     Ok(())
 }
 
+fn cmd_binder_test(json: bool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__binder-root");
+    unsafe {
+        cmd.pre_exec(|| {
+            sys::probe_mount_ns_setup()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+    }
+    let out = cmd.output().map_err(|e| format!("spawn binder test: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "binder test failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let rep: binder_ipc::BinderTestReport = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("binder test output: {e}: {}", String::from_utf8_lossy(&out.stdout)))?;
+    if json {
+        return print_json(&rep);
+    }
+    println!("binder IPC self-test (two processes on a binderfs device in a user namespace):");
+    println!("  binders device       : {} (mounted={})", rep.device, rep.binderfs_mounted);
+    println!("  context manager      : {}", rep.server.context_manager);
+    println!(
+        "  client->server txn   : handle={:?} reply_received={} code={:?}",
+        rep.server.client_handle, rep.client.reply_received, rep.client.reply_code
+    );
+    println!(
+        "  fd passing           : client fd -> server = {:?}; server fd -> client = {:?}",
+        rep.server.client_fd_content, rep.client.reply_fd_content
+    );
+    println!(
+        "  death notification   : received={} cookie={:?}",
+        rep.server.death_received, rep.server.death_cookie
+    );
+    if let Some(e) = rep.server.error.as_ref().or(rep.error.as_ref()) {
+        println!("  error: {e}");
+    }
+    if rep.ok {
+        println!("=> Binder IPC domain verified: real transaction, FD passing and death notification.");
+    } else {
+        return Err("binder IPC self-test did not pass all checks".into());
+    }
+    Ok(())
+}
+
 fn cmd_binder_probe(json: bool) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1821,6 +1871,7 @@ fn usage() -> &'static str {
        permissions <package>              show declared permissions\n\
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
        binder probe [--json]              mount binderfs in a user namespace and probe the Binder driver
+       binder test [--json]               two-process Binder IPC: transaction, FD passing, death notification
        bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
@@ -1859,6 +1910,17 @@ fn main() {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+    if command == "__binder-root" {
+        let rep = binder_ipc::run_root();
+        println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+        return;
+    }
+    if command == "__binder-side" {
+        let role = args.get(1).cloned().unwrap_or_default();
+        let dev = args.get(2).cloned().unwrap_or_default();
+        binder_ipc::run_side(&role, &dev);
         return;
     }
     if command == "__binder-probe" {
@@ -1909,13 +1971,11 @@ fn main() {
             Some(p) => cmd_run(p, json, isolate, &engine),
             None => Err("usage: alr run <package>".into()),
         },
-        "binder" => {
-            if positional.first().map(|s| s.as_str()) != Some("probe") {
-                Err("usage: alr binder probe [--json]".into())
-            } else {
-                cmd_binder_probe(json)
-            }
-        }
+        "binder" => match positional.first().map(|s| s.as_str()) {
+            Some("probe") => cmd_binder_probe(json),
+            Some("test") => cmd_binder_test(json),
+            _ => Err("usage: alr binder probe|test [--json]".into()),
+        },
         "logs" => match positional.first() {
             Some(p) => cmd_logs(p, log_lines),
             None => Err("usage: alr logs <package>".into()),
