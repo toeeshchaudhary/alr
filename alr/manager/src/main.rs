@@ -926,12 +926,29 @@ fn cmd_run(package: &str, json: bool, isolate: bool) -> Result<(), String> {
                 get("ns_ipc"),
             ),
         );
+        let limits = sys::apply_limits_and_seccomp();
+        host.log(
+            'I',
+            "Sandbox",
+            &format!(
+                "hardening: {} [blocked: mount, unshare, setns, ptrace, chroot, bpf, keyctl, module load, ...]",
+                limits.summary()
+            ),
+        );
         let mut map = std::collections::BTreeMap::new();
         for (k, v) in &host_ns {
             map.insert(format!("host_{k}"), v.clone());
         }
         for (k, v) in &ev {
             map.insert(k.clone(), v.clone());
+        }
+        map.insert("seccomp_filter".into(), limits.seccomp_filter.to_string());
+        map.insert("seccomp_denied_syscalls".into(), limits.denied_syscalls.to_string());
+        map.insert("rlimit_nofile".into(), limits.rlimit_nofile.to_string());
+        map.insert("rlimit_nproc".into(), limits.rlimit_nproc.to_string());
+        map.insert("blocked_syscalls".into(), sys::blocked_syscall_names().join(","));
+        if let Some(e) = &limits.error {
+            map.insert("hardening_error".into(), e.clone());
         }
         let iso_path = logs_dir.join("isolation.json");
         let _ = fs::write(

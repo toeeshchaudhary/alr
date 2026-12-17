@@ -407,6 +407,43 @@ fn isolated_run_uses_namespaces() {
     }
     assert_eq!(iso["uid_inside"], "0");
     assert_eq!(iso["hostname"], "alr-sandbox");
+    // sandbox hardening: seccomp-bpf deny-list + rlimits
+    assert_eq!(iso["seccomp_filter"], "true");
+    assert!(iso["seccomp_denied_syscalls"].as_str().unwrap().parse::<u64>().unwrap() >= 30);
+    assert_eq!(iso["rlimit_nofile"], "1024");
+    let blocked = iso["blocked_syscalls"].as_str().unwrap();
+    assert!(blocked.contains("mount") && blocked.contains("ptrace") && blocked.contains("bpf"));
+}
+
+#[test]
+fn alternate_v2_signature_schemes_verify() {
+    let (root, xdg) = workdir("sigschemes");
+    // ECDSA-P256-SHA256
+    let v = inspect_json(&[&fixture("hello-ecdsa.apk")]);
+    assert_eq!(v["base"]["signature"]["verified"], true);
+    assert_eq!(v["package"], "com.example.helloecdsa");
+    let signer = &v["base"]["signature"]["v2"]["signers"][0];
+    assert_eq!(signer["algorithm"], 0x0201);
+    assert_eq!(signer["algorithm_name"], "ECDSA-SHA256");
+    assert_eq!(signer["signature_ok"], true);
+    assert_eq!(signer["digest_ok"], true);
+    assert_eq!(signer["pubkey_matches_cert"], true);
+    // installs and runs through the normal flow
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-ecdsa.apk")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run_alr(&root, &xdg, &["run", "com.example.helloecdsa"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello from DEX (com/example/helloecdsa/MainActivity)"));
+
+    // RSA-PSS-SHA256
+    let v = inspect_json(&[&fixture("hello-pss.apk")]);
+    assert_eq!(v["base"]["signature"]["verified"], true);
+    let signer = &v["base"]["signature"]["v2"]["signers"][0];
+    assert_eq!(signer["algorithm"], 0x0101);
+    assert_eq!(signer["algorithm_name"], "RSA-PSS-SHA256");
+    assert_eq!(signer["signature_ok"], true);
+    assert_eq!(signer["digest_ok"], true);
+    assert_eq!(signer["pubkey_matches_cert"], true);
 }
 
 #[test]

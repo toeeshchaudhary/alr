@@ -20,8 +20,46 @@ const MS_PRIVATE: c_ulong = 1 << 18;
 
 const O_RDWR: c_int = 2;
 
+// rlimits(2) resources
+const RLIMIT_CORE: c_int = 4;
+const RLIMIT_NPROC: c_int = 6;
+const RLIMIT_NOFILE: c_int = 7;
+
+// seccomp/prctl
+const PR_SET_NO_NEW_PRIVS: c_int = 38;
+const PR_SET_SECCOMP: c_int = 22;
+const SECCOMP_MODE_FILTER: c_ulong = 2;
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+#[repr(C)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
 extern "C" {
     fn unshare(flags: c_int) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
+    fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
     fn mount(
         src: *const c_char,
         target: *const c_char,
@@ -226,6 +264,110 @@ pub fn host_ns_inodes() -> Vec<(String, String)> {
 }
 
 // ---------------------------------------------------------------------------
+// Sandbox hardening: rlimits + seccomp-bpf deny-list
+// ---------------------------------------------------------------------------
+
+/// (name, syscall number) pairs blocked by the baseline seccomp filter. These are
+/// host-control syscalls an app has no business using inside its sandbox; everything
+/// else stays allowed (default-allow) so the runtime remains compatible.
+const BLOCKED_X86_64: &[(&str, u32)] = &[
+    ("mount", 165), ("umount2", 166), ("unshare", 272), ("setns", 308),
+    ("ptrace", 101), ("kexec_load", 246), ("reboot", 169), ("swapon", 167),
+    ("swapoff", 168), ("init_module", 175), ("finit_module", 313), ("delete_module", 176),
+    ("add_key", 248), ("request_key", 249), ("keyctl", 250), ("bpf", 321),
+    ("perf_event_open", 298), ("userfaultfd", 323), ("pivot_root", 155), ("chroot", 161),
+    ("acct", 163), ("settimeofday", 164), ("clock_settime", 227), ("sethostname", 170),
+    ("setdomainname", 171), ("syslog", 103), ("kcmp", 312), ("process_vm_readv", 310),
+    ("process_vm_writev", 311), ("io_uring_setup", 425), ("personality", 135),
+    ("quotactl", 179),
+];
+
+const BLOCKED_AARCH64: &[(&str, u32)] = &[
+    ("mount", 40), ("umount2", 39), ("unshare", 97), ("setns", 268),
+    ("ptrace", 117), ("kexec_load", 104), ("reboot", 142), ("swapon", 224),
+    ("swapoff", 225), ("init_module", 105), ("finit_module", 273), ("delete_module", 106),
+    ("add_key", 217), ("request_key", 218), ("keyctl", 219), ("bpf", 280),
+    ("perf_event_open", 241), ("userfaultfd", 282), ("pivot_root", 41), ("chroot", 51),
+    ("acct", 89), ("settimeofday", 170), ("clock_settime", 112), ("sethostname", 161),
+    ("setdomainname", 162), ("syslog", 116), ("kcmp", 272), ("process_vm_readv", 270),
+    ("process_vm_writev", 271), ("io_uring_setup", 425), ("personality", 92),
+    ("quotactl", 60),
+];
+
+fn blocked_table() -> &'static [(&'static str, u32)] {
+    if cfg!(target_arch = "aarch64") {
+        BLOCKED_AARCH64
+    } else {
+        BLOCKED_X86_64
+    }
+}
+
+pub fn blocked_syscall_names() -> Vec<&'static str> {
+    blocked_table().iter().map(|(n, _)| *n).collect()
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone)]
+pub struct SandboxLimits {
+    pub seccomp_filter: bool,
+    pub denied_syscalls: usize,
+    pub rlimit_nofile: u64,
+    pub rlimit_nproc: u64,
+    pub rlimit_core: u64,
+    pub error: Option<String>,
+}
+
+impl SandboxLimits {
+    pub fn summary(&self) -> String {
+        format!(
+            "seccomp={} ({} syscalls blocked) nofile={} nproc={} core={}",
+            self.seccomp_filter, self.denied_syscalls, self.rlimit_nofile, self.rlimit_nproc, self.rlimit_core
+        )
+    }
+}
+
+/// Install rlimits and a seccomp-bpf deny-list filter (default allow; host-control
+/// syscalls return EPERM). Returns evidence for isolation.json / logs.
+pub fn apply_limits_and_seccomp() -> SandboxLimits {
+    let mut out = SandboxLimits::default();
+    unsafe {
+        for (res, val) in [(RLIMIT_CORE, 0u64), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, 256)] {
+            let lim = RLimit { rlim_cur: val, rlim_max: val };
+            if setrlimit(res, &lim) != 0 && out.error.is_none() {
+                out.error = Some(format!("setrlimit({res}): {}", last_err()));
+            }
+        }
+        out.rlimit_nofile = 1024;
+        out.rlimit_nproc = 256;
+        out.rlimit_core = 0;
+
+        if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            out.error = Some(format!("prctl(NO_NEW_PRIVS): {}", last_err()));
+            return out;
+        }
+        let table = blocked_table();
+        let n = table.len();
+        let mut prog: Vec<SockFilter> = Vec::with_capacity(n + 3);
+        // load seccomp_data.nr
+        prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 });
+        for (i, (_name, nr)) in table.iter().enumerate() {
+            // jump to the final RET_ERRNO when this syscall matches
+            let jt = (n - i) as u8;
+            prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt, jf: 0, k: *nr });
+        }
+        prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+        prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | 1 }); // EPERM
+        let fprog = SockFprog { len: prog.len() as u16, filter: prog.as_ptr() };
+        if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
+            out.error = Some(format!("prctl(SECCOMP): {}", last_err()));
+            return out;
+        }
+        out.seccomp_filter = true;
+        out.denied_syscalls = n;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Binder probe (runs inside a dedicated helper process with probe_mount_ns_setup)
 // ---------------------------------------------------------------------------
 
@@ -361,5 +503,15 @@ mod tests {
     #[test]
     fn kernel_binderfs_detection_does_not_panic() {
         let _ = kernel_supports_binderfs();
+    }
+
+    #[test]
+    fn blocked_syscall_table_has_expected_entries() {
+        let names = blocked_syscall_names();
+        assert!(names.contains(&"mount"));
+        assert!(names.contains(&"unshare"));
+        assert!(names.contains(&"ptrace"));
+        assert!(names.contains(&"bpf"));
+        assert!(names.len() >= 30 && names.len() < 250);
     }
 }

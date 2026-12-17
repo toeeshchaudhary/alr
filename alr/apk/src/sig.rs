@@ -503,11 +503,289 @@ fn rsa_pkcs1_verify(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
     padded == expected
 }
 
+// ---------------------------------------------------------------------------
+// RSA-PSS and ECDSA verification
+// ---------------------------------------------------------------------------
+
+fn hash_for_alg(alg: u32, msg: &[u8]) -> Option<Vec<u8>> {
+    match alg {
+        ALG_RSA_PKCS1_SHA256 | ALG_RSA_PSS_SHA256 | ALG_ECDSA_SHA256 => Some(Sha256::digest(msg).to_vec()),
+        ALG_RSA_PKCS1_SHA512 | ALG_RSA_PSS_SHA512 | ALG_ECDSA_SHA512 => Some(Sha512::digest(msg).to_vec()),
+        _ => None,
+    }
+}
+
+fn digest_for_hash_len(hlen: usize, msg: &[u8]) -> Vec<u8> {
+    if hlen == 32 {
+        Sha256::digest(msg).to_vec()
+    } else {
+        Sha512::digest(msg).to_vec()
+    }
+}
+
+fn mgf1(seed: &[u8], out_len: usize, hlen: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut counter: u32 = 0;
+    while out.len() < out_len {
+        let mut input = seed.to_vec();
+        input.extend_from_slice(&counter.to_be_bytes());
+        let h = digest_for_hash_len(hlen, &input);
+        out.extend_from_slice(&h);
+        counter += 1;
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// Extract the RSA public key (n, e) from a DER SubjectPublicKeyInfo.
+fn rsa_pubkey(spki: &[u8]) -> Option<(BigUint, BigUint)> {
+    let (seq, _) = parse_tlv(spki).ok()?;
+    let seq_children = children(seq.content).ok()?;
+    if seq_children.len() < 2 || seq_children[1].tag != 0x03 {
+        return None;
+    }
+    let key_bytes = &seq_children[1].content[1..];
+    let (rsa_seq, _) = parse_tlv(key_bytes).ok()?;
+    let parts = children(rsa_seq.content).ok()?;
+    if parts.len() < 2 || parts[0].tag != 0x02 || parts[1].tag != 0x02 {
+        return None;
+    }
+    Some((BigUint::from_bytes_be(parts[0].content), BigUint::from_bytes_be(parts[1].content)))
+}
+
+fn rsa_pss_verify(spki: &[u8], hash_alg: u32, msg: &[u8], sig: &[u8]) -> bool {
+    let (n, e) = match rsa_pubkey(spki) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mod_bits = n.bits() as usize;
+    let em_bits = mod_bits - 1;
+    let em_len = (em_bits + 7) / 8;
+    let k = (mod_bits + 7) / 8;
+    if sig.len() != k {
+        return false;
+    }
+    let s = BigUint::from_bytes_be(sig);
+    if s >= n {
+        return false;
+    }
+    let m = s.modpow(&e, &n);
+    let mut em = m.to_bytes_be();
+    if em.len() > em_len {
+        return false;
+    }
+    let mut padded = vec![0u8; em_len - em.len()];
+    padded.append(&mut em);
+    let em = padded;
+    let hlen = match hash_alg {
+        ALG_RSA_PSS_SHA256 => 32,
+        ALG_RSA_PSS_SHA512 => 64,
+        _ => return false,
+    };
+    if em_len < hlen + 2 || em[em_len - 1] != 0xbc {
+        return false;
+    }
+    let db_len = em_len - hlen - 1;
+    let masked_db = &em[..db_len];
+    let h = &em[db_len..db_len + hlen];
+    let unused_bits = 8 * em_len - em_bits;
+    let mask_high = if unused_bits == 0 { 0xffu8 } else { (0xffu8) >> unused_bits };
+    if masked_db[0] & !mask_high != 0 {
+        return false;
+    }
+    let db_mask = mgf1(h, db_len, hlen);
+    let mut db: Vec<u8> = masked_db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
+    db[0] &= mask_high;
+    // DB = PS (0x00...) || 0x01 || salt
+    let sep = match db.iter().position(|&b| b != 0) {
+        Some(i) if db[i] == 0x01 => i,
+        _ => return false,
+    };
+    let salt = &db[sep + 1..];
+    let m_hash = match hash_for_alg(hash_alg, msg) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut m_prime = vec![0u8; 8];
+    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(salt);
+    let h_prime = digest_for_hash_len(hlen, &m_prime);
+    h_prime == h
+}
+
+// --- ECDSA over prime curves (P-256, P-384) ---
+
+struct Curve {
+    p: BigUint,
+    a: BigUint,
+    gx: BigUint,
+    gy: BigUint,
+    n: BigUint,
+    coord_bytes: usize,
+}
+
+fn big(hex: &str) -> BigUint {
+    BigUint::parse_bytes(hex.as_bytes(), 16).unwrap()
+}
+
+fn curve_for_hash(hlen: usize) -> Option<Curve> {
+    if hlen == 32 {
+        // NIST P-256 (secp256r1)
+        Some(Curve {
+            p: big("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            a: big("ffffffff00000001000000000000000000000000fffffffffffffffffffffffc"),
+            gx: big("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            gy: big("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            n: big("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+            coord_bytes: 32,
+        })
+    } else if hlen == 64 {
+        // NIST P-384 (secp384r1)
+        Some(Curve {
+            p: big("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            a: big("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc"),
+            gx: big("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: big("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            n: big("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+            coord_bytes: 48,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+struct Pt {
+    x: BigUint,
+    y: BigUint,
+    inf: bool,
+}
+
+fn pt_add(c: &Curve, p1: &Pt, p2: &Pt) -> Pt {
+    if p1.inf {
+        return p2.clone();
+    }
+    if p2.inf {
+        return p1.clone();
+    }
+    let p = &c.p;
+    if p1.x == p2.x {
+        if (&p1.y + &p2.y) % p == BigUint::from(0u32) {
+            return Pt { x: BigUint::from(0u32), y: BigUint::from(0u32), inf: true };
+        }
+        // doubling
+        let num = (BigUint::from(3u32) * &p1.x * &p1.x + &c.a) % p;
+        let den = (BigUint::from(2u32) * &p1.y) % p;
+        let den_inv = den.modpow(&(p - BigUint::from(2u32)), p);
+        let lam = (num * den_inv) % p;
+        let x3 = (&lam * &lam + p - (&p1.x * BigUint::from(2u32)) % p) % p;
+        let y3 = (&lam * ((&p1.x + p - &x3) % p) + p - &p1.y) % p;
+        return Pt { x: x3, y: y3, inf: false };
+    }
+    let num = (&p2.y + p - &p1.y) % p;
+    let den = (&p2.x + p - &p1.x) % p;
+    let den_inv = den.modpow(&(p - BigUint::from(2u32)), p);
+    let lam = (num * den_inv) % p;
+    let x3 = (&lam * &lam + p + p - &p1.x + p - &p2.x) % p;
+    let y3 = (&lam * ((&p1.x + p - &x3) % p) + p - &p1.y) % p;
+    Pt { x: x3, y: y3, inf: false }
+}
+
+fn pt_mul(c: &Curve, k: &BigUint, base: &Pt) -> Pt {
+    let mut result = Pt { x: BigUint::from(0u32), y: BigUint::from(0u32), inf: true };
+    let mut addend = base.clone();
+    let mut kk = k.clone();
+    while kk > BigUint::from(0u32) {
+        if &kk & BigUint::from(1u32) == BigUint::from(1u32) {
+            result = pt_add(c, &result, &addend);
+        }
+        addend = pt_add(c, &addend, &addend);
+        kk >>= 1;
+    }
+    result
+}
+
+fn ecdsa_pubkey(spki: &[u8], curve: &Curve) -> Option<Pt> {
+    let (seq, _) = parse_tlv(spki).ok()?;
+    let seq_children = children(seq.content).ok()?;
+    if seq_children.len() < 2 || seq_children[1].tag != 0x03 {
+        return None;
+    }
+    let key = &seq_children[1].content[1..];
+    if key.first() != Some(&0x04) || key.len() != 1 + 2 * curve.coord_bytes {
+        return None;
+    }
+    let x = BigUint::from_bytes_be(&key[1..1 + curve.coord_bytes]);
+    let y = BigUint::from_bytes_be(&key[1 + curve.coord_bytes..]);
+    Some(Pt { x, y, inf: false })
+}
+
+fn ecdsa_verify(spki: &[u8], hash_alg: u32, msg: &[u8], sig: &[u8]) -> bool {
+    let hlen = match hash_alg {
+        ALG_ECDSA_SHA256 => 32,
+        ALG_ECDSA_SHA512 => 64,
+        _ => return false,
+    };
+    let curve = match curve_for_hash(hlen) {
+        Some(c) => c,
+        None => return false,
+    };
+    let q = match ecdsa_pubkey(spki, &curve) {
+        Some(q) => q,
+        None => return false,
+    };
+    // DER SEQUENCE { INTEGER r, INTEGER s }
+    let (seq, _) = match parse_tlv(sig) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if seq.tag != 0x30 {
+        return false;
+    }
+    let parts = match children(seq.content) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if parts.len() != 2 || parts[0].tag != 0x02 || parts[1].tag != 0x02 {
+        return false;
+    }
+    let r = BigUint::from_bytes_be(parts[0].content);
+    let s = BigUint::from_bytes_be(parts[1].content);
+    let n = &curve.n;
+    let zero = BigUint::from(0u32);
+    if r == zero || s == zero || r >= *n || s >= *n {
+        return false;
+    }
+    let z_full = match hash_for_alg(hash_alg, msg) {
+        Some(v) => v,
+        None => return false,
+    };
+    // truncate the hash to the order bit length
+    let n_bits = n.bits() as usize;
+    // ECDSA uses the leftmost n_bits of the hash.
+    let bytes_needed = (n_bits + 7) / 8;
+    let z = BigUint::from_bytes_be(&z_full[..bytes_needed.min(z_full.len())]);
+    let w = s.modpow(&(n - BigUint::from(2u32)), n);
+    let u1 = (&z * &w) % n;
+    let u2 = (&r * &w) % n;
+    // w in ECDSA is s^-1 mod n; for prime-order n, s^(n-2) mod n == s^-1
+    let g = Pt { x: curve.gx.clone(), y: curve.gy.clone(), inf: false };
+    let p1 = pt_mul(&curve, &u1, &g);
+    let p2 = pt_mul(&curve, &u2, &q);
+    let sum = pt_add(&curve, &p1, &p2);
+    if sum.inf {
+        return false;
+    }
+    (&sum.x % n) == r
+}
+
 fn verify_signature(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
     match alg {
         ALG_RSA_PKCS1_SHA256 | ALG_RSA_PKCS1_SHA512 => rsa_pkcs1_verify(spki, alg, msg, sig),
-        ALG_RSA_PSS_SHA256 | ALG_RSA_PSS_SHA512 => false, // not implemented in Phase 1
-        ALG_ECDSA_SHA256 | ALG_ECDSA_SHA512 => false,
+        ALG_RSA_PSS_SHA256 => rsa_pss_verify(spki, ALG_RSA_PSS_SHA256, msg, sig),
+        ALG_RSA_PSS_SHA512 => rsa_pss_verify(spki, ALG_RSA_PSS_SHA512, msg, sig),
+        ALG_ECDSA_SHA256 => ecdsa_verify(spki, ALG_ECDSA_SHA256, msg, sig),
+        ALG_ECDSA_SHA512 => ecdsa_verify(spki, ALG_ECDSA_SHA512, msg, sig),
         ALG_DSA_SHA256 => false,
         _ => false,
     }

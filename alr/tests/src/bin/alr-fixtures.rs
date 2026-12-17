@@ -148,31 +148,41 @@ struct Signer {
     dir: PathBuf,
     cert_der: Vec<u8>,
     spki_der: Vec<u8>,
+    /// APK Signature Scheme algorithm id used to sign (0x0103 RSA-PKCS1-SHA256,
+    /// 0x0101 RSA-PSS-SHA256, 0x0201 ECDSA-SHA256).
+    alg: u32,
+    pss: bool,
 }
 
 impl Signer {
     fn init(dir: &Path) -> Result<Signer, String> {
+        Signer::init_with(dir, "rsa", 0x0103, false)
+    }
+
+    fn init_ec(dir: &Path) -> Result<Signer, String> {
+        Signer::init_with(dir, "ec", 0x0201, false)
+    }
+
+    fn init_with(dir: &Path, key_kind: &str, alg: u32, pss: bool) -> Result<Signer, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let key = dir.join("key.pem");
         let cert_pem = dir.join("cert.pem");
         let cert_der_path = dir.join("cert.der");
         if !key.exists() || !cert_pem.exists() {
+            let mut args: Vec<String> = vec![
+                "req".into(), "-x509".into(),
+                "-keyout".into(), key.to_str().unwrap().into(),
+                "-out".into(), cert_pem.to_str().unwrap().into(),
+                "-days".into(), "3650".into(), "-nodes".into(),
+                "-subj".into(), "/CN=ALR Fixture Signer/O=droidcompat".into(),
+            ];
+            if key_kind == "ec" {
+                args.extend(["-newkey".into(), "ec".into(), "-pkeyopt".into(), "ec_paramgen_curve:prime256v1".into()]);
+            } else {
+                args.extend(["-newkey".into(), "rsa:2048".into()]);
+            }
             let status = Command::new("openssl")
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-keyout",
-                    key.to_str().unwrap(),
-                    "-out",
-                    cert_pem.to_str().unwrap(),
-                    "-days",
-                    "3650",
-                    "-nodes",
-                    "-subj",
-                    "/CN=ALR Fixture Signer/O=droidcompat",
-                ])
+                .args(&args)
                 .status()
                 .map_err(|e| format!("openssl not runnable: {e}"))?;
             if !status.success() {
@@ -199,23 +209,29 @@ impl Signer {
         let cert_der = std::fs::read(&cert_der_path).map_err(|e| e.to_string())?;
         let spki_der = sig::certificate_spki(&cert_der)
             .ok_or("fixtures: could not extract SPKI from generated certificate")?;
-        Ok(Signer { dir: dir.to_path_buf(), cert_der, spki_der })
+        Ok(Signer { dir: dir.to_path_buf(), cert_der, spki_der, alg, pss })
     }
 
-    fn rsa_sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         let data_path = self.dir.join("signed_data.bin");
         let sig_path = self.dir.join("sig.bin");
         std::fs::write(&data_path, data).map_err(|e| e.to_string())?;
+        let mut args: Vec<String> = vec!["dgst".into(), "-sha256".into()];
+        if self.pss {
+            args.extend([
+                "-sigopt".into(), "rsa_padding_mode:pss".into(),
+                "-sigopt".into(), "rsa_pss_saltlen:digest".into(),
+            ]);
+        }
+        args.extend([
+            "-sign".into(),
+            self.dir.join("key.pem").to_str().unwrap().into(),
+            "-out".into(),
+            sig_path.to_str().unwrap().into(),
+            data_path.to_str().unwrap().into(),
+        ]);
         let status = Command::new("openssl")
-            .args([
-                "dgst",
-                "-sha256",
-                "-sign",
-                self.dir.join("key.pem").to_str().unwrap(),
-                "-out",
-                sig_path.to_str().unwrap(),
-                data_path.to_str().unwrap(),
-            ])
+            .args(&args)
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
@@ -233,12 +249,12 @@ fn build_signed_apk(entries: Vec<(String, Vec<u8>)>, signer: &Signer) -> Result<
     eocd[16..20].copy_from_slice(&(block_start as u32).to_le_bytes());
     let digest = chunked_digest_sha256(&[&local, &cd, &eocd]);
 
-    let alg = 0x0103u32; // RSA-PKCS1-SHA256
+    let alg = signer.alg;
     let digests = lp(&lp(&[u32v(alg), digest].concat()));
     let certs = lp(&lp(&signer.cert_der));
     let attrs = lp(&[]);
     let signed_data = [digests, certs, attrs].concat();
-    let signature = signer.rsa_sign(&signed_data)?;
+    let signature = signer.sign(&signed_data)?;
     // signatures field content = sequence of lp(alg || signature), wrapped once in the signer
     let signatures_field = lp(&lp(&[u32v(alg), signature].concat()));
     let signer_fields = [lp(&signed_data), signatures_field, lp(&signer.spki_der)].concat();
@@ -1436,6 +1452,8 @@ fn main() {
         ("HelloMain.dex", "standalone DEX with Hello.main() — runnable by real ART dalvikvm64"),
         ("HelloJni.dex", "standalone DEX that System.loadLibrary's a JNI library (real ART JNI path)"),
         ("jni/libhello.so", "freestanding (no libc) x86_64 JNI library for the real ART/Bionic spike"),
+        ("hello-ecdsa.apk", "APK signed with APK Signature Scheme v2 ECDSA-P256-SHA256"),
+        ("hello-pss.apk", "APK signed with APK Signature Scheme v2 RSA-PSS-SHA256"),
         ("tampered.apk", "hello-dex.apk with a mutated DEX string -> v2 digest must fail"),
         ("unsigned.apk", "hello-dex-like APK without signing block"),
     ] {
@@ -1740,6 +1758,53 @@ fn run(out: &Path) -> Result<(), String> {
         let so = compile_native_nostdlib(&native_dir, "Hello", "libhello.so")?;
         std::fs::create_dir_all(out.join("jni")).map_err(|e| e.to_string())?;
         write_file(out, "jni/libhello.so", &so)?;
+    }
+
+    // --- ECDSA-P256 signed APK and RSA-PSS signed APK (alternate v2 signature schemes)
+    {
+        let ecdsa_signer = Signer::init_ec(&out.join("signing-ec"))?;
+        let manifest = build_manifest(
+            "com.example.helloecdsa",
+            1,
+            "1.0",
+            0x7f01_0000u32,
+            &["android.permission.INTERNET"],
+            "com.example.helloecdsa.MainActivity",
+            None,
+        );
+        let arsc = build_arsc("com.example.helloecdsa", "ECDSA App");
+        let dex = dex_hello("com/example/helloecdsa/MainActivity");
+        let apk = apk_with_entries(
+            vec![
+                ("AndroidManifest.xml".into(), manifest),
+                ("resources.arsc".into(), arsc),
+                ("classes.dex".into(), dex),
+            ],
+            &ecdsa_signer,
+        )?;
+        write_file(out, "hello-ecdsa.apk", &apk)?;
+
+        let pss_signer = Signer::init_with(&out.join("signing-pss"), "rsa", 0x0101, true)?;
+        let manifest = build_manifest(
+            "com.example.hellopss",
+            1,
+            "1.0",
+            0x7f01_0000u32,
+            &["android.permission.INTERNET"],
+            "com.example.hellopss.MainActivity",
+            None,
+        );
+        let arsc = build_arsc("com.example.hellopss", "PSS App");
+        let dex = dex_hello("com/example/hellopss/MainActivity");
+        let apk = apk_with_entries(
+            vec![
+                ("AndroidManifest.xml".into(), manifest),
+                ("resources.arsc".into(), arsc),
+                ("classes.dex".into(), dex),
+            ],
+            &pss_signer,
+        )?;
+        write_file(out, "hello-pss.apk", &apk)?;
     }
 
     // --- tampered.apk

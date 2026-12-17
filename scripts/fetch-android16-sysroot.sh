@@ -6,9 +6,16 @@
 # Needs: curl, unzip/python3, debugfs (e2fsprogs). No Android SDK, no root.
 set -euo pipefail
 
-OUT="${1:-$HOME/.cache/alr/android16}"
-URL="https://dl.google.com/android/repository/sys-img/android/x86_64-36_r02.zip"
-SHA1="829c076e8ff448a336097ae25a355b495ba36e2c"
+ARCH="${2:-x86_64}"    # x86_64 (default) or arm64-v8a
+if [ "$ARCH" = "arm64-v8a" ]; then
+  OUT="${1:-$HOME/.cache/alr/android16-arm64}"
+  URL="https://dl.google.com/android/repository/sys-img/android/arm64-v8a-36_r02.zip"
+  SHA1="62ad6714df790f89c8a8ad32552ffe20bb16fe87"
+else
+  OUT="${1:-$HOME/.cache/alr/android16}"
+  URL="https://dl.google.com/android/repository/sys-img/android/x86_64-36_r02.zip"
+  SHA1="829c076e8ff448a336097ae25a355b495ba36e2c"
+fi
 ZIP="$OUT/sysimg.zip"
 
 mkdir -p "$OUT"
