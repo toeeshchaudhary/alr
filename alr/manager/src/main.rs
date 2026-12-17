@@ -5,6 +5,7 @@
 
 mod binder_ipc;
 mod sys;
+mod window;
 
 use alr_apk::model::{analyze_package, PackageSet};
 use alr_runtime::Host;
@@ -1254,6 +1255,57 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
     Ok(())
 }
 
+fn cmd_window(args: &[String], json: bool) -> Result<(), String> {
+    let mut opts = window::WindowOptions {
+        title: "ALR — Android on Linux".into(),
+        width: 480,
+        height: 280,
+        seconds: 2.0,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => {
+                i += 1;
+                if let Some(t) = args.get(i) {
+                    opts.title = t.clone();
+                }
+            }
+            "--width" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    opts.width = v;
+                }
+            }
+            "--height" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    opts.height = v;
+                }
+            }
+            "--seconds" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    opts.seconds = v;
+                }
+            }
+            other => return Err(format!("window: unknown option {other}")),
+        }
+        i += 1;
+    }
+    let rep = window::show_window(&opts)?;
+    if json {
+        return print_json(&rep);
+    }
+    println!("wayland window: {} ({}x{} stride {}) on {}", rep.title, rep.width, rep.height, rep.stride, rep.display);
+    println!("  xdg-shell toplevel configured={} frames_committed={} in {} ms", rep.configured, rep.frames_committed, rep.duration_ms);
+    println!("  mode: {}", rep.mode);
+    if !rep.ok {
+        return Err("window was not configured/presented".into());
+    }
+    Ok(())
+}
+
 fn cmd_binder_test(json: bool) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1870,6 +1922,10 @@ fn usage() -> &'static str {
        logs <package> [-n N]              show the last run's log\n\
        permissions <package>              show declared permissions\n\
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
+       window [--title T] [--width W] [--height H] [--seconds N] [--json]
+                                          present an ALR window as a Wayland xdg-shell toplevel
+       window [--title T] [--width W] [--height H] [--seconds N] [--json]
+                                          present an ALR window as a Wayland xdg-shell toplevel
        binder probe [--json]              mount binderfs in a user namespace and probe the Binder driver
        binder test [--json]               two-process Binder IPC: transaction, FD passing, death notification
        bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
@@ -1900,6 +1956,15 @@ fn main() {
             cmd_art(&positional_or_flags, json)
         };
         if let Err(e) = result {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "window" {
+        let positional_window_flags: Vec<String> = args[1..].iter().filter(|a| *a != "--json").cloned().collect();
+        let json = args[1..].iter().any(|a| a == "--json");
+        if let Err(e) = cmd_window(&positional_window_flags, json) {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }

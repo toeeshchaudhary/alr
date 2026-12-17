@@ -499,6 +499,26 @@ fn binder_ipc_transaction_fd_passing_and_death_notification() {
 }
 
 #[test]
+fn wayland_toplevel_window_presents() {
+    if std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+        eprintln!("skipping Wayland window test: WAYLAND_DISPLAY not set");
+        return;
+    }
+    let (root, xdg) = workdir("window");
+    let out = run_alr(&root, &xdg, &["window", "--title", "ALR — test", "--seconds", "0.4", "--json"]);
+    assert!(out.status.success(), "window failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    assert_eq!(v["ok"], true, "report: {v}");
+    assert_eq!(v["configured"], true);
+    assert!(v["frames_committed"].as_u64().unwrap() >= 1);
+    assert_eq!(v["mode"].as_str().unwrap().contains("xdg-shell toplevel"), true);
+    assert_eq!(v["compositor"], true);
+    assert_eq!(v["shm"], true);
+    assert_eq!(v["xdg_wm_base"], true);
+    assert_eq!(v["title"], "ALR — test");
+}
+
+#[test]
 fn alternate_v2_signature_schemes_verify() {
     let (root, xdg) = workdir("sigschemes");
     // ECDSA-P256-SHA256
