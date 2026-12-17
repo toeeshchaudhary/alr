@@ -1,0 +1,16 @@
+/build/
+target/
+/out/
+.AOSP/
+*.o
+*.so
+*.a
+*.log
+*.swp
+__pycache__/
+.cache/
+compile_commands.json
+
+# demo scratch + generated fixtures (regenerate with demo/run.sh)
+/demo/.work/
+/demo/fixtures/

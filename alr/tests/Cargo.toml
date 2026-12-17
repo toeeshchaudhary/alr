@@ -1,0 +1,18 @@
+[package]
+name = "alr-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixture APK generator and end-to-end Phase 1 tests for ALR."
+
+[dependencies]
+alr-apk = { path = "../apk" }
+sha2.workspace = true
+sha1 = "0.10"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[bin]]
+name = "alr-fixtures"
+path = "src/bin/alr-fixtures.rs"

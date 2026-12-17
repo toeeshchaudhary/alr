@@ -1,0 +1,94 @@
+{
+  "profiles": [
+    {
+      "name": "core-runtime",
+      "description": "Minimum Bionic + dynamic linker + ART runtime needed to execute a DEX-only APK.",
+      "roots": [
+        "native:linker64",
+        "native:libc.so",
+        "native:libm.so",
+        "native:libdl.so",
+        "native:liblog.so",
+        "native:libc++.so",
+        "native:libart.so",
+        "native:libnativehelper.so",
+        "native:libziparchive.so",
+        "native:libandroidfw.so",
+        "native:libbase.so",
+        "native:libutils.so",
+        "native:libcutils.so"
+      ],
+      "required_backends": [
+        "host:linux"
+      ]
+    },
+    {
+      "name": "core-graphics",
+      "description": "Graphics and windowing stack for presenting app windows (PRD \u00a78.4).",
+      "roots": [
+        "native:libgui.so",
+        "native:libui.so",
+        "native:libnativewindow.so",
+        "native:libhwui.so",
+        "native:libEGL.so",
+        "native:libGLESv2.so",
+        "native:libGLESv3.so",
+        "native:libvulkan.so",
+        "native:surfaceflinger"
+      ],
+      "required_backends": [
+        "host:wayland",
+        "host:mesa",
+        "host:dmabuf"
+      ]
+    },
+    {
+      "name": "core-ipc",
+      "description": "Binder IPC and platform helper libraries (PRD \u00a78.3).",
+      "roots": [
+        "native:libbinder.so",
+        "native:libbinder_ndk.so",
+        "native:libhidlbase.so",
+        "native:libhwbinder.so",
+        "native:servicemanager",
+        "native:libsysutils.so",
+        "native:libprocessgroup.so"
+      ],
+      "required_backends": [
+        "host:linux-binderfs"
+      ]
+    },
+    {
+      "name": "core-audio",
+      "description": "Audio client and server stack (PRD \u00a78.5).",
+      "roots": [
+        "native:libaudioclient.so",
+        "native:libaudiopolicy.so",
+        "native:libaaudio.so",
+        "native:libmedia.so",
+        "native:audioserver",
+        "native:libmedia_helper.so"
+      ],
+      "required_backends": [
+        "host:pipewire"
+      ]
+    },
+    {
+      "name": "core-media",
+      "description": "Media playback/recording stack (PRD \u00a78.5).",
+      "roots": [
+        "native:libmediandk.so",
+        "native:libstagefright.so",
+        "native:libcodec2.so",
+        "native:libmediaplayerservice.so",
+        "native:libmediaextractorservice.so",
+        "native:libmedia.so"
+      ],
+      "required_backends": [
+        "host:pipewire",
+        "host:v4l2",
+        "host:ffmpeg"
+      ]
+    }
+  ]
+}

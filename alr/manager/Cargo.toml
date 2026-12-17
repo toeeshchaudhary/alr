@@ -1,0 +1,18 @@
+[package]
+name = "alr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ALR control plane: CLI, package registry, launch supervision and diagnostics (PRD §5, §7.1, §14)."
+
+[[bin]]
+name = "alr"
+path = "src/main.rs"
+
+[dependencies]
+alr-apk = { path = "../apk" }
+alr-audit = { path = "../audit" }
+alr-runtime = { path = "../platform/runtime" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

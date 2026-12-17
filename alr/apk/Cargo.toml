@@ -1,0 +1,12 @@
+[package]
+name = "alr-apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "APK container, binary XML, resources, ELF, DEX and signature parsing for the Android Linux Runtime (PRD 8.2, 12.1)."
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true
+sha2.workspace = true
+num-bigint.workspace = true

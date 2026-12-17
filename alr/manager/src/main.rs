@@ -1,0 +1,1664 @@
+//! `alr` — Android Linux Runtime control plane (Phase 1).
+//!
+//! Commands: doctor, inspect, install, list, run, logs, permissions, uninstall, version.
+//! The CLI is the canonical v0 interface from PRD §5.
+
+mod sys;
+
+use alr_apk::model::{analyze_package, PackageSet};
+use alr_runtime::Host;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::raw::{c_int, c_long};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PHASE: &str = "Phase 1 (native foundation)";
+const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
+
+extern "C" {
+    fn sysconf(name: c_int) -> c_long;
+}
+const SC_PAGESIZE: c_int = 30;
+
+// ---------------------------------------------------------------------------
+// Host detection
+// ---------------------------------------------------------------------------
+
+fn host_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64".into(),
+        "aarch64" => "aarch64".into(),
+        other => other.into(),
+    }
+}
+
+fn page_size() -> i64 {
+    unsafe { sysconf(SC_PAGESIZE) as i64 }
+}
+
+fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn os_pretty_name() -> String {
+    if let Ok(text) = fs::read_to_string("/etc/os-release") {
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
+                return v.trim_matches('"').to_string();
+            }
+        }
+    }
+    "unknown".into()
+}
+
+fn alr_root() -> PathBuf {
+    if let Ok(r) = std::env::var("ALR_ROOT") {
+        if !r.is_empty() {
+            return PathBuf::from(r);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/alr")
+}
+
+fn applications_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("XDG_DATA_HOME") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("applications");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/applications")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Registry record
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppRecord {
+    package: String,
+    version_code: i64,
+    version_name: Option<String>,
+    label: String,
+    activity: Option<String>,
+    abi: Option<String>,
+    route: Option<String>,
+    signer_cert_sha256: Vec<String>,
+    signature_verified: bool,
+    apk_files: Vec<String>,
+    splits: Vec<String>,
+    permissions: Vec<String>,
+    min_sdk: Option<i32>,
+    target_sdk: Option<i32>,
+    installed_at: u64,
+    updated_at: u64,
+}
+
+fn app_dir(root: &Path, package: &str) -> PathBuf {
+    root.join("apps").join(package)
+}
+
+fn load_record(root: &Path, package: &str) -> Result<AppRecord, String> {
+    let p = app_dir(root, package).join("app.json");
+    let data = fs::read(&p).map_err(|_| format!("package {package} is not installed"))?;
+    serde_json::from_slice(&data).map_err(|e| format!("corrupt app.json for {package}: {e}"))
+}
+
+fn installed_packages(root: &Path) -> Vec<AppRecord> {
+    let mut out = Vec::new();
+    let apps = root.join("apps");
+    if let Ok(rd) = fs::read_dir(&apps) {
+        for e in rd.flatten() {
+            let p = e.path().join("app.json");
+            if p.exists() {
+                if let Ok(data) = fs::read(&p) {
+                    if let Ok(rec) = serde_json::from_slice::<AppRecord>(&data) {
+                        out.push(rec);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.package.cmp(&b.package));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+fn print_json<T: Serialize>(v: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| format!("json: {e}"))?
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct DoctorCheck {
+    name: String,
+    status: String, // pass | warn | fail
+    detail: String,
+    hint: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    alr_version: String,
+    phase: String,
+    host_arch: String,
+    kernel: String,
+    page_size: i64,
+    distro: String,
+    aosp_baseline: String,
+    checks: Vec<DoctorCheck>,
+    capabilities: BTreeMap<String, String>,
+}
+
+fn cmd_doctor(json: bool) -> Result<(), String> {
+    let arch = host_arch();
+    let pagesize = page_size();
+    let kernel = kernel_release();
+    let mut checks = Vec::new();
+    let mut push = |name: &str, status: &str, detail: String, hint: Option<&str>| {
+        checks.push(DoctorCheck {
+            name: name.to_string(),
+            status: status.to_string(),
+            detail,
+            hint: hint.map(|s| s.to_string()),
+        });
+    };
+
+    if arch == "x86_64" || arch == "aarch64" {
+        push("host-arch", "pass", format!("{arch} (supported Phase 1 host)"), None);
+    } else {
+        push(
+            "host-arch",
+            "fail",
+            format!("{arch} is outside the supported host scope"),
+            Some("PRD §6: support x86-64 and ARM64 Linux hosts"),
+        );
+    }
+
+    if pagesize == 4096 {
+        push("page-size", "pass", format!("{pagesize} bytes (4 KiB page)"), None);
+    } else if pagesize == 16384 {
+        push(
+            "page-size",
+            "warn",
+            format!("{pagesize} bytes: 16 KiB support requires validation (PRD §8.7)"),
+            Some("run the 16 KiB page-size fixture suite once Phase 1 native loader handles it"),
+        );
+    } else {
+        push(
+            "page-size",
+            "warn",
+            format!("{pagesize} bytes (unvalidated page size)"),
+            Some("PRD §8.7: 64 KiB/incompatible legacy binaries need specific validation"),
+        );
+    }
+
+    // Binder
+    let binder_found = ["/dev/binderfs", "/dev/binder", "/sys/fs/binder"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    let kernel_binderfs = sys::kernel_supports_binderfs();
+    if binder_found {
+        push("binder", "pass", "Binder device or binderfs present".into(), None);
+    } else if kernel_binderfs {
+        push(
+            "binder",
+            "pass",
+            "kernel registers the binder filesystem; mountable per-session in a user namespace (see `alr binder probe`)".into(),
+            None,
+        );
+    } else {
+        push(
+            "binder",
+            "warn",
+            "no binder device / binderfs found and kernel has no binder filesystem".into(),
+            Some("enable CONFIG_ANDROID_BINDER_IPC + CONFIG_ANDROID_BINDERFS (PRD §8.7); required for the Binder service plane"),
+        );
+    }
+
+    // Unprivileged user namespaces (sandbox + binderfs mounting)
+    let max_userns: i64 = fs::read_to_string("/proc/sys/user/max_user_namespaces")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let userns_clone = fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true);
+    if max_userns > 0 && userns_clone {
+        push(
+            "user-namespaces",
+            "pass",
+            format!("unprivileged user namespaces enabled (max_user_namespaces={max_userns})"),
+            None,
+        );
+    } else {
+        push(
+            "user-namespaces",
+            "fail",
+            "unprivileged user namespaces unavailable".into(),
+            Some("`alr run --isolate` and per-session binderfs mounting need unprivileged userns; enable kernel.unprivileged_userns_clone / user.max_user_namespaces"),
+        );
+    }
+
+    // Wayland
+    let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    if !wayland.is_empty() {
+        push("wayland", "pass", format!("WAYLAND_DISPLAY={wayland}"), None);
+    } else {
+        push(
+            "wayland",
+            "warn",
+            "WAYLAND_DISPLAY is not set".into(),
+            Some("Phase 2 presents app windows on Wayland (PRD §8.4)"),
+        );
+    }
+
+    // PipeWire
+    let pw_socket = std::env::var("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("pipewire-0"))
+        .unwrap_or_default();
+    if !pw_socket.as_os_str().is_empty() && pw_socket.exists() {
+        push("pipewire", "pass", format!("socket {}", pw_socket.display()), None);
+    } else {
+        push(
+            "pipewire",
+            "warn",
+            "no PipeWire socket found".into(),
+            Some("Phase 3 audio backend (PRD §8.5)"),
+        );
+    }
+
+    // GPU
+    if Path::new("/dev/dri").exists() {
+        push("gpu-dri", "pass", "/dev/dri present".into(), None);
+    } else {
+        push(
+            "gpu-dri",
+            "warn",
+            "/dev/dri not present".into(),
+            Some("hardware GLES/Vulkan arrives in Phase 3 (PRD §8.4)"),
+        );
+    }
+
+    // cgroup v2
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        push("cgroup-v2", "pass", "unified hierarchy available".into(), None);
+    } else {
+        push(
+            "cgroup-v2",
+            "warn",
+            "cgroup v2 controllers not found".into(),
+            Some("PRD §8.7: kernel baseline expects cgroup v2"),
+        );
+    }
+
+    // registry root writable
+    let root = alr_root();
+    match fs::create_dir_all(&root) {
+        Ok(_) => push("registry-root", "pass", root.display().to_string(), None),
+        Err(e) => push(
+            "registry-root",
+            "fail",
+            format!("cannot create {}: {e}", root.display()),
+            Some("check permissions or set ALR_ROOT"),
+        ),
+    }
+
+    // Android 16 sysroot (Bionic/ART spike input)
+    match default_sysroot() {
+        Some(sr) => {
+            let p = PathBuf::from(&sr);
+            let has_linker = p.join("system/bin/linker64").exists() || p.join("apex/com.android.runtime/bin/linker64").exists();
+            let has_art = p.join("apex/com.android.art/bin/dalvikvm64").exists();
+            push(
+                "android-sysroot",
+                if has_linker && has_art { "pass" } else { "warn" },
+                format!("{} (linker64={has_linker}, art={has_art})", p.display()),
+                if has_linker && has_art { None } else { Some("rebuild with scripts/fetch-android16-sysroot.sh") },
+            );
+        }
+        None => push(
+            "android-sysroot",
+            "warn",
+            "no extracted Android 16 sysroot found".into(),
+            Some("run scripts/fetch-android16-sysroot.sh to enable the real Bionic/ART spikes (`alr bionic`, `alr art`) and the Phase 0 audit of a real product filesystem"),
+        ),
+    }
+
+    let mut capabilities = BTreeMap::new();
+    capabilities.insert("package-parsing".into(), "yes (AXML, ARSC, ZIP, DEX, ELF)".into());
+    capabilities.insert("signature-v2-v3".into(), "yes (RSA PKCS#1 v1.5 SHA-256/512); ECDSA/PSS pending".into());
+    capabilities.insert("dex-execution".into(), "yes — Phase 1 interpreter (subset, see docs/phase1-report.md)".into());
+    capabilities.insert("native-same-isa".into(), "yes — host dlopen + minimal JNIEnv + JNI_OnLoad".into());
+    capabilities.insert("native-cross-isa-dbt".into(), "no (Phase 4; translation candidates not integrated)".into());
+    capabilities.insert("bionic-spike".into(), "yes — `alr bionic` runs Android 16 linker64/libc binaries from the extracted sysroot on the host kernel (no translation)".into());
+    capabilities.insert("art-spike".into(), "yes — `alr art` runs a standalone DEX on the real Android 16 ART (dalvikvm64) from the sysroot".into());
+    capabilities.insert("art-integration".into(), "partial — real ART runs standalone DEX; integrating it behind `alr run` (Activity/framework boot) is the remaining Phase 1 item".into());
+    capabilities.insert(
+        "process-sandbox".into(),
+        "partial — user/mount/net/ipc/uts namespaces via `alr run --isolate`; seccomp and per-app UID pending".into(),
+    );
+    capabilities.insert(
+        "binder-device".into(),
+        "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
+    );
+    capabilities.insert("binder-service-plane".into(), "no — servicemanager/system_server come in Phase 2".into());
+    capabilities.insert("wayland-presentation".into(), "no — Phase 2".into());
+
+    let report = DoctorReport {
+        alr_version: env!("CARGO_PKG_VERSION").into(),
+        phase: PHASE.into(),
+        host_arch: arch.clone(),
+        kernel: kernel.clone(),
+        page_size: pagesize,
+        distro: os_pretty_name(),
+        aosp_baseline: AOSP_BASELINE.into(),
+        checks,
+        capabilities,
+    };
+    if json {
+        return print_json(&report);
+    }
+    println!("alr {} — {}", report.alr_version, report.phase);
+    println!("host: {} / {} / kernel {}", report.distro, report.host_arch, report.kernel);
+    println!("AOSP baseline: {}", report.aosp_baseline);
+    println!();
+    for c in &report.checks {
+        println!("[{}] {:<16} {}", c.status.to_uppercase(), c.name, c.detail);
+        if let Some(h) = &c.hint {
+            println!("       hint: {h}");
+        }
+    }
+    println!();
+    println!("capabilities:");
+    for (k, v) in &report.capabilities {
+        println!("  {:<22} {}", k, v);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// inspect
+// ---------------------------------------------------------------------------
+
+fn describe_package(set: &PackageSet, json: bool) -> Result<(), String> {
+    if json {
+        return print_json(set);
+    }
+    let b = &set.base;
+    println!("package:      {} ({})", set.package, set.version_name.clone().unwrap_or_default());
+    println!("versionCode:  {}", set.version_code);
+    println!("label:        {}", set.label.clone().unwrap_or_else(|| "—".into()));
+    println!(
+        "sdk:          min {:?}, target {:?}",
+        b.min_sdk, b.target_sdk
+    );
+    println!("base apk:     {}", b.path);
+    for s in &set.splits {
+        println!(
+            "split:        {} ({})",
+            s.split.clone().unwrap_or_default(),
+            Path::new(&s.path).file_name().and_then(|n| n.to_str()).unwrap_or("")
+        );
+    }
+    if let Some(a) = b.launcher_activity() {
+        println!("activity:     {} (launcher, exported={})", a.name, a.exported);
+    } else {
+        println!("activity:     none found");
+    }
+    if set.merged_permissions().is_empty() {
+        println!("permissions:  (none)");
+    } else {
+        println!("permissions:  {}", set.merged_permissions().join(", "));
+    }
+
+    // signature
+    println!();
+    println!("signature:");
+    let sig = &b.signature;
+    println!(
+        "  verified: {} (v1={}, v2={}, v3={})",
+        sig.verified,
+        sig.v1_present,
+        sig.v2.is_some(),
+        sig.v3.is_some()
+    );
+    for scheme in [("v2", &sig.v2), ("v3", &sig.v3)] {
+        if let Some(s) = scheme.1 {
+            for signer in &s.signers {
+                println!(
+                    "  {}: alg={} ({}) signature_ok={} digest_ok={} pubkey_matches_cert={}",
+                    scheme.0,
+                    signer.algorithm_name,
+                    signer.algorithm,
+                    signer.signature_ok,
+                    signer.digest_ok,
+                    signer.pubkey_matches_cert
+                );
+                println!(
+                    "     cert sha256={} ({} bytes DER)",
+                    signer.cert_sha256, signer.cert_der_len
+                );
+            }
+        }
+    }
+    for n in &sig.notes {
+        println!("  note: {n}");
+    }
+
+    // DEX
+    println!();
+    println!("dex:");
+    for apk in set.all_apks() {
+        if apk.dex_files.is_empty() {
+            continue;
+        }
+        println!(
+            "  {}: {:?} v={:?} classes={} files={}",
+            Path::new(&apk.path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            apk.dex_files,
+            apk.dex_version,
+            apk.dex_class_count,
+            apk.file_count
+        );
+        for c in apk.dex_classes.iter().take(8) {
+            println!("    class {c}");
+        }
+    }
+
+    // native ABIs
+    println!();
+    println!("native ABIs (host {}):", set.host_arch);
+    if set.abis.is_empty() {
+        println!("  (none — architecture independent)");
+    }
+    for c in &set.candidates {
+        println!(
+            "  {:<12} route={:<13} complete={} translation_available={} libs=[{}]",
+            c.abi,
+            c.route,
+            c.complete,
+            c.translation_available,
+            c.libs.join(", ")
+        );
+    }
+    for apk in set.all_apks() {
+        for l in &apk.libs {
+            match &l.elf {
+                Some(e) => println!(
+                    "  lib/{}/{} -> ELF {} (class={} machine={}) needed={:?} soname={:?}",
+                    l.abi, l.name, e.abi, e.class, e.machine, e.needed, e.soname
+                ),
+                None => println!("  lib/{}/{} -> ELF unreadable", l.abi, l.name),
+            }
+        }
+    }
+    println!();
+    match (&set.selected_abi, &set.selected_route) {
+        (Some(abi), Some(route)) => println!("selected profile: {abi} via {route}"),
+        _ => {
+            if set.abis.is_empty() {
+                println!("selected profile: dex-only (no native code)");
+            } else {
+                println!(
+                    "selected profile: NONE — no shipped ABI is executable on {} with available backends",
+                    set.host_arch
+                );
+            }
+        }
+    }
+    for w in set.warnings.iter().chain(set.base.warnings.iter()) {
+        println!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn cmd_inspect(paths: &[String], json: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("usage: alr inspect <apk> [more.apk ...] [--json]".into());
+    }
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let set = analyze_package(&paths, &host_arch())?;
+    describe_package(&set, json)
+}
+
+// ---------------------------------------------------------------------------
+// install
+// ---------------------------------------------------------------------------
+
+fn desktop_entry(record: &AppRecord) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Android app ({}) run by ALR {}\nExec=alr run {}\nTerminal=false\nCategories=Application;\nX-ALR-Package={}\nX-ALR-VersionCode={}\n",
+        record.label, record.package, env!("CARGO_PKG_VERSION"), record.package, record.package, record.version_code
+    )
+}
+
+fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("usage: alr install <apk> [split.apk ...] [--json]".into());
+    }
+    let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let set = analyze_package(&path_bufs, &host_arch())?;
+
+    // PKG-01: signature must verify (v2/v3).
+    if !set.base.signature.verified {
+        let notes = set.base.signature.notes.join("; ");
+        return Err(format!(
+            "signature verification failed for {}{}{}",
+            set.base.path,
+            if notes.is_empty() { "" } else { ": " },
+            notes
+        ));
+    }
+    for s in &set.splits {
+        if !s.signature.verified {
+            return Err(format!("signature verification failed for split {}", s.path));
+        }
+    }
+
+    // PKG-03: ABI selection
+    if !set.abis.is_empty() && set.selected_abi.is_none() {
+        let detail: Vec<String> = set
+            .candidates
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} ({}, translation_available={})",
+                    c.abi, c.route, c.translation_available
+                )
+            })
+            .collect();
+        return Err(format!(
+            "no executable native ABI on host {}: {}. A translator backend (DBT) is a Phase 4 deliverable; this package is not installable yet (no silent fallback).",
+            set.host_arch,
+            detail.join(", ")
+        ));
+    }
+
+    let root = alr_root();
+    let apps = root.join("apps");
+    fs::create_dir_all(&apps).map_err(|e| format!("cannot create {}: {e}", apps.display()))?;
+    let final_dir = app_dir(&root, &set.package);
+    let existing = load_record(&root, &set.package).ok();
+
+    // Signature mismatch must prevent an ordinary update (PRD §5).
+    let new_signers = set.base.signature.signer_cert_sha256();
+    if let Some(old) = &existing {
+        if old.signer_cert_sha256 != new_signers {
+            return Err(format!(
+                "signature mismatch for {}: installed signer {} vs new signer {}; uninstall first (data preservation across a signer change is not automatic)",
+                set.package,
+                old.signer_cert_sha256.join(","),
+                new_signers.join(",")
+            ));
+        }
+        if set.version_code < old.version_code {
+            return Err(format!(
+                "downgrade rejected: installed versionCode {} > new versionCode {}",
+                old.version_code, set.version_code
+            ));
+        }
+        if set.version_code == old.version_code && old.updated_at != 0 && old.apk_files == file_names(&path_bufs) {
+            return Err(format!(
+                "{} versionCode {} is already installed (same APK set)",
+                set.package, set.version_code
+            ));
+        }
+    }
+
+    // Atomic staging directory
+    let tmp_dir = apps.join(format!(".tmp-{}-{}", set.package, std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("apks")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(tmp_dir.join("cache")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(tmp_dir.join("logs")).map_err(|e| e.to_string())?;
+
+    let mut apk_files = Vec::new();
+    for p in &path_bufs {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("bad apk file name")?
+            .to_string();
+        if apk_files.contains(&name) {
+            return Err(format!("duplicate APK file name in set: {name}"));
+        }
+        fs::copy(p, tmp_dir.join("apks").join(&name))
+            .map_err(|e| format!("copy {}: {e}", p.display()))?;
+        apk_files.push(name);
+    }
+
+    // Preserve application data across updates / reinstall
+    let old_data = final_dir.join("data");
+    if old_data.exists() {
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&old_data)
+            .arg(tmp_dir.join("data"))
+            .status()
+            .map_err(|e| format!("preserve data: {e}"))?;
+        if !status.success() {
+            return Err("failed to preserve application data".into());
+        }
+    } else {
+        fs::create_dir_all(tmp_dir.join("data")).map_err(|e| e.to_string())?;
+    }
+    // Preserve logs too
+    let old_logs = final_dir.join("logs");
+    if old_logs.exists() {
+        let _ = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&old_logs)
+            .arg(tmp_dir.join("logs").join("prev"))
+            .status();
+    }
+
+    let now = now_secs();
+    let record = AppRecord {
+        package: set.package.clone(),
+        version_code: set.version_code,
+        version_name: set.version_name.clone(),
+        label: set.label.clone().unwrap_or_else(|| set.package.clone()),
+        activity: set.launcher_activity().map(|c| c.name),
+        abi: set.selected_abi.clone(),
+        route: set.selected_route.clone(),
+        signer_cert_sha256: new_signers.clone(),
+        signature_verified: set.base.signature.verified,
+        apk_files,
+        splits: set.splits.iter().filter_map(|s| s.split.clone()).collect(),
+        permissions: set.merged_permissions(),
+        min_sdk: set.base.min_sdk,
+        target_sdk: set.base.target_sdk,
+        installed_at: existing.as_ref().map(|o| o.installed_at).unwrap_or(now),
+        updated_at: now,
+    };
+    let record_json = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    fs::write(tmp_dir.join("app.json"), record_json).map_err(|e| e.to_string())?;
+
+    // Swap into place
+    let old_dir = apps.join(format!(".old-{}-{}", set.package, std::process::id()));
+    if old_dir.exists() {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+    if final_dir.exists() {
+        fs::rename(&final_dir, &old_dir).map_err(|e| format!("move old install: {e}"))?;
+    }
+    fs::rename(&tmp_dir, &final_dir).map_err(|e| format!("commit install: {e}"))?;
+    if old_dir.exists() {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+
+    // Desktop entry (PRD §5 desktop integration, INT-01)
+    let apps_dir = applications_dir();
+    let _ = fs::create_dir_all(&apps_dir);
+    let desktop_path = apps_dir.join(format!("{}.desktop", set.package));
+    fs::write(&desktop_path, desktop_entry(&record)).map_err(|e| e.to_string())?;
+
+    if json {
+        return print_json(&record);
+    }
+    println!(
+        "installed {} {} (versionCode {}) as {}",
+        record.package,
+        record.version_name.clone().unwrap_or_default(),
+        record.version_code,
+        record.label
+    );
+    match (&record.abi, &record.route) {
+        (Some(a), Some(r)) => println!("execution profile: {a} via {r}"),
+        _ => println!("execution profile: dex-only"),
+    }
+    println!("desktop entry: {}", desktop_path.display());
+    println!("launch with: alr run {}", record.package);
+    Ok(())
+}
+
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// list / permissions / uninstall
+// ---------------------------------------------------------------------------
+
+fn cmd_list(json: bool) -> Result<(), String> {
+    let root = alr_root();
+    let records = installed_packages(&root);
+    if json {
+        return print_json(&records);
+    }
+    if records.is_empty() {
+        println!("no packages installed");
+        return Ok(());
+    }
+    for r in &records {
+        println!(
+            "{:<28} {:<10} {:<20} {:<10} {}",
+            r.package,
+            r.version_name.clone().unwrap_or_default(),
+            r.label,
+            r.route.clone().unwrap_or_else(|| "dex".into()),
+            r.activity.clone().unwrap_or_else(|| "—".into())
+        );
+    }
+    Ok(())
+}
+
+fn cmd_permissions(package: &str) -> Result<(), String> {
+    let root = alr_root();
+    let rec = load_record(&root, package)?;
+    println!("{} declared permissions:", rec.package);
+    if rec.permissions.is_empty() {
+        println!("  (none)");
+    }
+    for p in &rec.permissions {
+        println!("  {p}");
+    }
+    println!();
+    println!("Note: Phase 1 reports declared permissions; runtime permission enforcement");
+    println!("(SEC-02) is part of the Phase 2 sandbox broker work.");
+    Ok(())
+}
+
+fn cmd_uninstall(package: &str, purge: bool) -> Result<(), String> {
+    let root = alr_root();
+    let rec = load_record(&root, package)?;
+    let dir = app_dir(&root, package);
+    let desktop = applications_dir().join(format!("{package}.desktop"));
+    let _ = fs::remove_file(&desktop);
+    if purge {
+        fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+    } else {
+        // PRD §5: uninstall removes launch entries and package code; data stays until --purge.
+        let _ = fs::remove_dir_all(dir.join("apks"));
+        let _ = fs::remove_file(dir.join("app.json"));
+        let _ = fs::remove_dir_all(dir.join("cache"));
+    }
+    if purge {
+        println!("uninstalled {} (purged data)", rec.package);
+    } else {
+        println!(
+            "uninstalled {} (package code removed; data kept in {}/data — use --purge to remove)",
+            rec.package,
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// run / logs
+// ---------------------------------------------------------------------------
+
+struct PrintHost {
+    file: fs::File,
+    pid: u32,
+    lines: usize,
+}
+
+impl Host for PrintHost {
+    fn log(&mut self, level: char, tag: &str, msg: &str) {
+        let line = format!("{level}/{tag:<20}({:>5}): {msg}", self.pid);
+        println!("{line}");
+        let _ = writeln!(self.file, "{line}");
+        self.lines += 1;
+    }
+}
+
+fn cmd_run(package: &str, json: bool, isolate: bool) -> Result<(), String> {
+    if isolate && std::env::var("ALR_SANDBOX_WORKER").is_err() {
+        return spawn_isolated_worker(package, json);
+    }
+    let root = alr_root();
+    let rec = load_record(&root, package)?;
+    let dir = app_dir(&root, package);
+    let activity = rec
+        .activity
+        .clone()
+        .ok_or_else(|| format!("{} has no launchable activity (declares no activity with MAIN/LAUNCHER intent filter)", package))?;
+
+    // Collect DEX files from base + splits
+    let mut dex_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut native_libs: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in &rec.apk_files {
+        let p = dir.join("apks").join(name);
+        let zip = alr_apk::zip::Zip::open(&p)?;
+        for e in &zip.entries {
+            if e.name.ends_with(".dex") && !e.name.contains('/') {
+                dex_files.push((e.name.clone(), zip.read(&e.name)?));
+            }
+            if let Some(abi) = &rec.abi {
+                if let Some(rest) = e.name.strip_prefix(&format!("lib/{abi}/")) {
+                    if !rest.contains('/') && rest.ends_with(".so") {
+                        if let Some(existing) = native_libs.iter().position(|(n, _)| n == rest) {
+                            let _ = existing;
+                        } else {
+                            native_libs.push((rest.to_string(), zip.read(&e.name)?));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cache_dir = dir.join("cache").join("native");
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+    let log_path = logs_dir.join("latest.log");
+    let file = fs::File::create(&log_path).map_err(|e| format!("log file: {e}"))?;
+
+    let pid = std::process::id();
+    let mut host = PrintHost { file, pid, lines: 0 };
+    if std::env::var("ALR_SANDBOX_WORKER").is_ok() {
+        if let Err(e) = unsafe { sys::mask_tmp_and_home(&dir) } {
+            host.log('W', "Sandbox", &format!("path masking failed: {e}"));
+        }
+        let ev = sys::sandbox_evidence();
+        let get = |k: &str| {
+            ev.iter()
+                .find(|(ek, _)| ek == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        host.log(
+            'I',
+            "Sandbox",
+            &format!(
+                "isolated run: uid_inside={} hostname={} home_entries={} tmp_entries={} net_interfaces={}",
+                get("uid_inside"),
+                get("hostname"),
+                get("home_entries"),
+                get("tmp_entries"),
+                get("net_interfaces")
+            ),
+        );
+        let host_ns_raw = std::env::var("ALR_HOST_NS").unwrap_or_default();
+        let mut host_ns: Vec<(String, String)> = host_ns_raw
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        host_ns.sort();
+        let hget = |k: &str| {
+            host_ns
+                .iter()
+                .find(|(hk, _)| hk == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        host.log(
+            'I',
+            "Sandbox",
+            &format!(
+                "namespaces (host -> sandbox): user {} -> {}, mnt {} -> {}, net {} -> {}, uts {} -> {}, ipc {} -> {}",
+                hget("ns_user"),
+                get("ns_user"),
+                hget("ns_mnt"),
+                get("ns_mnt"),
+                hget("ns_net"),
+                get("ns_net"),
+                hget("ns_uts"),
+                get("ns_uts"),
+                hget("ns_ipc"),
+                get("ns_ipc"),
+            ),
+        );
+        let mut map = std::collections::BTreeMap::new();
+        for (k, v) in &host_ns {
+            map.insert(format!("host_{k}"), v.clone());
+        }
+        for (k, v) in &ev {
+            map.insert(k.clone(), v.clone());
+        }
+        let iso_path = logs_dir.join("isolation.json");
+        let _ = fs::write(
+            &iso_path,
+            serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?,
+        );
+        let _ = host.lines;
+    }
+    host.log(
+        'I',
+        "alr",
+        &format!(
+            "starting {} v{} ({}) | profile={} route={} | {}",
+            rec.package,
+            rec.version_name.clone().unwrap_or_default(),
+            rec.label,
+            rec.abi.clone().unwrap_or_else(|| "dex-only".into()),
+            rec.route.clone().unwrap_or_else(|| "dex".into()),
+            PHASE
+        ),
+    );
+    let input = alr_runtime::RunInput {
+        package: rec.package.clone(),
+        activity: activity.clone(),
+        dex_files,
+        native_libs,
+        cache_dir,
+    };
+    let report = alr_runtime::run(input, &mut host)?;
+    host.log(
+        'I',
+        "alr",
+        &format!(
+            "session finished: {} dex method(s) executed, {} DEX step(s), {} log line(s)",
+            report.classes_executed.len(),
+            report.steps,
+            host.lines
+        ),
+    );
+    if let Some(n) = report.native.first() {
+        host.log(
+            'I',
+            "alr",
+            &format!(
+                "native library {} loaded, JNI_OnLoad={:?}",
+                n.name, n.jni_on_load_version
+            ),
+        );
+    }
+    let report_path = logs_dir.join("last-run.json");
+    fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    if json {
+        return print_json(&report);
+    }
+    if !report.unresolved.is_empty() {
+        println!("unresolved (stubbed) calls: {}", report.unresolved.join(", "));
+    }
+    println!("log saved to {}", log_path.display());
+    Ok(())
+}
+
+fn cmd_logs(package: &str, lines: usize) -> Result<(), String> {
+    let root = alr_root();
+    let _ = load_record(&root, package)?;
+    let path = app_dir(&root, package).join("logs").join("latest.log");
+    let text = fs::read_to_string(&path).map_err(|_| format!("no logs for {package} yet (run it first)"))?;
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for l in &all[start..] {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+
+// ---------------------------------------------------------------------------
+// Sandboxed execution and Binder probe
+// ---------------------------------------------------------------------------
+
+fn spawn_isolated_worker(package: &str, json: bool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__worker").arg(package);
+    if json {
+        cmd.arg("--json");
+    }
+    cmd.env("ALR_SANDBOX_WORKER", "1");
+    let host_ns: Vec<String> = sys::host_ns_inodes()
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    cmd.env("ALR_HOST_NS", host_ns.join(";"));
+    unsafe {
+        cmd.pre_exec(|| {
+            sys::sandbox_setup().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+    }
+    let status = cmd.status().map_err(|e| format!("spawn sandboxed worker: {e}"))?;
+    if !status.success() {
+        return Err(format!("sandboxed run failed ({status})"));
+    }
+    Ok(())
+}
+
+fn cmd_binder_probe(json: bool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__binder-probe");
+    unsafe {
+        cmd.pre_exec(|| {
+            sys::probe_mount_ns_setup()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+    }
+    let out = cmd.output().map_err(|e| format!("spawn binder probe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "binder probe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let probe: sys::BinderProbe = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("binder probe output: {e}: {}", String::from_utf8_lossy(&out.stdout)))?;
+    if json {
+        return print_json(&probe);
+    }
+    println!("binder probe (inside an unprivileged user+mount namespace):");
+    println!("  kernel binderfs registered : {}", probe.kernel_binderfs);
+    println!("  binderfs mounted           : {}", probe.binderfs_mounted);
+    println!("  device added (BINDER_CTL_ADD): {} ({})", probe.device_added, probe.device_path);
+    println!(
+        "  BINDER_VERSION ioctl       : {}",
+        probe
+            .ioctl_protocol_version
+            .map(|v| format!("protocol version {v}"))
+            .unwrap_or_else(|| "failed".into())
+    );
+    println!("  BINDER_WRITE_READ BC_ENTER_LOOPER: {}", probe.write_read_enter_looper_ok);
+    if let Some(e) = &probe.error {
+        println!("  error: {e}");
+    }
+    if probe.binderfs_mounted && probe.ioctl_protocol_version.is_some() && probe.write_read_enter_looper_ok {
+        println!("=> Linux kernel Binder device is operational on this host.");
+    }
+    Ok(())
+}
+
+fn run_binder_probe_child() -> Result<(), String> {
+    let probe = sys::binder_probe();
+    println!("{}", serde_json::to_string(&probe).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bionic / ART spike (real Android 16 userspace on the Linux host)
+// ---------------------------------------------------------------------------
+
+fn default_sysroot() -> Option<String> {
+    if let Ok(s) = std::env::var("ALR_ANDROID_SYSROOT") {
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let p = PathBuf::from(home).join(".cache/alr/android16/sysroot");
+    if p.join("system/bin").is_dir() {
+        return Some(p.display().to_string());
+    }
+    None
+}
+
+fn sysroot_default(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut sysroot: Option<String> = default_sysroot();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--sysroot" {
+            i += 1;
+            sysroot = args.get(i).cloned();
+        } else {
+            rest.push(args[i].clone());
+        }
+        i += 1;
+    }
+    (sysroot, rest)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn lib_search_path(sysroot: &Path) -> String {
+    let mut dirs: Vec<String> = vec![
+        "/system/lib64".into(),
+        "/system_ext/lib64".into(),
+        "/product/lib64".into(),
+        "/vendor/lib64".into(),
+    ];
+    if let Ok(rd) = fs::read_dir(sysroot.join("apex")) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+            .collect();
+        names.sort();
+        for a in names {
+            let l = format!("/apex/{a}/lib64");
+            if sysroot.join(l.trim_start_matches('/')).is_dir() {
+                dirs.push(l);
+            }
+            let b = format!("/apex/{a}/lib64/bionic");
+            if sysroot.join(b.trim_start_matches('/')).is_dir() {
+                dirs.push(b);
+            }
+        }
+    }
+    dirs.join(":")
+}
+
+/// Write a linker configuration for the extracted Android sysroot if it is missing.
+/// Bionic's libnativeloader requires per-APEX exported namespaces during ART startup;
+/// this reproduces the relevant subset of what linkerconfig generates on-device.
+fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
+    let dir = sysroot.join("linkerconfig");
+    let cfg = dir.join("ld.config.txt");
+    if cfg.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("linkerconfig: {e}"))?;
+    let mut apexes: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(sysroot.join("apex")) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                if let Some(n) = e.file_name().to_str() {
+                    apexes.push(n.to_string());
+                }
+            }
+        }
+    }
+    apexes.sort();
+    let libdirs: Vec<String> = lib_search_path(sysroot).split(':').map(|s| s.to_string()).collect();
+    let permitted = ["/system", "/system_ext", "/product", "/vendor", "/apex", "/data"];
+    let names: Vec<String> = apexes.iter().map(|a| a.replace('.', "_")).collect();
+    let mut out = String::new();
+    out.push_str("dir.default = /apex\ndir.system = /system\ndir.system_ext = /system_ext\ndir.product = /product\ndir.vendor = /vendor\ndir.legacy = /system\ndir.legacy = /system_ext\ndir.legacy = /product\ndir.legacy = /vendor\ndir.legacy = /data\n\n");
+    for sec in ["default", "system", "system_ext", "product", "vendor", "legacy"] {
+        out.push_str(&format!("[{sec}]\n"));
+        out.push_str(&format!("additional.namespaces = {}\n", names.join(",")));
+        out.push_str("namespace.default.isolated = false\nnamespace.default.visible = true\n");
+        for (i, d) in libdirs.iter().enumerate() {
+            out.push_str(&format!(
+                "namespace.default.search.paths {} {d}\n",
+                if i == 0 { "=" } else { "+=" }
+            ));
+        }
+        for (i, d) in permitted.iter().enumerate() {
+            out.push_str(&format!(
+                "namespace.default.permitted.paths {} {d}\n",
+                if i == 0 { "=" } else { "+=" }
+            ));
+        }
+        for (a, n) in apexes.iter().zip(names.iter()) {
+            out.push_str(&format!("namespace.{n}.isolated = true\nnamespace.{n}.visible = true\n"));
+            out.push_str(&format!("namespace.{n}.search.paths = /apex/{a}/${{LIB}}\n"));
+            out.push_str(&format!("namespace.{n}.permitted.paths = /apex/{a}/${{LIB}}\n"));
+            out.push_str(&format!("namespace.{n}.permitted.paths += /apex/{a}\n"));
+            out.push_str(&format!("namespace.{n}.permitted.paths += /system/${{LIB}}\n"));
+            out.push_str(&format!("namespace.{n}.permitted.paths += /system/framework\n"));
+            out.push_str(&format!("namespace.{n}.permitted.paths += /data\n"));
+        }
+        out.push_str(&format!("namespace.default.links = {}\n", names.join(",")));
+        for n in &names {
+            out.push_str(&format!("namespace.default.link.{n}.allow_all_shared_libs = true\n"));
+        }
+        for n in &names {
+            out.push_str(&format!("namespace.{n}.links = default\n"));
+            out.push_str(&format!("namespace.{n}.link.default.allow_all_shared_libs = true\n"));
+        }
+        out.push('\n');
+    }
+    fs::write(&cfg, out).map_err(|e| format!("write ld.config.txt: {e}"))?;
+    Ok(())
+}
+
+/// Run a Bionic ELF binary (or ART) from the extracted Android sysroot inside a
+/// user-namespace chroot. Bionic's linker, libc and the ART runtime execute natively on
+/// the host Linux kernel; no instruction translation is involved.
+fn run_in_sysroot(sysroot: &Path, cmd: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if !sysroot.join("system/bin/linker64").exists() && !sysroot.join("system/bin").is_dir() {
+        return Err(format!(
+            "sysroot {} does not look like an extracted Android system image (missing system/bin).\nFetch one with scripts/fetch-android16-sysroot.sh and pass --sysroot or set ALR_ANDROID_SYSROOT.",
+            sysroot.display()
+        ));
+    }
+    ensure_linker_config(sysroot)?;
+    for d in ["proc", "dev", "tmp"] {
+        let _ = fs::create_dir_all(sysroot.join(d));
+    }
+    for f in ["null", "zero", "urandom", "random"] {
+        let p = sysroot.join("dev").join(f);
+        if !p.exists() {
+            let _ = fs::write(&p, b"");
+        }
+    }
+    let libpath = lib_search_path(sysroot);
+    let art = "/apex/com.android.art";
+    let boot = format!(
+        "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
+    );
+    // New PID namespace semantics: the first *forked* child of the unshared process becomes
+    // PID 1 and owns the namespace. The outer sh therefore does nothing but hand off to an
+    // inner sh (with `; exit $?` so it really forks) which does all mounts and the chroot.
+    let script = format!(
+        r#"S="$1"; shift
+export LD_LIBRARY_PATH={libpath}
+export DEX2OATBOOTCLASSPATH={boot}
+export BOOTCLASSPATH={boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar
+export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_ART_ROOT=/apex/com.android.art
+export ANDROID_I18N_ROOT=/apex/com.android.i18n ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
+export ANDROID_CONSCRYPT_ROOT=/apex/com.android.conscrypt
+/bin/sh -c 'S="$1"; shift; mount --make-rprivate / 2>/dev/null || true; for d in null zero urandom random; do mount --bind "/dev/$d" "$S/dev/$d" 2>/dev/null || true; done; mount -t tmpfs tmpfs "$S/tmp" 2>/dev/null || true; mount -t proc proc "$S/proc" 2>/dev/null || true; export PATH=/system/bin:/system/xbin; exec /usr/bin/chroot "$S" "$@"' alr-child "$S" "$@"
+exit $?
+"#,
+        libpath = shell_quote(&libpath),
+        boot = shell_quote(&boot)
+    );
+    let mut c = std::process::Command::new("/bin/sh");
+    c.arg("-c").arg(&script).arg("alr-sysroot").arg(sysroot);
+    for a in cmd {
+        c.arg(a);
+    }
+    unsafe {
+        c.pre_exec(|| {
+            sys::probe_mount_ns_setup()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+    }
+    let status = c.status().map_err(|e| format!("spawn sysroot helper: {e}"))?;
+    if !status.success() {
+        return Err(format!("command exited with {status}"));
+    }
+    Ok(())
+}
+
+/// `alr bionic --sysroot DIR <program> [args...]`
+fn cmd_bionic(args: &[String], json: bool) -> Result<(), String> {
+    let (sysroot, rest) = sysroot_default(args);
+    let sysroot = sysroot.ok_or("usage: alr bionic --sysroot <android-sysroot> <program> [args...]")?;
+    if rest.is_empty() {
+        return Err("alr bionic: no program given".into());
+    }
+    let started = std::time::Instant::now();
+    let mut cmd = rest.clone();
+    // If the program is an executable (has an ELF interpreter), invoke it through linker64.
+    let prog_host = PathBuf::from(&sysroot).join(cmd[0].trim_start_matches('/'));
+    let needs_linker = fs::read(&prog_host)
+        .ok()
+        .map(|b| alr_apk::elf::parse(&b).is_ok())
+        .unwrap_or(false)
+        && !cmd[0].ends_with("linker64");
+    if needs_linker {
+        cmd.insert(0, "/system/bin/linker64".into());
+    }
+    let result = run_in_sysroot(Path::new(&sysroot), &cmd);
+    let elapsed = started.elapsed();
+    match &result {
+        Ok(()) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "mode": "bionic",
+                    "sysroot": sysroot,
+                    "argv": cmd,
+                    "exit": "ok",
+                    "elapsed_ms": elapsed.as_millis() as u64,
+                }))?;
+            } else {
+                eprintln!("alr bionic: exited ok in {} ms (no translation; Android 16 Bionic on host kernel)", elapsed.as_millis());
+            }
+        }
+        Err(e) => return Err(format!("{e}")),
+    }
+    if json { Ok(()) } else { result }
+}
+
+/// `alr art --sysroot DIR <dex> <MainClass> [args...]` — run a standalone DEX on the real
+/// Android 16 ART runtime (dalvikvm64) from the extracted sysroot.
+fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
+    // --lib <path> installs a JNI .so into the sysroot before running (for System.loadLibrary).
+    let (sysroot, rest_all) = sysroot_default(args);
+    let mut libs: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut it = rest_all.into_iter().peekable();
+    while let Some(a) = it.next() {
+        if a == "--lib" {
+            if let Some(l) = it.next() {
+                libs.push(l);
+            }
+        } else {
+            rest.push(a);
+        }
+    }
+    let sysroot = sysroot.ok_or("usage: alr art --sysroot <android-sysroot> [--lib <so>]... <dex> <MainClass> [args...]")?;
+    if rest.len() < 2 {
+        return Err("alr art: expected <dex> <MainClass>".into());
+    }
+    let dex = PathBuf::from(&rest[0]);
+    if !dex.exists() {
+        return Err(format!("alr art: {} not found", dex.display()));
+    }
+    let main_class = rest[1].clone();
+    let extra = &rest[2..];
+    let sysroot_path = PathBuf::from(&sysroot);
+    ensure_linker_config(&sysroot_path)?;
+    let run_dir = sysroot_path.join("data/alr-run");
+    fs::create_dir_all(&run_dir).map_err(|e| format!("create {}: {e}", run_dir.display()))?;
+    let name = dex.file_name().and_then(|n| n.to_str()).unwrap_or("app.dex").to_string();
+    let dest = run_dir.join(&name);
+    fs::copy(&dex, &dest).map_err(|e| format!("copy dex: {e}"))?;
+    for l in &libs {
+        let lp = PathBuf::from(l);
+        let lname = lp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("bad --lib name")?
+            .to_string();
+        let destdir = sysroot_path.join("system/lib64");
+        fs::create_dir_all(&destdir).map_err(|e| e.to_string())?;
+        fs::copy(&lp, destdir.join(&lname)).map_err(|e| format!("copy lib {l}: {e}"))?;
+    }
+    let mut cmd = vec![
+        "/apex/com.android.art/bin/dalvikvm64".to_string(),
+        "-cp".to_string(),
+        format!("/data/alr-run/{name}"),
+        main_class.clone(),
+    ];
+    cmd.extend(extra.iter().cloned());
+    let started = std::time::Instant::now();
+    run_in_sysroot(&sysroot_path, &cmd)?;
+    if json {
+        print_json(&serde_json::json!({
+            "mode": "art",
+            "sysroot": sysroot,
+            "dex": dex.display().to_string(),
+            "main_class": main_class,
+            "runtime": "/apex/com.android.art/bin/dalvikvm64",
+            "exit": "ok",
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+    } else {
+        eprintln!("alr art: dalvikvm64 finished ok in {} ms (real ART from Android 16 system image)", started.elapsed().as_millis());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// audit (Phase 0 dependency auditor, PRD §12.1)
+// ---------------------------------------------------------------------------
+
+fn cmd_audit(args: &[String]) -> Result<(), String> {
+    let mut root: Option<String> = None;
+    let mut sources: Vec<String> = Vec::new();
+    let mut out_dir: Option<String> = None;
+    let mut profiles_file: Option<String> = None;
+    let mut include_symbols = true;
+    let mut include_java_api = true;
+    let mut print_report = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                root = args.get(i).cloned();
+            }
+            "--src" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    sources.push(s.clone());
+                }
+            }
+            "--out" => {
+                i += 1;
+                out_dir = args.get(i).cloned();
+            }
+            "--profiles" => {
+                i += 1;
+                profiles_file = args.get(i).cloned();
+            }
+            "--no-symbols" => include_symbols = false,
+            "--no-java-api" => include_java_api = false,
+            "--print" => print_report = true,
+            other => return Err(format!("audit: unknown option {other}")),
+        }
+        i += 1;
+    }
+    let root = root.ok_or("usage: alr audit --root <filesystem-root> [--src <aosp-src-dir>]... [--out <dir>]")?;
+    let root_path = PathBuf::from(&root);
+    if !root_path.is_dir() {
+        return Err(format!("audit: root {} is not a directory", root_path.display()));
+    }
+    let opts = alr_audit::ScanOptions {
+        include_symbols,
+        include_java_api,
+        classify_tsv: Some(alr_audit::DEFAULT_CLASSIFY.to_string()),
+    };
+    let mut graph = alr_audit::scan_root(&root_path, &opts);
+
+    if !sources.is_empty() {
+        let dirs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let extra = alr_audit::scan_sources(&dirs, Some(alr_audit::DEFAULT_CLASSIFY));
+        // merge: keep inventory nodes, add source nodes that do not collide
+        let existing: std::collections::BTreeSet<String> =
+            graph.nodes.iter().map(|n| n.id.clone()).collect();
+        for n in extra {
+            // public symbol maps attach to matching native library nodes when present
+            if n.kind == "public_symbol_map" {
+                if let Some(lib) = n.id.strip_prefix("native-symbols:") {
+                    let native_id = format!("native:{lib}");
+                    if let Some(target) = graph.nodes.iter_mut().find(|x| x.id == native_id) {
+                        target.evidence.push(format!(
+                            "public symbol map: {} ({} symbols)",
+                            n.source_path.clone().unwrap_or_default(),
+                            n.symbols.len()
+                        ));
+                        target.notes = format!(
+                            "{}{}public_symbols={}",
+                            target.notes,
+                            if target.notes.is_empty() { "" } else { " " },
+                            n.symbols.len()
+                        );
+                        continue;
+                    }
+                }
+            }
+            if !existing.contains(&n.id) {
+                graph.nodes.push(n);
+            }
+        }
+        graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    let profiles_json = match &profiles_file {
+        Some(f) => fs::read_to_string(f).map_err(|e| format!("profiles file {f}: {e}"))?,
+        None => alr_audit::DEFAULT_PROFILES.to_string(),
+    };
+    let closures = alr_audit::closure_all(&graph, &profiles_json)?;
+    let report = alr_audit::render_report(&graph, &closures);
+
+    if let Some(out) = &out_dir {
+        let out_path = PathBuf::from(out);
+        fs::create_dir_all(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?;
+        fs::write(
+            out_path.join("inventory.json"),
+            serde_json::to_vec_pretty(&graph).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            out_path.join("closure.json"),
+            serde_json::to_vec_pretty(&closures).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(out_path.join("report.md"), &report).map_err(|e| e.to_string())?;
+        println!("audit written to {}/inventory.json, closure.json, report.md", out_path.display());
+    }
+    if print_report || out_dir.is_none() {
+        print!("{report}");
+    } else {
+        // concise summary
+        println!(
+            "inventory: {} nodes, {} edges, {} files scanned, {} skipped",
+            graph.nodes.len(),
+            graph.edges.len(),
+            graph.scanned_files,
+            graph.skipped_files
+        );
+        for c in &closures {
+            println!(
+                "profile {:<14} closure={:<4} classified={:<4} coverage={:.1}% roots_missing={} deps_missing={}",
+                c.profile,
+                c.total,
+                c.classified,
+                c.coverage * 100.0,
+                c.roots_missing.len(),
+                c.missing_dependencies.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn usage() -> &'static str {
+    "usage: alr <command> [options]\n\
+     \n\
+     commands:\n\
+       doctor [--json]                    host capability and backend diagnostics\n\
+       inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
+       install [--splits] <apk>... [--json]  verify and install a package\n\
+       list [--json]                      list installed packages\n\
+       run <package> [--isolate] [--json] start the app (DEX interpreter + native bridge; --isolate uses user/mount/net/ipc/uts namespaces)\n\
+       logs <package> [-n N]              show the last run's log\n\
+       permissions <package>              show declared permissions\n\
+       uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
+       binder probe [--json]              mount binderfs in a user namespace and probe the Binder driver
+       bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
+       art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
+       audit --root <root> [--src <dir>]... [--out <dir>] [--print]
+                                          Phase 0 dependency inventory, profile closure, coverage
+       version                            print version and phase"
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        println!("{}", usage());
+        std::process::exit(2);
+    }
+    let command = args[0].as_str();
+    if command == "bionic" || command == "art" {
+        let positional_or_flags: Vec<String> = args[1..]
+            .iter()
+            .filter(|a| *a != "--json")
+            .cloned()
+            .collect();
+        let json = args[1..].iter().any(|a| a == "--json");
+        let _ = &positional_or_flags;
+        let result = if command == "bionic" {
+            cmd_bionic(&positional_or_flags, json)
+        } else {
+            cmd_art(&positional_or_flags, json)
+        };
+        if let Err(e) = result {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "audit" {
+        if let Err(e) = cmd_audit(&args[1..]) {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "__binder-probe" {
+        if let Err(e) = run_binder_probe_child() {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut json = false;
+    let mut purge = false;
+    let mut isolate = false;
+    let mut log_lines = 20usize;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--purge" => purge = true,
+            "--isolate" | "--sandbox" => isolate = true,
+            "--splits" => {}
+            "-n" => {
+                i += 1;
+                log_lines = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(20);
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return;
+            }
+            other if other.starts_with("--root=") => {
+                std::env::set_var("ALR_ROOT", &other["--root=".len()..]);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let result = match command {
+        "doctor" => cmd_doctor(json),
+        "inspect" => cmd_inspect(&positional, json),
+        "install" => cmd_install(&positional, json),
+        "list" => cmd_list(json),
+        "run" | "__worker" => match positional.first() {
+            Some(p) => cmd_run(p, json, isolate),
+            None => Err("usage: alr run <package>".into()),
+        },
+        "binder" => {
+            if positional.first().map(|s| s.as_str()) != Some("probe") {
+                Err("usage: alr binder probe [--json]".into())
+            } else {
+                cmd_binder_probe(json)
+            }
+        }
+        "logs" => match positional.first() {
+            Some(p) => cmd_logs(p, log_lines),
+            None => Err("usage: alr logs <package>".into()),
+        },
+        "permissions" => match positional.first() {
+            Some(p) => cmd_permissions(p),
+            None => Err("usage: alr permissions <package>".into()),
+        },
+        "uninstall" => match positional.first() {
+            Some(p) => cmd_uninstall(p, purge),
+            None => Err("usage: alr uninstall [--purge] <package>".into()),
+        },
+        "version" => {
+            println!("alr {} ({})", env!("CARGO_PKG_VERSION"), PHASE);
+            Ok(())
+        }
+        "help" => {
+            println!("{}", usage());
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}\n\n{}", usage())),
+    };
+    if let Err(e) = result {
+        eprintln!("alr: error: {e}");
+        std::process::exit(1);
+    }
+}

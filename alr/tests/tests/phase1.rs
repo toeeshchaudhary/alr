@@ -1,0 +1,438 @@
+//! Phase 1 end-to-end tests: fixture generation, `alr inspect`, install/run/uninstall
+//! against the real `alr` binary (PRD §10 P0 acceptance criteria: PKG-01..03, RUN-01,
+//! OPS-01).
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn target_dir() -> PathBuf {
+    // Test binaries may live in <target>/<profile>/deps or <target>/<profile>/build/.../out.
+    // Walk up until we find the directory holding the workspace binaries.
+    let exe = std::env::current_exe().unwrap();
+    let mut dir = exe.parent().unwrap().to_path_buf();
+    loop {
+        if dir.join("alr").exists() && dir.join("alr-fixtures").exists() {
+            return dir;
+        }
+        match dir.parent() {
+            Some(p) => dir = p.to_path_buf(),
+            None => panic!("could not find target dir with alr binaries from {}", exe.display()),
+        }
+    }
+}
+
+fn alr_bin() -> PathBuf {
+    let p = target_dir().join("alr");
+    assert!(
+        p.exists(),
+        "{} not found — run `cargo build --workspace` before `cargo test`",
+        p.display()
+    );
+    p
+}
+
+fn fixtures_dir() -> PathBuf {
+    use std::sync::{Mutex, OnceLock};
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    DIR.get_or_init(|| {
+        let dir = target_dir().join("test-fixtures");
+        let marker = dir.join("HelloJni.dex");
+        if !marker.exists() {
+            let status = Command::new(target_dir().join("alr-fixtures"))
+                .arg(&dir)
+                .status()
+                .expect("run alr-fixtures");
+            assert!(status.success(), "alr-fixtures failed");
+        }
+        dir
+    })
+    .clone()
+}
+
+fn fixture(name: &str) -> String {
+    fixtures_dir().join(name).display().to_string()
+}
+
+fn workdir(name: &str) -> (PathBuf, PathBuf) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let uniq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let base = std::env::temp_dir().join(format!(
+        "alr-test-{}-{}-{}",
+        std::process::id(),
+        name,
+        uniq
+    ));
+    let root = base.join("root");
+    let xdg = base.join("xdg");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    (root, xdg)
+}
+
+fn run_alr(root: &Path, xdg: &Path, args: &[&str]) -> Output {
+    Command::new(alr_bin())
+        .args(args)
+        .env("ALR_ROOT", root)
+        .env("XDG_DATA_HOME", xdg)
+        .output()
+        .expect("run alr")
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON: {e}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn inspect_json(paths: &[&str]) -> Value {
+    let (root, xdg) = workdir("inspect");
+    let mut args = vec!["inspect", "--json"];
+    args.extend_from_slice(paths);
+    let out = run_alr(&root, &xdg, &args);
+    assert!(
+        out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    json_of(&out)
+}
+
+#[test]
+fn inspect_dex_only_package() {
+    let v = inspect_json(&[&fixture("hello-dex.apk")]);
+    assert_eq!(v["package"], "com.example.hello");
+    assert_eq!(v["version_code"], 1);
+    assert_eq!(v["label"], "Hello DEX");
+    assert_eq!(v["base"]["signature"]["verified"], true);
+    assert_eq!(v["base"]["dex_class_count"], 1);
+    assert_eq!(v["selected_abi"], Value::Null);
+    assert!(v["abis"].as_array().unwrap().is_empty());
+    assert_eq!(v["base"]["permissions"][0], "android.permission.INTERNET");
+    assert_eq!(v["base"]["min_sdk"], 34);
+    assert_eq!(v["base"]["target_sdk"], 36);
+    // launcher detection
+    let comps = v["base"]["components"].as_array().unwrap();
+    let act = &comps[0];
+    assert_eq!(act["name"], "com.example.hello.MainActivity");
+    assert_eq!(act["launcher"], true);
+}
+
+#[test]
+fn inspect_native_package_selects_host_abi() {
+    let v = inspect_json(&[&fixture("hello-native.apk")]);
+    assert_eq!(v["selected_abi"], "x86_64");
+    assert_eq!(v["selected_route"], "native");
+    let cands = v["candidates"].as_array().unwrap();
+    let x86 = cands.iter().find(|c| c["abi"] == "x86_64").unwrap();
+    assert_eq!(x86["complete"], true);
+    assert_eq!(x86["host_native"], true);
+    assert_eq!(x86["translation_available"], true);
+    let arm = cands.iter().find(|c| c["abi"] == "arm64-v8a").unwrap();
+    assert_eq!(arm["route"], "dbt");
+    assert_eq!(arm["host_native"], false);
+    // DBT is not integrated in Phase 1: reported honestly as unavailable
+    assert_eq!(arm["translation_available"], false);
+    // ELF inspection finds real DT_NEEDED on the host-compiled library
+    let base_libs = v["base"]["libs"].as_array().unwrap();
+    let x86lib = base_libs.iter().find(|l| l["abi"] == "x86_64").unwrap();
+    assert_eq!(x86lib["elf"]["abi"], "x86_64");
+    assert!(x86lib["elf"]["needed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap().starts_with("libc.so")));
+}
+
+#[test]
+fn inspect_arm64_only_requires_translation() {
+    let v = inspect_json(&[&fixture("arm64-only.apk")]);
+    assert_eq!(v["selected_abi"], Value::Null);
+    let c = &v["candidates"][0];
+    assert_eq!(c["abi"], "arm64-v8a");
+    assert_eq!(c["route"], "dbt");
+    assert_eq!(c["translation_available"], false);
+}
+
+#[test]
+fn inspect_split_apk_set() {
+    let v = inspect_json(&[
+        &fixture("split-base.apk"),
+        &fixture("split_config.x86_64.apk"),
+    ]);
+    assert_eq!(v["package"], "com.example.splitapp");
+    assert_eq!(v["splits"].as_array().unwrap().len(), 1);
+    assert_eq!(v["splits"][0]["split"], "config.x86_64");
+    assert_eq!(v["selected_abi"], "x86_64");
+    assert_eq!(v["selected_route"], "native");
+    assert_eq!(v["abis"][0], "x86_64");
+}
+
+#[test]
+fn mismatched_split_package_is_rejected() {
+    let (root, xdg) = workdir("split-mismatch");
+    let out = run_alr(
+        &root,
+        &xdg,
+        &[
+            "inspect",
+            "--json",
+            &fixture("split-base.apk"),
+            &fixture("hello-dex.apk"),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("belongs to package"), "stderr: {err}");
+}
+
+#[test]
+fn tampered_apk_fails_signature_digest() {
+    let v = inspect_json(&[&fixture("tampered.apk")]);
+    assert_eq!(v["base"]["signature"]["verified"], false);
+    let signer = &v["base"]["signature"]["v2"]["signers"][0];
+    assert_eq!(signer["digest_ok"], false);
+    assert_eq!(signer["signature_ok"], true); // signature itself valid, payload changed
+}
+
+#[test]
+fn unsigned_apk_reports_missing_signing_block() {
+    let v = inspect_json(&[&fixture("unsigned.apk")]);
+    assert_eq!(v["base"]["signature"]["verified"], false);
+    assert_eq!(v["base"]["signature"]["v2"], Value::Null);
+    let notes = serde_json::to_string(&v["base"]["signature"]["notes"]).unwrap();
+    assert!(notes.contains("no APK Signing Block"));
+}
+
+#[test]
+fn install_and_run_dex_app() {
+    let (root, xdg) = workdir("run-dex");
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Desktop entry created (INT-01 groundwork)
+    let desktop = xdg.join("applications/com.example.hello.desktop");
+    assert!(desktop.exists());
+    let dt = std::fs::read_to_string(&desktop).unwrap();
+    assert!(dt.contains("Exec=alr run com.example.hello"));
+    assert!(dt.contains("Name=Hello DEX"));
+
+    let out = run_alr(&root, &xdg, &["run", "com.example.hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("hello from DEX (com/example/hello/MainActivity)"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Displayed com.example.hello/com.example.hello.MainActivity"));
+
+    // Machine-readable run report
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(root.join("apps/com.example.hello/logs/last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["dex_version"], "035");
+    let executed = report["classes_executed"].as_array().unwrap();
+    assert!(executed.iter().any(|e| {
+        let s = e.as_str().unwrap();
+        s.contains("MainActivity") && s.contains("onCreate")
+    }));
+    assert!(report["unresolved"].as_array().unwrap().is_empty());
+
+    // logs command replays the log
+    let out = run_alr(&root, &xdg, &["logs", "com.example.hello", "-n", "30"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello from DEX"));
+
+    // list shows it
+    let out = run_alr(&root, &xdg, &["list", "--json"]);
+    let list = json_of(&out);
+    assert_eq!(list[0]["package"], "com.example.hello");
+}
+
+#[test]
+fn install_and_run_native_app_with_jni_bridge() {
+    let (root, xdg) = workdir("run-native");
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // value produced by the host-compiled C library through our fake JNIEnv
+    assert!(stdout.contains("hello from native JNI"), "stdout: {stdout}");
+    assert!(stdout.contains("JNI_OnLoad -> 0x00010006"), "stdout: {stdout}");
+
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(root.join("apps/com.example.nativeapp/logs/last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["native"][0]["name"], "libhello.so");
+    assert_eq!(report["native"][0]["jni_on_load_version"], 0x0001_0006);
+    assert_eq!(report["jni_unimplemented_calls"], 0);
+    // NewStringUTF went through our fake JNIEnv table at the verified slot index.
+    assert!(report["jni_implemented_calls"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn install_rejects_arm64_only_without_translator() {
+    let (root, xdg) = workdir("arm64");
+    let out = run_alr(&root, &xdg, &["install", &fixture("arm64-only.apk")]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("DBT"), "stderr: {err}");
+    assert!(err.contains("arm64-v8a"), "stderr: {err}");
+    // nothing registered
+    let list = json_of(&run_alr(&root, &xdg, &["list", "--json"]));
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn install_rejects_tampered_apk() {
+    let (root, xdg) = workdir("tampered");
+    let out = run_alr(&root, &xdg, &["install", &fixture("tampered.apk")]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("signature verification failed"));
+}
+
+#[test]
+fn update_preserves_data_and_detects_signature_change() {
+    let (root, xdg) = workdir("update");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let data_file = root.join("apps/com.example.hello/data/state.txt");
+    std::fs::write(&data_file, b"save-game-state").unwrap();
+
+    // Same version, same APK set -> rejected as already installed
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already installed"));
+
+    // Update to versionCode 2 keeps data
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-dex-v2.apk")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(&data_file).unwrap(), b"save-game-state");
+    let list = json_of(&run_alr(&root, &xdg, &["list", "--json"]));
+    assert_eq!(list[0]["version_code"], 2);
+    assert_eq!(list[0]["version_name"], "2.0");
+
+    // A package signed by a different key must not update in place
+    let out = run_alr(&root, &xdg, &["install", &fixture("hello-dex-other.apk")]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("signature mismatch"));
+}
+
+#[test]
+fn uninstall_keeps_data_until_purge() {
+    let (root, xdg) = workdir("uninstall");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let data_file = root.join("apps/com.example.hello/data/state.txt");
+    std::fs::write(&data_file, b"keep-me").unwrap();
+    let desktop = xdg.join("applications/com.example.hello.desktop");
+    assert!(desktop.exists());
+
+    let out = run_alr(&root, &xdg, &["uninstall", "com.example.hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!desktop.exists());
+    assert!(data_file.exists(), "data must survive plain uninstall");
+    assert!(json_of(&run_alr(&root, &xdg, &["list", "--json"])).as_array().unwrap().is_empty());
+
+    // reinstall preserves data across reinstall too
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    assert_eq!(std::fs::read(&data_file).unwrap(), b"keep-me");
+
+    // purge removes everything
+    let out = run_alr(&root, &xdg, &["uninstall", "--purge", "com.example.hello"]);
+    assert!(out.status.success());
+    assert!(!root.join("apps/com.example.hello").exists());
+}
+
+#[test]
+fn permissions_and_doctor() {
+    let (root, xdg) = workdir("misc");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("android.permission.CAMERA"));
+    assert!(s.contains("android.permission.INTERNET"));
+
+    let out = run_alr(&root, &xdg, &["doctor", "--json"]);
+    assert!(out.status.success());
+    let v = json_of(&out);
+    assert!(v["checks"].as_array().unwrap().iter().any(|c| c["name"] == "host-arch"));
+    assert_eq!(v["capabilities"]["native-cross-isa-dbt"], "no (Phase 4; translation candidates not integrated)");
+    assert!(v["host_arch"] == "x86_64" || v["host_arch"] == "aarch64");
+}
+
+#[test]
+fn binder_probe_mounts_binderfs_and_queries_version() {
+    let (root, xdg) = workdir("binder");
+    let out = run_alr(&root, &xdg, &["binder", "probe", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    if v["kernel_binderfs"] == false {
+        eprintln!("skipping binder assertions: kernel has no binder filesystem");
+        return;
+    }
+    assert_eq!(v["binderfs_mounted"], true, "binderfs must mount in a user namespace");
+    assert_eq!(v["device_added"], true, "BINDER_CTL_ADD must create a binder device");
+    assert_eq!(v["ioctl_protocol_version"], 8, "BINDER_VERSION must report protocol 8");
+    assert_eq!(v["write_read_enter_looper_ok"], true);
+}
+
+#[test]
+fn isolated_run_uses_namespaces() {
+    let (root, xdg) = workdir("isolate");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.hello", "--isolate"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hello from DEX"), "app must run inside sandbox: {stdout}");
+    assert!(stdout.contains("hostname=alr-sandbox"), "stdout: {stdout}");
+    assert!(stdout.contains("uid_inside=0"), "stdout: {stdout}");
+    assert!(stdout.contains("net_interfaces=lo"), "stdout: {stdout}");
+
+    let iso_path = root.join("apps/com.example.hello/logs/isolation.json");
+    let iso: Value = serde_json::from_slice(&std::fs::read(&iso_path).unwrap()).unwrap();
+    for ns in ["user", "mnt", "net", "uts", "ipc"] {
+        let host = iso[format!("host_ns_{ns}")].as_str().unwrap();
+        let sandbox = iso[format!("ns_{ns}")].as_str().unwrap();
+        assert_ne!(host, sandbox, "{ns} namespace must differ from the host");
+    }
+    assert_eq!(iso["uid_inside"], "0");
+    assert_eq!(iso["hostname"], "alr-sandbox");
+}
+
+#[test]
+fn real_bionic_and_art_spikes() {
+    let sysroot = std::env::var("ALR_ANDROID_SYSROOT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default())
+    });
+    if !Path::new(&sysroot).join("system/bin").is_dir() {
+        eprintln!("skipping Bionic/ART spike test: no sysroot at {sysroot} (run scripts/fetch-android16-sysroot.sh)");
+        return;
+    }
+    let (root, xdg) = workdir("spikes");
+
+    // Real Android 16 Bionic binary (host kernel, no translation)
+    let out = run_alr(&root, &xdg, &["bionic", "--sysroot", &sysroot, "/system/bin/toybox", "echo", "bionic-spike-ok"]);
+    assert!(out.status.success(), "bionic failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bionic-spike-ok"), "stdout: {stdout}");
+
+    // Real Android 16 ART (dalvikvm64) executing a DEX built by alr-fixtures
+    let dex = fixture("HelloMain.dex");
+    let out = run_alr(&root, &xdg, &["art", "--sysroot", &sysroot, &dex, "Hello"]);
+    assert!(out.status.success(), "art failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("hello from real ART on Linux (Android 16 dalvikvm64)"),
+        "stdout: {stdout}"
+    );
+}

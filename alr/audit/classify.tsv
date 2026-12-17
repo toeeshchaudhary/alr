@@ -1,0 +1,85 @@
+# id_or_glob	disposition	profile	host_backends	license_review	notes
+# disposition: reuse | port | bridge | replace | optional | unclassified
+native:libc.so	reuse	bionic-core		approved	Bionic libc; host-ABI boundary library
+native:libm.so	reuse	bionic-core		approved	Bionic libm
+native:libdl.so	reuse	bionic-core		approved	Bionic libdl
+native:liblog.so	reuse	bionic-core		approved	Android logging
+native:libc++.so	reuse	bionic-core		approved	libc++_shared
+native:libc++_shared.so	reuse	bionic-core		approved	libc++_shared
+native:libbase.so	reuse	bionic-core		approved	AOSP base helpers
+native:libutils.so	reuse	bionic-core		approved	AOSP utils
+native:libcutils.so	reuse	bionic-core		approved	AOSP cutils
+native:libziparchive.so	reuse	bionic-core		approved	APK/ZIP access
+native:libandroidfw.so	reuse	bionic-core		approved	Resource/APK framework
+native:libnativehelper.so	reuse	bionic-core		approved	JNI helpers
+native:libnativewindow.so	port	core-graphics	wayland,dmabuf	approved	ANativeWindow
+native:libgui.so	port	core-graphics	wayland,dmabuf	approved	SurfaceFlinger client API
+native:libui.so	reuse	core-graphics		approved	Graphics types
+native:libEGL.so	bridge	core-graphics	wayland,mesa	approved	EGL over host Mesa
+native:libGLESv2.so	bridge	core-graphics	wayland,mesa	approved	GLES2 over host Mesa
+native:libGLESv3.so	bridge	core-graphics	wayland,mesa	approved	GLES3 over host Mesa
+native:libvulkan.so	bridge	core-graphics	wayland,mesa	approved	Vulkan loader
+native:libbinder.so	reuse	core-ipc	linux-binderfs	approved	Binder IPC
+native:libbinder_ndk.so	reuse	core-ipc	linux-binderfs	approved	Binder NDK stable ABI
+native:libhidlbase.so	reuse	core-ipc	linux-binderfs	approved	HIDL base
+native:libsysutils.so	reuse	core-ipc		approved	Socket listeners
+native:libprocessgroup.so	port	core-ipc		approved	cgroup v2 port
+native:libaudioclient.so	port	core-audio	pipewire	approved	Audio client
+native:libaaudio.so	port	core-audio	pipewire	approved	AAudio
+native:libmedia.so	reuse	core-media		approved	Media framework
+native:libmediandk.so	reuse	core-media		approved	Media NDK
+native:libart.so	port	core-runtime		approved	ART runtime
+native:libartbase.so	port	core-runtime		approved	ART base
+native:libartpalette.so	port	core-runtime		approved	ART palette
+native:libdexfile.so	port	core-runtime		approved	DEX file
+native:libprofile.so	port	core-runtime		approved	ART profiles
+native:libnativebridge.so	reuse	core-runtime		approved	Native Bridge interface
+native:libnativebridge2.so	reuse	core-runtime		approved	Native Bridge interface
+native:dex2oat64	port	core-runtime		approved	ART AOT compiler
+native:dex2oat	port	core-runtime		approved	ART AOT compiler
+native:linker64	reuse	bionic-core		approved	Android dynamic linker
+native:linker	reuse	bionic-core		approved	Android dynamic linker
+native:servicemanager	reuse	core-ipc	linux-binderfs	approved	Binder service manager
+native:ld-android.so	reuse	bionic-core		approved	Android dynamic linker dependency
+native:libdl_android.so	reuse	bionic-core		approved	Android private libdl
+native:libcrypto.so	reuse	bionic-core		approved	BoringSSL (AOSP)
+native:libz.so	reuse	bionic-core		approved	zlib
+native:liblz4.so	reuse	bionic-core		approved	LZ4
+native:liblzma.so	reuse	bionic-core		approved	XZ utils
+native:libselinux.so	port	bionic-core		approved	SELinux policy translations (PRD 8.1) - do not disable enforcement
+native:libpcre2.so	reuse	bionic-core		approved	PCRE2
+native:libunwindstack.so	reuse	bionic-core		approved	Stack unwinding for crash reporting
+native:libprocinfo.so	reuse	bionic-core		approved	Process info helpers
+native:libsigchain.so	reuse	bionic-core		approved	Signal chaining for ART
+native:libnativeloader.so	reuse	core-runtime		approved	JNI native library namespace loader
+native:libpackagelistparser.so	reuse	bionic-core		approved	Package list parsing
+native:libapexsupport.so	port	core-runtime		approved	APEX support helpers
+native:libvndksupport.so	reuse	core-ipc		approved	VNDK namespace helpers
+native:libstatspull.so	reuse	core-runtime		approved	Statsd pull client
+native:libstatssocket.so	reuse	core-runtime		approved	Statsd socket
+native:heapprofd_client_api.so	optional	core-runtime		approved	Perfetto heap profiler client
+native:libincfs.so	optional	bionic-core		approved	Incremental FS (optional)
+native:libtinyxml2.so	reuse	core-ipc		approved	TinyXML2
+native:libvintf.so	port	core-ipc		approved	VINTF manifest compatibility checks
+native:libhwbinder.so	reuse	core-ipc	linux-binderfs	approved	HIDL binder transport
+native:libperfetto_c.so	optional	core-runtime		approved	Perfetto C API
+native:libpng.so	reuse	core-graphics		approved	libpng
+native:libexpat.so	reuse	core-runtime		approved	Expat XML
+native:libui.so	reuse	core-graphics		approved	Graphics types
+native:libGLESv3.so	bridge	core-graphics	wayland,mesa	approved	GLES3 over host Mesa
+native:surfaceflinger	port	core-graphics	wayland,dmabuf	approved	Compositor (per-task surface export in later phase)
+native:libhwui.so	port	core-graphics	wayland,mesa,skia	approved	Hardware UI renderer (Skia/EGL)
+native:libaudiopolicy.so	port	core-audio	pipewire	approved	Audio policy service library
+native:libaudiopolicycomponents.so	port	core-audio	pipewire	approved	Audio policy components
+native:libaudiopolicyenginedefault.so	port	core-audio	pipewire	approved	Default audio policy engine
+native:libmedia_helper.so	reuse	core-media		approved	Media helpers
+native:libaudioclient_aidl_conversion.so	reuse	core-audio		approved	Audio AIDL conversion
+native:libmediaextractorservice.so	reuse	core-media		approved	Media extractor service
+native:libmediandk_utils.so	reuse	core-media		approved	Media NDK utils
+native:libcodec2_client.so	reuse	core-media		approved	Codec2 client
+native:libstagefright_bufferqueue_helper.so	reuse	core-media		approved	BufferQueue helpers
+native:audioserver	port	core-audio	pipewire	approved	Audio server daemon
+native:android.hardware.*	reuse	core-ipc	linux-binderfs	approved	AIDL/HIDL HAL interface libraries (interface inventory; HAL backends are bridges)
+native:android.hidl.*	reuse	core-ipc	linux-binderfs	approved	HIDL runtime/base libraries
+native:libandroid	reuse	core-runtime		approved	android platform runtime library
+native:libjnigraphics.so	reuse	core-graphics		approved	Bitmap/native graphics JNI

@@ -1,0 +1,10 @@
+[package]
+name = "alr-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 1 Android execution plane: DEX interpreter, framework stubs, JNI/native library loader (PRD §8.1-8.2, §9)."
+
+[dependencies]
+alr-apk = { path = "../../apk" }
+serde.workspace = true
