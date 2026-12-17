@@ -393,24 +393,30 @@ fn isolated_run_uses_namespaces() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("hello from DEX"), "app must run inside sandbox: {stdout}");
     assert!(stdout.contains("hostname=alr-sandbox"), "stdout: {stdout}");
-    assert!(stdout.contains("uid_inside=0"), "stdout: {stdout}");
+    assert!(stdout.contains("pid_inside=1"), "stdout: {stdout}");
     assert!(stdout.contains("net_interfaces=lo"), "stdout: {stdout}");
 
     let iso_path = root.join("apps/com.example.hello/logs/isolation.json");
     let iso: Value = serde_json::from_slice(&std::fs::read(&iso_path).unwrap()).unwrap();
-    for ns in ["user", "mnt", "net", "uts", "ipc"] {
+    for ns in ["user", "mnt", "net", "uts", "ipc", "pid"] {
         let host = iso[format!("host_ns_{ns}")].as_str().unwrap();
         let sandbox = iso[format!("ns_{ns}")].as_str().unwrap();
         assert_ne!(host, sandbox, "{ns} namespace must differ from the host");
     }
-    // per-app UID: deterministic in-namespace uid (not 0), matching the expected value
-    assert_eq!(iso["uid_inside"], iso["uid_expected"]);
-    assert_ne!(iso["uid_inside"], "0");
-    assert!(iso["uid_inside"].as_str().unwrap().parse::<u32>().unwrap() >= 10000);
-    assert_eq!(iso["hostname"], "alr-sandbox");
-    // PID namespace: worker is PID 1 in its own pidns
+    // per-app UID inside the namespace (mapped to the host user)
+    let uid_inside = iso["uid_inside"].as_str().unwrap();
+    assert_eq!(uid_inside, iso["uid_expected"].as_str().unwrap());
+    assert!(uid_inside.parse::<u32>().unwrap() >= 10000, "per-app uid: {uid_inside}");
     assert_eq!(iso["pid_inside"], "1");
-    assert_ne!(iso["host_ns_pid"], iso["ns_pid"]);
+    assert_eq!(iso["hostname"], "alr-sandbox");
+    assert_eq!(iso["home_masked"], "true");
+    assert_eq!(iso["net_interfaces"], "lo");
+    // sandbox hardening: seccomp-bpf deny-list + rlimits
+    assert_eq!(iso["seccomp_filter"], "true");
+    assert!(iso["seccomp_denied_syscalls"].as_str().unwrap().parse::<u64>().unwrap() >= 30);
+    assert_eq!(iso["rlimit_nofile"], "1024");
+    let blocked = iso["blocked_syscalls"].as_str().unwrap();
+    assert!(blocked.contains("mount") && blocked.contains("ptrace") && blocked.contains("bpf"));
     // cgroup v2 caps when a delegated subtree exists
     if iso["cgroup"].as_str().unwrap_or("none") != "none" {
         assert!(iso["cgroup_limits"].as_str().unwrap_or("").contains("memory.max="));
