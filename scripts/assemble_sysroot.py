@@ -183,7 +183,9 @@ def main():
         for w in wanted:
             member = prefix + w
             if member in names:
-                z.extract(member, work)
+                target = os.path.join(work, member)
+                if not (os.path.isfile(target) and os.path.getsize(target) > 0):
+                    z.extract(member, work)
     img_dir = os.path.join(work, prefix.rstrip("/")) if prefix else work
     system_img = os.path.join(img_dir, "system.img")
     vendor_img = os.path.join(img_dir, "vendor.img")

@@ -83,3 +83,4 @@ native:android.hardware.*	reuse	core-ipc	linux-binderfs	approved	AIDL/HIDL HAL i
 native:android.hidl.*	reuse	core-ipc	linux-binderfs	approved	HIDL runtime/base libraries
 native:libandroid	reuse	core-runtime		approved	android platform runtime library
 native:libjnigraphics.so	reuse	core-graphics		approved	Bitmap/native graphics JNI
+native:libclang_rt.*	optional	core-runtime		approved	Sanitizer runtime variants (HWASan/ASan) shipped per ABI; not needed for functional runs
