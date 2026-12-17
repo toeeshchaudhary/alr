@@ -101,4 +101,19 @@ else
   echo " Run scripts/fetch-android16-sysroot.sh to enable them.)"
 fi
 
+say "20. Phase 3 probes: host GPU (EGL/GLES2 render sanity) and PipeWire audio"
+run "$ALR" gpu probe || true
+run "$ALR" audio probe || true
+
+ARM="$HOME/.cache/alr/android16-arm64/sysroot"
+if [ -d "$ARM/system" ] && [ -x "$HOME/.cache/alr/qemu/qemu-aarch64-static" ]; then
+  say "21. Phase 4: ARM64-only APK installed (route=dbt) and run on ARM64 ART via qemu-aarch64"
+  run "$ALR" install "$FIXTURES/arm64-only.apk" || true
+  run "$ALR" run com.example.armonly --engine art || true
+else
+  echo
+  echo "(ARM64 sysroot / qemu-aarch64-static not found — skipping Phase 4 DBT demo."
+  echo " Run scripts/fetch-android16-sysroot.sh \$HOME/.cache/alr/android16-arm64 arm64-v8a && scripts/fetch-qemu-aarch64.sh)"
+fi
+
 say "Done. Test suite: (cd alr && cargo test --workspace)"

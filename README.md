@@ -16,7 +16,8 @@
 **Run** — Android 16's own `linker64` and `dalvikvm64` natively on the host kernel  
 **Isolate** — user / mount / net / ipc / uts namespaces, masked `/home`, fresh `/tmp`  
 **Connect** — Linux kernel Binder via `binderfs`: probe, real transaction + FD passing + death notification  
-**Present** — real Wayland xdg-shell toplevel (`alr window`)
+**Present** — per-app Wayland xdg-shell window (`alr run --window`), keyboard + resize handling  
+**Translate** — ARM64 APKs on x86-64 via QEMU DBT (ARM64 Bionic + ART under `qemu-aarch64`)
 
 ```sh
 scripts/fetch-android16-sysroot.sh      # Android 16 sysroot, no SDK required
@@ -34,4 +35,4 @@ $ alr binder test                  transaction · FD passing · death notificati
 $ alr window                       xdg-shell toplevel on the host compositor
 ```
 
-<div align="center"><sub>Rust · AOSP Android 16 · Apache-2.0<br>x86-64 verified (Bionic · ART · JNI · Binder IPC · Wayland window) · ARM64 audited statically, no ARM device available to test yet</sub></div>
+<div align="center"><sub>Rust · AOSP Android 16 · Apache-2.0<br>x86-64 host: Bionic · ART · JNI · Binder IPC · Wayland window · ARM64 DBT (QEMU)<br>ARM64 host run pending — no ARM device available to test natively yet</sub></div>
