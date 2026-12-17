@@ -619,6 +619,28 @@ fn arm64_only_apk_runs_on_x86_via_qemu_dbt() {
 }
 
 #[test]
+fn gpu_and_audio_host_probes() {
+    let (root, xdg) = workdir("probes");
+    let out = run_alr(&root, &xdg, &["gpu", "probe", "--json"]);
+    assert!(out.status.success(), "gpu probe failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    assert_eq!(v["egl_initialized"], true, "report: {v}");
+    assert_eq!(v["clear_ok"], true, "report: {v}");
+    assert_eq!(v["ok"], true, "report: {v}");
+    assert!(v["gl_renderer"].as_str().unwrap().len() > 3);
+    assert!(v["gl_version"].as_str().unwrap().contains("OpenGL ES"));
+
+    let out = run_alr(&root, &xdg, &["audio", "probe", "--json"]);
+    assert!(out.status.success(), "audio probe failed: {}", String::from_utf8_lossy(&out.stderr));
+    let a = json_of(&out);
+    if a["pipewire_running"] == true {
+        assert_eq!(a["ok"], true, "report: {a}");
+    } else {
+        eprintln!("skipping audio assertion: PipeWire not running");
+    }
+}
+
+#[test]
 fn alternate_v2_signature_schemes_verify() {
     let (root, xdg) = workdir("sigschemes");
     // ECDSA-P256-SHA256

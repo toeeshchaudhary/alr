@@ -5,6 +5,7 @@
 
 mod bench;
 mod binder_ipc;
+mod gpu;
 mod sys;
 mod window;
 
@@ -1344,6 +1345,52 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
     Ok(())
 }
 
+fn cmd_gpu_probe(json: bool) -> Result<(), String> {
+    let rep = gpu::gpu_probe();
+    if json {
+        return print_json(&rep);
+    }
+    println!("GPU probe (host EGL + GLES2 via dlopen, surfaceless pbuffer):");
+    println!("  EGL: {:?} / {:?}", rep.egl_vendor, rep.egl_version);
+    println!("  GL vendor   : {:?}", rep.gl_vendor);
+    println!("  GL renderer : {:?}", rep.gl_renderer);
+    println!("  GL version  : {:?} (GLSL {:?})", rep.gl_version, rep.glsl_version);
+    println!(
+        "  clear/read  : pixel={:?} expected~{:?} ok={} gl_error={}",
+        rep.clear_pixel, rep.clear_expected, rep.clear_ok, rep.gl_error
+    );
+    if let Some(e) = &rep.error {
+        println!("  error: {e}");
+    }
+    if !rep.ok {
+        return Err("GPU probe failed".into());
+    }
+    Ok(())
+}
+
+fn cmd_audio_probe(json: bool) -> Result<(), String> {
+    let rep = gpu::audio_probe();
+    if json {
+        return print_json(&rep);
+    }
+    println!("Audio probe (host PipeWire):");
+    println!("  socket      : {:?} (running={})", rep.pipewire_socket, rep.pipewire_running);
+    println!("  tools       : pw-cli={} pw-cat={} wpctl={}", rep.pw_cli, rep.pw_cat, rep.wpctl);
+    if let Some(i) = &rep.server_info {
+        println!("  server info : {i}");
+    }
+    if let Some(u) = &rep.default_sink {
+        println!("  default sink: {u}");
+    }
+    if let Some(e) = &rep.error {
+        println!("  error: {e}");
+    }
+    if !rep.ok {
+        return Err("audio probe failed (PipeWire not reachable)".into());
+    }
+    Ok(())
+}
+
 fn cmd_bench(args: &[String], json: bool) -> Result<(), String> {
     let mut opts = bench::BenchOpts { iterations: 7, dex: None, apk: None, sysroot: None };
     let mut out: Option<String> = None;
@@ -2139,6 +2186,8 @@ fn usage() -> &'static str {
                                           benchmark harness (p50/p95 + host/AOSP provenance)
        binder probe [--json]              mount binderfs in a user namespace and probe the Binder driver
        binder test [--json]               two-process Binder IPC: transaction, FD passing, death notification
+       gpu probe [--json]                 host EGL + GLES2 render sanity probe (Phase 3)
+       audio probe [--json]               host PipeWire capability probe (Phase 3)
        bionic --sysroot <dir> <program>   run a Bionic ELF from an extracted Android sysroot (native, no translation)
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
@@ -2262,6 +2311,14 @@ fn main() {
         "run" | "__worker" => match positional.first() {
             Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds),
             None => Err("usage: alr run <package>".into()),
+        },
+        "gpu" => match positional.first().map(|s| s.as_str()) {
+            Some("probe") => cmd_gpu_probe(json),
+            _ => Err("usage: alr gpu probe [--json]".into()),
+        },
+        "audio" => match positional.first().map(|s| s.as_str()) {
+            Some("probe") => cmd_audio_probe(json),
+            _ => Err("usage: alr audio probe [--json]".into()),
         },
         "stop" => match positional.first() {
             Some(p) => cmd_stop(p),
