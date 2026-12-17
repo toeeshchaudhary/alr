@@ -1382,6 +1382,94 @@ fn compile_native_arm64(dir: &Path, class_sym: &str, out_name: &str) -> Option<V
     std::fs::read(&obj).ok()
 }
 
+fn dex_integ() -> Vec<u8> {
+    let class = "Lcom/example/integ/MainActivity;".to_string();
+    let activity_super = "Landroid/app/Activity;".to_string();
+    let canvas = "Lalr/Canvas;".to_string();
+    let notify = "Lalr/Notify;".to_string();
+    let clip = "Lalr/Clip;".to_string();
+    let methods = vec![
+        MethodSpec {
+            class: class.clone(),
+            name: "<init>".into(),
+            params: vec![],
+            ret: "V".into(),
+            access: 0x10001,
+            virtual_: false,
+            code: Some((
+                1,
+                1,
+                vec![
+                    Op::Invoke {
+                        kind: 0x70,
+                        args: vec![0],
+                        class: activity_super.clone(),
+                        name: "<init>".into(),
+                        params: vec![],
+                        ret: "V".into(),
+                    },
+                    Op::ReturnVoid,
+                ],
+            )),
+        },
+        MethodSpec {
+            class: class.clone(),
+            name: "onCreate".into(),
+            params: vec!["Landroid/os/Bundle;".into()],
+            ret: "V".into(),
+            access: 0x0001,
+            virtual_: true,
+            code: Some((
+                8,
+                2,
+                vec![
+                    Op::Invoke {
+                        kind: 0x6f,
+                        args: vec![6, 7],
+                        class: activity_super.clone(),
+                        name: "onCreate".into(),
+                        params: vec!["Landroid/os/Bundle;".into()],
+                        ret: "V".into(),
+                    },
+                    // background + accent bar + text via the Canvas stub
+                    Op::Const32(0, 0xFF0B1220u32 as i32),
+                    Op::Invoke { kind: 0x71, args: vec![0], class: canvas.clone(), name: "fill".into(), params: vec!["I".into()], ret: "V".into() },
+                    Op::Const32(0, 30),
+                    Op::Const32(1, 110),
+                    Op::Const32(2, 450),
+                    Op::Const32(3, 250),
+                    Op::Const32(4, 0xFF2E7D32u32 as i32),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1, 2, 3, 4], class: canvas.clone(), name: "rect".into(), params: vec!["I".into(), "I".into(), "I".into(), "I".into(), "I".into()], ret: "V".into() },
+                    Op::ConstString(0, "ALR INTEGRATION APP".into()),
+                    Op::Const32(1, 50),
+                    Op::Const32(2, 50),
+                    Op::Const32(3, 0xFFFFFFFFu32 as i32),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1, 2, 3], class: canvas.clone(), name: "text".into(), params: vec!["Ljava/lang/String;".into(), "I".into(), "I".into(), "I".into()], ret: "V".into() },
+                    // log line
+                    Op::ConstString(0, "alr".into()),
+                    Op::ConstString(1, "integration app running".into()),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1], class: "Landroid/util/Log;".into(), name: "i".into(), params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()], ret: "I".into() },
+                    // desktop notification bridge
+                    Op::ConstString(0, "ALR Integration".into()),
+                    Op::ConstString(1, "Hello from the Android app".into()),
+                    Op::Invoke { kind: 0x71, args: vec![0, 1], class: notify, name: "post".into(), params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()], ret: "V".into() },
+                    // clipboard bridge
+                    Op::ConstString(0, "copied from Android app".into()),
+                    Op::Invoke { kind: 0x71, args: vec![0], class: clip, name: "copy".into(), params: vec!["Ljava/lang/String;".into()], ret: "V".into() },
+                    Op::ReturnVoid,
+                ],
+            )),
+        },
+    ];
+    build_dex(&[ClassSpec {
+        name: class,
+        super_name: Some(activity_super),
+        access: 0x0001,
+        source_file: Some("MainActivity.java".into()),
+        methods,
+    }])
+}
+
 fn dex_hello(pkg_class: &str) -> Vec<u8> {
     // class descriptor e.g. Lcom/example/hello/MainActivity;
     let class = format!("L{pkg_class};");
@@ -1590,6 +1678,7 @@ fn main() {
     for (name, desc) in [
         ("hello-dex.apk", "DEX-only app com.example.hello (label @string/app_name -> Hello DEX)"),
         ("hello-draw.apk", "Canvas app com.example.canvas (alr.Canvas draw-command Surface bridge)"),
+        ("hello-integ.apk", "Integration app com.example.integ (Canvas + Log + Notify + Clip bridges)"),
         ("hello-native.apk", "DEX + x86_64 native lib + synthetic arm64 lib (com.example.nativeapp)"),
         ("arm64-only.apk", "ARM64-only APK (com.example.armonly, DEX Activity + synthetic arm64 lib)"),
         ("arm64-native.apk", "ARM64-only APK with real cross-compiled arm64 JNI .so (needs arm64 cross clang)"),
@@ -1664,6 +1753,30 @@ fn run(out: &Path) -> Result<(), String> {
             &signer,
         )?;
         write_file(out, "hello-draw.apk", &apk)?;
+    }
+
+    // --- hello-integ.apk: Canvas + Log + Notify + Clip bridges
+    {
+        let manifest = build_manifest(
+            "com.example.integ",
+            1,
+            "1.0",
+            0x7f01_0000u32,
+            &["android.permission.POST_NOTIFICATIONS"],
+            "com.example.integ.MainActivity",
+            None,
+        );
+        let arsc = build_arsc("com.example.integ", "Integration App");
+        let dex = dex_integ();
+        let apk = apk_with_entries(
+            vec![
+                ("AndroidManifest.xml".into(), manifest),
+                ("resources.arsc".into(), arsc),
+                ("classes.dex".into(), dex),
+            ],
+            &signer,
+        )?;
+        write_file(out, "hello-integ.apk", &apk)?;
     }
 
     // --- hello-native.apk (x86_64 + arm64 placeholder)

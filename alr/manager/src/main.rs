@@ -102,6 +102,8 @@ struct AppRecord {
     apk_files: Vec<String>,
     splits: Vec<String>,
     permissions: Vec<String>,
+    #[serde(default)]
+    granted_permissions: Vec<String>,
     min_sdk: Option<i32>,
     target_sdk: Option<i32>,
     installed_at: u64,
@@ -691,6 +693,10 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
         apk_files,
         splits: set.splits.iter().filter_map(|s| s.split.clone()).collect(),
         permissions: set.merged_permissions(),
+        granted_permissions: existing
+            .as_ref()
+            .map(|o| o.granted_permissions.clone())
+            .unwrap_or_default(),
         min_sdk: set.base.min_sdk,
         target_sdk: set.base.target_sdk,
         installed_at: existing.as_ref().map(|o| o.installed_at).unwrap_or(now),
@@ -771,6 +777,36 @@ fn cmd_list(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Permission names whose grant matters to the host (camera/mic/location/storage/etc).
+fn is_sensitive_permission(perm: &str) -> bool {
+    let short = perm.rsplit('.').next().unwrap_or(perm);
+    matches!(
+        short,
+        "CAMERA"
+            | "RECORD_AUDIO"
+            | "ACCESS_FINE_LOCATION"
+            | "ACCESS_COARSE_LOCATION"
+            | "ACCESS_BACKGROUND_LOCATION"
+            | "READ_EXTERNAL_STORAGE"
+            | "WRITE_EXTERNAL_STORAGE"
+            | "READ_MEDIA_IMAGES"
+            | "READ_MEDIA_VIDEO"
+            | "READ_MEDIA_AUDIO"
+            | "READ_CONTACTS"
+            | "READ_CALENDAR"
+            | "READ_SMS"
+            | "CALL_PHONE"
+            | "BODY_SENSORS"
+            | "POST_NOTIFICATIONS"
+    )
+}
+
+fn save_record(root: &Path, rec: &AppRecord) -> Result<(), String> {
+    let p = app_dir(root, &rec.package).join("app.json");
+    fs::write(&p, serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("write {}: {e}", p.display()))
+}
+
 fn cmd_permissions(package: &str) -> Result<(), String> {
     let root = alr_root();
     let rec = load_record(&root, package)?;
@@ -779,12 +815,62 @@ fn cmd_permissions(package: &str) -> Result<(), String> {
         println!("  (none)");
     }
     for p in &rec.permissions {
-        println!("  {p}");
+        let granted = rec.granted_permissions.contains(p);
+        let tag = if granted { "granted" } else { "not granted" };
+        let sensitive = if is_sensitive_permission(p) { " *" } else { "" };
+        println!("  [{tag:>11}] {p}{sensitive}");
     }
     println!();
-    println!("Note: Phase 1 reports declared permissions; runtime permission enforcement");
-    println!("(SEC-02) is part of the Phase 2 sandbox broker work.");
+    println!("(*) sensitive permissions are gated when running with --enforce-permissions.");
+    println!("    manage: alr grant <package> <permission> | alr revoke <package> <permission>");
     Ok(())
+}
+
+fn cmd_grant(package: &str, perm: &str, grant: bool) -> Result<(), String> {
+    let root = alr_root();
+    let mut rec = load_record(&root, package)?;
+    let declared = rec.permissions.iter().any(|p| p == perm)
+        || rec.permissions.iter().any(|p| p.rsplit('.').next() == Some(perm));
+    if !declared {
+        return Err(format!(
+            "{package} does not declare permission {perm} (declared: {})",
+            rec.permissions.join(", ")
+        ));
+    }
+    let full = if rec.permissions.iter().any(|p| p == perm) {
+        perm.to_string()
+    } else {
+        rec.permissions.iter().find(|p| p.rsplit('.').next() == Some(perm)).unwrap().clone()
+    };
+    if grant {
+        if !rec.granted_permissions.contains(&full) {
+            rec.granted_permissions.push(full.clone());
+        }
+    } else {
+        rec.granted_permissions.retain(|p| p != &full);
+    }
+    save_record(&root, &rec)?;
+    println!("{} permission {} for {}", if grant { "granted" } else { "revoked" }, full, package);
+    Ok(())
+}
+
+fn check_permissions_enforced(rec: &AppRecord) -> Result<(), String> {
+    let missing: Vec<String> = rec
+        .permissions
+        .iter()
+        .filter(|p| is_sensitive_permission(p) && !rec.granted_permissions.contains(p))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "permission denied for {}: missing grant(s): {} — run `alr grant {} <permission>` (or omit --enforce-permissions)",
+            rec.package,
+            missing.join(", "),
+            rec.package
+        ))
+    }
 }
 
 fn cmd_uninstall(package: &str, purge: bool) -> Result<(), String> {
@@ -851,6 +937,12 @@ impl Drop for PidFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn tool_exists(name: &str) -> bool {
+    std::env::var("PATH")
+        .map(|p| p.split(':').any(|d| Path::new(d).join(name).exists()))
+        .unwrap_or(false)
 }
 
 /// Parse `ALRCANVAS ...` lines emitted by the alr.Canvas DEX framework stub into draw ops.
@@ -939,15 +1031,22 @@ fn cmd_stop(package: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32) -> Result<(), String> {
+fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32, enforce_perms: bool) -> Result<(), String> {
     if isolate && std::env::var("ALR_SANDBOX_WORKER").is_err() {
         if run_window {
             return Err("--window cannot be combined with --isolate yet".into());
+        }
+        if enforce_perms {
+            let rec = load_record(&alr_root(), package)?;
+            check_permissions_enforced(&rec)?;
         }
         return spawn_isolated_worker(package, json, engine);
     }
     let root = alr_root();
     let rec = load_record(&root, package)?;
+    if enforce_perms {
+        check_permissions_enforced(&rec)?;
+    }
     let dir = app_dir(&root, package);
     let is_worker = std::env::var("ALR_SANDBOX_WORKER").is_ok();
     let _pid_guard = if is_worker { None } else { Some(PidFile::create(&dir, std::process::id())?) };
@@ -1284,12 +1383,57 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         if l.is_empty() {
             continue;
         }
-        if !l.starts_with("ALRCANVAS ") {
+        if !l.starts_with("ALRCANVAS ") && !l.starts_with("ALRNOTIFY ") && !l.starts_with("ALRCLIP ") {
             host.log('I', "ART", l);
         }
         output_lines.push(l.to_string());
     }
     let draw_ops = parse_canvas_ops(&output_lines);
+    // Desktop notification + clipboard bridges (alr.Notify / alr.Clip stubs).
+    let mut notices: Vec<(String, String)> = Vec::new();
+    let mut clipboard: Option<String> = None;
+    for l in &output_lines {
+        if let Some(rest) = l.strip_prefix("ALRNOTIFY ") {
+            if let Some((t, b)) = rest.split_once('|') {
+                notices.push((t.to_string(), b.to_string()));
+            }
+        } else if let Some(rest) = l.strip_prefix("ALRCLIP ") {
+            clipboard = Some(rest.to_string());
+        }
+    }
+    let mut delivered_notices = Vec::new();
+    for (title, body) in &notices {
+        let ok = if tool_exists("notify-send") {
+            std::process::Command::new("notify-send")
+                .args(["--app-name=ALR", "--expire-time=3000", title, body])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        host.log('I', "Bridge", &format!("notification \"{title}\": {body} (delivered={ok})"));
+        delivered_notices.push(serde_json::json!({"title": title, "body": body, "delivered": ok}));
+    }
+    let mut clipboard_delivered = false;
+    if let Some(text) = &clipboard {
+        if tool_exists("wl-copy") {
+            use std::process::Stdio;
+            if let Ok(mut child) = std::process::Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                clipboard_delivered = child.wait().map(|s| s.success()).unwrap_or(false);
+            }
+        }
+        host.log('I', "Bridge", &format!("clipboard copy: {} bytes (delivered={clipboard_delivered})", text.len()));
+    }
     let stderr_lines: Vec<String> = stderr
         .lines()
         .map(|l| l.trim_end().to_string())
@@ -1317,6 +1461,8 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         "output": output_lines,
         "stderr": stderr_lines,
         "canvas_ops": draw_ops.len(),
+        "notifications": delivered_notices,
+        "clipboard": clipboard.as_ref().map(|t| serde_json::json!({"text": t, "delivered": clipboard_delivered})),
         "status": "ok",
     });
     fs::write(
@@ -1391,6 +1537,73 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
     }
     if !status.success() {
         return Err(format!("sandboxed run failed ({status})"));
+    }
+    Ok(())
+}
+
+fn cmd_compat_run(out: Option<&str>, json: bool) -> Result<(), String> {
+    let root = alr_root();
+    let recs = installed_packages(&root);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for rec in &recs {
+        let mut engines = serde_json::Map::new();
+        for engine in ["interpreter", "art"] {
+            let outcmd = std::process::Command::new(&exe)
+                .args(["run", &rec.package, "--engine", engine, "--json"])
+                .output()
+                .map_err(|e| format!("spawn compat run: {e}"))?;
+            let ok = outcmd.status.success();
+            let detail = if ok {
+                serde_json::Value::Null
+            } else {
+                let se = String::from_utf8_lossy(&outcmd.stderr).trim().to_string();
+                let line = se.lines().last().unwrap_or("").chars().take(200).collect::<String>();
+                serde_json::Value::String(line)
+            };
+            engines.insert(
+                engine.to_string(),
+                serde_json::json!({"status": if ok { "working" } else { "failed" }, "detail": detail}),
+            );
+        }
+        entries.push(serde_json::json!({
+            "package": rec.package,
+            "label": rec.label,
+            "version_code": rec.version_code,
+            "abi": rec.abi,
+            "route": rec.route,
+            "engines": engines,
+        }));
+    }
+    let report = serde_json::json!({
+        "schema": "alr-compat-v0",
+        "generated_unix": now_secs(),
+        "host_arch": host_arch(),
+        "aosp_baseline": AOSP_BASELINE,
+        "entries": entries,
+    });
+    if let Some(p) = out {
+        let path = PathBuf::from(p);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        eprintln!("compatibility matrix written to {}", path.display());
+    }
+    if json {
+        return print_json(&report);
+    }
+    println!("{:<26} {:<10} {:<18} {:<12} {:<12}", "package", "abi", "route", "interpreter", "art");
+    for e in report["entries"].as_array().unwrap() {
+        println!(
+            "{:<26} {:<10} {:<18} {:<12} {:<12}",
+            e["package"].as_str().unwrap_or(""),
+            e["abi"].as_str().unwrap_or("dex-only"),
+            e["route"].as_str().unwrap_or("dex"),
+            e["engines"]["interpreter"]["status"].as_str().unwrap_or("?"),
+            e["engines"]["art"]["status"].as_str().unwrap_or("?"),
+        );
     }
     Ok(())
 }
@@ -2220,17 +2433,16 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--json]
+       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--enforce-permissions] [--json]
                                           start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
                                           --isolate uses namespaces/seccomp; --window presents an xdg-shell window)
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
-       permissions <package>              show declared permissions\n\
+       compat run [--out file.json] [--json] run every installed package on both engines, write compatibility matrix
+       permissions <package>              show declared permissions + grant state
+       grant <package> <permission>       grant a declared permission
+       revoke <package> <permission>      revoke a granted permission\n\
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
-       window [--title T] [--width W] [--height H] [--seconds N] [--json]
-                                          present an ALR window as a Wayland xdg-shell toplevel
-       bench [--iterations N] [--out file.json] [--json] [--dex p] [--apk p]
-                                          benchmark harness (p50/p95 + host/AOSP provenance)
        window [--title T] [--width W] [--height H] [--seconds N] [--json]
                                           present an ALR window as a Wayland xdg-shell toplevel
        bench [--iterations N] [--out file.json] [--json] [--dex p] [--apk p]
@@ -2267,6 +2479,36 @@ fn main() {
             cmd_art(&positional_or_flags, json)
         };
         if let Err(e) = result {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "compat" {
+        let mut out: Option<String> = None;
+        let mut json = false;
+        let mut i = 1;
+        let mut ok = false;
+        while i < args.len() {
+            match args[i].as_str() {
+                "run" => ok = true,
+                "--json" => json = true,
+                "--out" => {
+                    i += 1;
+                    out = args.get(i).cloned();
+                }
+                other => {
+                    eprintln!("alr: error: compat: unknown argument {other}");
+                    std::process::exit(2);
+                }
+            }
+            i += 1;
+        }
+        if !ok {
+            eprintln!("usage: alr compat run [--out file.json] [--json]");
+            std::process::exit(2);
+        }
+        if let Err(e) = cmd_compat_run(out.as_deref(), json) {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }
@@ -2320,6 +2562,7 @@ fn main() {
     let mut isolate = false;
     let mut engine = "interpreter".to_string();
     let mut run_window = false;
+    let mut enforce_perms = false;
     let mut window_seconds = 2.0f32;
     let mut log_lines = 20usize;
     let mut positional: Vec<String> = Vec::new();
@@ -2334,6 +2577,7 @@ fn main() {
                 engine = args.get(i).cloned().unwrap_or_default();
             }
             "--window" => run_window = true,
+            "--enforce-permissions" => enforce_perms = true,
             "--seconds" => {
                 i += 1;
                 window_seconds = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
@@ -2360,8 +2604,12 @@ fn main() {
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
         "run" | "__worker" => match positional.first() {
-            Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds),
+            Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds, enforce_perms),
             None => Err("usage: alr run <package>".into()),
+        },
+        "grant" | "revoke" => match (positional.first(), positional.get(1)) {
+            (Some(p), Some(perm)) => cmd_grant(p, perm, command == "grant"),
+            _ => Err(format!("usage: alr {command} <package> <permission>")),
         },
         "gpu" => match positional.first().map(|s| s.as_str()) {
             Some("probe") => cmd_gpu_probe(json),

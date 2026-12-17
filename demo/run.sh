@@ -116,4 +116,15 @@ else
   echo " Run scripts/fetch-android16-sysroot.sh \$HOME/.cache/alr/android16-arm64 arm64-v8a && scripts/fetch-qemu-aarch64.sh)"
 fi
 
-say "Done. Test suite: (cd alr && cargo test --workspace)"
+say "22. Phase 5: integration app — own canvas frame + desktop notification + clipboard"
+run "$ALR" install "$FIXTURES/hello-integ.apk" || true
+run "$ALR" run com.example.integ --engine art --window --seconds 2 || true
+
+say "23. Phase 5: permissions (grant/revoke/enforce) + compatibility matrix"
+run "$ALR" install "$FIXTURES/hello-native.apk" || true
+run "$ALR" run com.example.nativeapp --enforce-permissions || true
+run "$ALR" grant com.example.nativeapp CAMERA || true
+run "$ALR" permissions com.example.nativeapp || true
+run "$ALR" compat run || true
+
+say "Done. Test suite: (cd alr && cargo test --workspace; packaging: scripts/package.sh)"

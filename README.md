@@ -17,7 +17,8 @@
 **Isolate** — user / mount / net / ipc / uts namespaces, masked `/home`, fresh `/tmp`  
 **Connect** — Linux kernel Binder via `binderfs`: probe, real transaction + FD passing + death notification  
 **Present** — per-app Wayland xdg-shell window (`alr run --window`), keyboard/resize, `alr.Canvas` draw bridge into the app's own frame  
-**Translate** — ARM64 APKs on x86-64 via QEMU DBT (ARM64 Bionic + ART + JNI under `qemu-aarch64`)
+**Translate** — ARM64 APKs on x86-64 via QEMU DBT (ARM64 Bionic + ART + JNI under `qemu-aarch64`)  
+**Integrate** — notifications · clipboard · permissions (grant/revoke/enforce) · compatibility matrix · signed runtime bundle
 
 ```sh
 scripts/fetch-android16-sysroot.sh      # Android 16 sysroot, no SDK required

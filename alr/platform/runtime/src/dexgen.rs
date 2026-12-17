@@ -668,6 +668,76 @@ fn canvas_stub_class() -> ClassSpec {
     }
 }
 
+/// Stub `Lalr/Notify;` (`post(title, body)`) and `Lalr/Clip;` (`copy(text)`): print
+/// `ALRNOTIFY title|body` / `ALRCLIP text` through System.out; the host manager delivers
+/// them to the desktop notification service / clipboard.
+fn notify_clip_stub_classes() -> Vec<ClassSpec> {
+    let sb = "Ljava/lang/StringBuilder;".to_string();
+    let string = "Ljava/lang/String;".to_string();
+    let void = "V".to_string();
+    let print = "Ljava/io/PrintStream;".to_string();
+    let obj = "Ljava/lang/Object;".to_string();
+    let build = |regs: u16, ins: u16, head: &str, parts: &[u8], sep_between: Option<&str>, tail: Option<u8>| -> (u16, u16, Vec<Op>) {
+        let mut ops = Vec::new();
+        ops.push(Op::NewInstance(0, sb.clone()));
+        ops.push(Op::Invoke { kind: 0x70, args: vec![0], class: sb.clone(), name: "<init>".into(), params: vec![], ret: void.clone() });
+        ops.push(Op::ConstString(1, head.to_string()));
+        ops.push(Op::Invoke { kind: 0x6e, args: vec![0, 1], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
+        ops.push(Op::MoveResultObj(0));
+        for (i, reg) in parts.iter().enumerate() {
+            if i > 0 {
+                if let Some(sep) = sep_between {
+                    ops.push(Op::ConstString(1, sep.to_string()));
+                    ops.push(Op::Invoke { kind: 0x6e, args: vec![0, 1], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
+                    ops.push(Op::MoveResultObj(0));
+                }
+            }
+            ops.push(Op::Invoke { kind: 0x6e, args: vec![0, *reg], class: sb.clone(), name: "append".into(), params: vec![string.clone()], ret: sb.clone() });
+            ops.push(Op::MoveResultObj(0));
+        }
+        if let Some(t) = tail {
+            ops.push(Op::SGetObject { dst: 2, class: "Ljava/lang/System;".into(), name: "out".into(), ty: print.clone() });
+            ops.push(Op::Invoke { kind: 0x6e, args: vec![2, t], class: print.clone(), name: "println".into(), params: vec![obj.clone()], ret: void.clone() });
+        }
+        ops.push(Op::ReturnVoid);
+        (regs, ins, ops)
+    };
+    let notify_cls = "Lalr/Notify;".to_string();
+    let clip_cls = "Lalr/Clip;".to_string();
+    let (r, i, post_ops) = build(5, 2, "ALRNOTIFY ", &[3, 4], Some("|"), Some(0));
+    let (r2, i2, copy_ops) = build(4, 1, "ALRCLIP ", &[3], None, Some(0));
+    vec![
+        ClassSpec {
+            name: notify_cls.clone(),
+            super_name: Some(obj.clone()),
+            access: 0x1,
+            methods: vec![MethodSpec {
+                class: notify_cls,
+                name: "post".into(),
+                params: vec![string.clone(), string.clone()],
+                ret: void.clone(),
+                access: 0x9,
+                virtual_: false,
+                code: Some((r, i, post_ops)),
+            }],
+        },
+        ClassSpec {
+            name: clip_cls.clone(),
+            super_name: Some(obj),
+            access: 0x1,
+            methods: vec![MethodSpec {
+                class: clip_cls,
+                name: "copy".into(),
+                params: vec![string.clone()],
+                ret: void,
+                access: 0x9,
+                virtual_: false,
+                code: Some((r2, i2, copy_ops)),
+            }],
+        },
+    ]
+}
+
 pub fn build_activity_launcher(activity_binary_name: &str) -> Vec<u8> {
     let act = format!("L{};", activity_binary_name.replace('.', "/"));
     let object = "Ljava/lang/Object;".to_string();
@@ -842,5 +912,8 @@ pub fn build_activity_launcher(activity_binary_name: &str) -> Vec<u8> {
             )),
         }],
     };
-    build_dex(&[stub_activity, stub_bundle, stub_log, canvas_stub_class(), launcher])
+    let mut classes = vec![stub_activity, stub_bundle, stub_log, canvas_stub_class()];
+    classes.extend(notify_clip_stub_classes());
+    classes.push(launcher);
+    build_dex(&classes)
 }

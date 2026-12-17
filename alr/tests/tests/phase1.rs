@@ -686,6 +686,77 @@ fn canvas_app_draws_its_own_frame_in_window() {
 }
 
 #[test]
+fn integration_app_bridges_notifications_and_clipboard() {
+    let sysroot = format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default());
+    if !Path::new(&sysroot).join("system/bin").is_dir() {
+        eprintln!("skipping integration-bridge test: no sysroot");
+        return;
+    }
+    let (root, xdg) = workdir("integ");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-integ.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.integ", "--engine", "art", "--json"]);
+    assert!(out.status.success(), "integ run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    assert_eq!(v["canvas_ops"], 3);
+    let notifs = v["notifications"].as_array().unwrap();
+    assert_eq!(notifs.len(), 1);
+    assert_eq!(notifs[0]["title"], "ALR Integration");
+    assert_eq!(notifs[0]["body"], "Hello from the Android app");
+    assert!(notifs[0]["delivered"].is_boolean());
+    let clip = &v["clipboard"];
+    assert_eq!(clip["text"], "copied from Android app");
+    assert!(clip["delivered"].is_boolean());
+    let output = v["output"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n");
+    assert!(output.contains("ALRNOTIFY ALR Integration|Hello from the Android app"), "output: {output}");
+    assert!(output.contains("ALRCLIP copied from Android app"), "output: {output}");
+}
+
+#[test]
+fn permissions_grant_revoke_and_enforcement() {
+    let (root, xdg) = workdir("perms");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
+    // camera is sensitive -> enforced run is denied until granted
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CAMERA"));
+    let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not granted"));
+    // grant (short name accepted)
+    assert!(run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "CAMERA"]).status.success());
+    let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[    granted] android.permission.CAMERA"));
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    assert!(out.status.success(), "enforced run failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello from native JNI"));
+    // revoke effective on next launch
+    assert!(run_alr(&root, &xdg, &["revoke", "com.example.nativeapp", "android.permission.CAMERA"]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--enforce-permissions"]);
+    assert!(!out.status.success());
+    // unknown permission rejected
+    let out = run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "ACCESS_FINE_LOCATION"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn compat_run_reports_engine_matrix() {
+    let sysroot = format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default());
+    if !Path::new(&sysroot).join("system/bin").is_dir() {
+        eprintln!("skipping compat matrix test: no sysroot");
+        return;
+    }
+    let (root, xdg) = workdir("compat");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["compat", "run", "--json"]);
+    assert!(out.status.success(), "compat failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "alr-compat-v0");
+    let entries = v["entries"].as_array().unwrap();
+    let hello = entries.iter().find(|e| e["package"] == "com.example.hello").unwrap();
+    assert_eq!(hello["engines"]["interpreter"]["status"], "working");
+    assert_eq!(hello["engines"]["art"]["status"], "working");
+}
+
+#[test]
 fn alternate_v2_signature_schemes_verify() {
     let (root, xdg) = workdir("sigschemes");
     // ECDSA-P256-SHA256
