@@ -1695,6 +1695,7 @@ fn main() {
         ("split_config.x86_64.apk", "split config split for x86_64 of com.example.splitapp"),
         ("hello-dex-v2.apk", "com.example.hello versionCode 2 (update fixture, same signer)"),
         ("hello-dex-other.apk", "com.example.hello signed by a second key (signature mismatch fixture)"),
+        ("PropInit.dex", "DEX loading libpropinit.so (Bionic /dev/__properties__ bootstrap helper)"),
         ("FrameworkProbe.dex", "DEX calling real framework android.util.Log.i (app_process64 spike)"),
         ("HelloMain.dex", "standalone DEX with Hello.main() — runnable by real ART dalvikvm64"),
         ("HelloJni.dex", "standalone DEX that System.loadLibrary's a JNI library (real ART JNI path)"),
@@ -1964,6 +1965,43 @@ fn run(out: &Path) -> Result<(), String> {
         write_file(out, "hello-dex-other.apk", &apk2)?;
     }
 
+    // --- PropInit.dex: loads libpropinit.so whose JNI_OnLoad boots the Bionic property area
+    {
+        let class = "LPropInit;".to_string();
+        let methods = vec![MethodSpec {
+            class: class.clone(),
+            name: "main".into(),
+            params: vec!["[Ljava/lang/String;".into()],
+            ret: "V".into(),
+            access: 0x0009,
+            virtual_: false,
+            code: Some((
+                3,
+                1,
+                vec![
+                    Op::ConstString(1, "propinit".into()),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![1],
+                        class: "Ljava/lang/System;".into(),
+                        name: "loadLibrary".into(),
+                        params: vec!["Ljava/lang/String;".into()],
+                        ret: "V".into(),
+                    },
+                    Op::ReturnVoid,
+                ],
+            )),
+        }];
+        let dex = build_dex(&[ClassSpec {
+            name: class,
+            super_name: Some("Ljava/lang/Object;".into()),
+            access: 0x0001,
+            source_file: Some("PropInit.java".into()),
+            methods,
+        }]);
+        write_file(out, "PropInit.dex", &dex)?;
+    }
+
     // --- FrameworkProbe.dex: calls the REAL framework android.util.Log.i (via app_process64)
     {
         let class = "LProbe;".to_string();
@@ -1978,8 +2016,17 @@ fn run(out: &Path) -> Result<(), String> {
                 3,
                 1,
                 vec![
+                    Op::ConstString(1, "android_runtime".into()),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![1],
+                        class: "Ljava/lang/System;".into(),
+                        name: "loadLibrary".into(),
+                        params: vec!["Ljava/lang/String;".into()],
+                        ret: "V".into(),
+                    },
                     Op::ConstString(1, "ALRProbe".into()),
-                    Op::ConstString(2, "real framework.jar loaded on Android 16 ART".into()),
+                    Op::ConstString(2, "real framework.jar Log.i via libandroid_runtime JNI on Android 16 ART".into()),
                     Op::Invoke {
                         kind: 0x71,
                         args: vec![1, 2],

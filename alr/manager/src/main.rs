@@ -2433,6 +2433,20 @@ pub(crate) fn run_dalvik(
     extra_env: &[(&str, &str)],
     pid_file: Option<&Path>,
 ) -> Result<(String, String, serde_json::Value), String> {
+    run_dalvik_uid(sysroot, key, Some(sys::app_uid_for(key)), cmd, libs, extra_env, pid_file)
+}
+
+/// As `run_dalvik` but with an explicit in-namespace UID (used for the property-area
+/// bootstrap, which needs files to appear owned by uid 0 inside the namespace).
+pub(crate) fn run_dalvik_uid(
+    sysroot: &Path,
+    key: &str,
+    uid_override: Option<u32>,
+    cmd: &[String],
+    libs: &[(String, Vec<u8>)],
+    extra_env: &[(&str, &str)],
+    pid_file: Option<&Path>,
+) -> Result<(String, String, serde_json::Value), String> {
     use std::os::unix::process::CommandExt;
     if !sysroot.join("system/bin").is_dir() {
         return Err(format!(
@@ -2462,7 +2476,7 @@ pub(crate) fn run_dalvik(
     if full_cmd.is_empty() {
         return Err("empty ART command".into());
     }
-    let uid = sys::app_uid_for(key);
+    let uid = uid_override.unwrap_or_else(|| sys::app_uid_for(key));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let cgroup = sys::cgroup_prepare(key);
     let mut c = std::process::Command::new(&exe);
@@ -2631,7 +2645,16 @@ fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
     ];
     cmd.extend(extra.iter().cloned());
     let started = std::time::Instant::now();
-    let (stdout, _stderr, isolation) = run_dalvik(&sysroot_path, "art-cli", &cmd, &lib_bytes, &[], None)?;
+    let uid0 = std::env::var("ALR_ART_UID0").map(|v| v == "1").unwrap_or(false);
+    let (stdout, _stderr, isolation) = run_dalvik_uid(
+        &sysroot_path,
+        "art-cli",
+        if uid0 { Some(0) } else { None },
+        &cmd,
+        &lib_bytes,
+        &[],
+        None,
+    )?;
     if json {
         let out_lines: Vec<String> = stdout.lines().map(|s| s.to_string()).filter(|l| !l.is_empty()).collect();
         print_json(&serde_json::json!({
