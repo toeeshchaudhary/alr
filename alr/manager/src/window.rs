@@ -25,11 +25,19 @@ use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+#[derive(Debug, Clone)]
+pub enum DrawOp {
+    Fill(u32),
+    Rect(i32, i32, i32, i32, u32),
+    Text(String, i32, i32, u32),
+}
+
 pub struct WindowOptions {
     pub title: String,
     pub width: i32,
     pub height: i32,
     pub seconds: f32,
+    pub draw_ops: Vec<DrawOp>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -52,6 +60,7 @@ pub struct WindowReport {
     pub keys_received: u32,
     pub last_key: Option<u32>,
     pub resize_configured: Option<[i32; 2]>,
+    pub draw_ops: usize,
 }
 
 #[derive(Default)]
@@ -245,14 +254,56 @@ impl Dispatch<XdgToplevel, ()> for State {
     }
 }
 
-// 5x7 bitmap glyphs for A, L, R (enough for the ALR wordmark).
+// 5x7 bitmap glyphs for the ALR wordmark and canvas text.
 fn glyph(c: char) -> [u8; 7] {
-    match c {
+    match c.to_ascii_uppercase() {
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 0b00110, 0b00110],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        ':' => [0, 0b00110, 0b00110, 0, 0b00110, 0b00110, 0],
+        '/' => [0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000],
         _ => [0; 7],
     }
+}
+
+fn argb(c: u32) -> [u8; 4] {
+    [((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8, ((c >> 24) & 0xff) as u8]
 }
 
 fn put_px(buf: &mut [u8], stride: usize, w: i32, h: i32, x: i32, y: i32, rgba: [u8; 4]) {
@@ -268,26 +319,51 @@ fn put_px(buf: &mut [u8], stride: usize, w: i32, h: i32, x: i32, y: i32, rgba: [
 }
 
 fn fill_rect(buf: &mut [u8], stride: usize, w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
-    for y in y0..y1 {
-        for x in x0..x1 {
+    let (x0, x1) = (x0.min(x1), x0.max(x1));
+    let (y0, y1) = (y0.min(y1), y0.max(y1));
+    for y in y0.max(0)..y1.min(h) {
+        for x in x0.max(0)..x1.min(w) {
             put_px(buf, stride, w, h, x, y, c);
         }
     }
 }
 
-fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str) {
+fn draw_text(buf: &mut [u8], stride: usize, w: i32, h: i32, text: &str, x: i32, y: i32, c: [u8; 4]) {
+    let len = text.chars().count().max(1) as i32;
+    let avail = (w - x - 8).max(6);
+    let scale = (avail / (len * 6)).clamp(1, 5);
+    for (i, ch) in text.chars().enumerate() {
+        let g = glyph(ch);
+        let gx = x + i as i32 * 6 * scale;
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    fill_rect(
+                        buf,
+                        stride,
+                        w,
+                        h,
+                        gx + col * scale,
+                        y + row as i32 * scale,
+                        gx + (col + 1) * scale,
+                        y + (row as i32 + 1) * scale,
+                        c,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn render_poster(buf: &mut [u8], w: i32, h: i32, title: &str) {
     let stride = (w * 4) as usize;
-    // background: near-black poster
     fill_rect(buf, stride, w, h, 0, 0, w, h, [0x10, 0x10, 0x14, 0xff]);
-    // thin top rule
     fill_rect(buf, stride, w, h, 0, 0, w, 3, [0xe8, 0xe8, 0xe8, 0xff]);
-    // grid dots (wayfinding motif)
     for y in (24..h - 24).step_by(24) {
         for x in (24..w - 24).step_by(24) {
             put_px(buf, stride, w, h, x, y, [0x38, 0x38, 0x44, 0xff]);
         }
     }
-    // wordmark ALR rendered with 5x7 glyphs, scaled
     let scale = ((h / 7) / 9).clamp(2, 14);
     let text = "ALR";
     let glyph_w = 5 * scale;
@@ -316,13 +392,28 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str) {
             }
         }
     }
-    // accent bar under the wordmark (transit line motif)
     let bar_y = start_y + 7 * scale + scale * 2;
     let bar_h = scale.max(2);
     fill_rect(buf, stride, w, h, start_x, bar_y, start_x + total_w, bar_y + bar_h, [0xff, 0x4d, 0x00, 0xff]);
-    // footer text: title (drawn as small dot-matrix? keep a simple status strip)
-    for i in 0..title.chars().count().min(64) as i32 {
-        fill_rect(buf, stride, w, h, start_x + i * (scale + 2), bar_y + bar_h + scale, start_x + i * (scale + 2) + scale / 2, bar_y + bar_h + scale + 2, [0x9a, 0x9a, 0xa6, 0xff]);
+    // footer overview of title length
+    let _ = title;
+}
+
+/// Render a frame: either the ALR poster (no app draw ops) or the app's own Canvas draw
+/// commands recorded through the `alr.Canvas` stub (Surface bridge).
+fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
+    let stride = (w * 4) as usize;
+    if ops.is_empty() {
+        render_poster(buf, w, h, title);
+        return;
+    }
+    fill_rect(buf, stride, w, h, 0, 0, w, h, [0, 0, 0, 0xff]);
+    for op in ops {
+        match op {
+            DrawOp::Fill(c) => fill_rect(buf, stride, w, h, 0, 0, w, h, argb(*c)),
+            DrawOp::Rect(l, t, r, b, c) => fill_rect(buf, stride, w, h, *l, *t, *r, *b, argb(*c)),
+            DrawOp::Text(s, x, y, c) => draw_text(buf, stride, w, h, s, *x, *y, argb(*c)),
+        }
     }
 }
 
@@ -399,7 +490,7 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         let stride = w * 4;
         let size = (stride * h) as usize;
         let mut buf = vec![0u8; size];
-        render_frame(&mut buf, w, h, title);
+        render_frame(&mut buf, w, h, title, &opts.draw_ops);
         let mut file = create_shm_file(size)?;
         file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
         let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
@@ -478,5 +569,6 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         keys_received: state.keys_received,
         last_key: state.last_key,
         resize_configured,
+        draw_ops: opts.draw_ops.len(),
     })
 }

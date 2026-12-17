@@ -641,6 +641,30 @@ fn gpu_and_audio_host_probes() {
 }
 
 #[test]
+fn canvas_app_draws_its_own_frame_in_window() {
+    let sysroot = format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default());
+    if !Path::new(&sysroot).join("system/bin").is_dir() || std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+        eprintln!("skipping canvas surface-bridge test: needs sysroot + WAYLAND_DISPLAY");
+        return;
+    }
+    let (root, xdg) = workdir("canvas");
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-draw.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.canvas", "--engine", "art", "--window", "--seconds", "0.4", "--json"]);
+    assert!(out.status.success(), "canvas run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = json_of(&out);
+    assert_eq!(v["engine"], "art");
+    assert_eq!(v["canvas_ops"], 4, "report: {v}");
+    let output = v["output"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n");
+    assert!(output.contains("ALRCANVAS fill 0xff101418"), "output: {output}");
+    assert!(output.contains("ALRCANVAS rect 40 150 440 230 0xffff4d00"), "output: {output}");
+    assert!(output.contains("ALRCANVAS text 60 80 0xffffffff HELLO FROM ANDROID CANVAS"), "output: {output}");
+    assert!(output.contains("alr: displayed com.example.canvas.MainActivity"), "output: {output}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("window presented com.example.canvas"), "stderr: {stderr}");
+    assert!(stderr.contains("canvas_ops=4"), "stderr: {stderr}");
+}
+
+#[test]
 fn alternate_v2_signature_schemes_verify() {
     let (root, xdg) = workdir("sigschemes");
     // ECDSA-P256-SHA256

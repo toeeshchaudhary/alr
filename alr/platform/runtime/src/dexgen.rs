@@ -527,6 +527,147 @@ pub fn build_dex(classes: &[ClassSpec]) -> Vec<u8> {
 /// Build the launcher + minimal framework-stub DEX for a given Activity binary name.
 /// The launcher instantiates the Activity, creates a Bundle and calls onCreate(Bundle).
 /// `android.util.Log.i` prints messages through `System.out.println`.
+/// Build the stub `Lalr/Canvas;` class: static methods `fill(int)`, `rect(int,int,int,int,int)`
+/// and `text(String,int,int,int)` that print one `ALRCANVAS ...` line each through
+/// `System.out` (via StringBuilder + Integer.toString/toHexString). The host manager parses
+/// these lines and renders them into the app's Wayland window (Surface bridge, Phase 2).
+fn canvas_stub_class() -> ClassSpec {
+    let sb = "Ljava/lang/StringBuilder;".to_string();
+    let string = "Ljava/lang/String;".to_string();
+    let int = "I".to_string();
+    let void = "V".to_string();
+    let print = "Ljava/io/PrintStream;".to_string();
+    let obj = "Ljava/lang/Object;".to_string();
+    let cls = "Lalr/Canvas;".to_string();
+
+    // Helpers that emit ops against a StringBuilder in v0, temp in v1.
+    let sb_init = |ops: &mut Vec<Op>| {
+        ops.push(Op::NewInstance(0, sb.clone()));
+        ops.push(Op::Invoke {
+            kind: 0x70,
+            args: vec![0],
+            class: sb.clone(),
+            name: "<init>".into(),
+            params: vec![],
+            ret: void.clone(),
+        });
+    };
+    let append_str = |ops: &mut Vec<Op>, v: u8| {
+        ops.push(Op::Invoke {
+            kind: 0x6e,
+            args: vec![0, v],
+            class: sb.clone(),
+            name: "append".into(),
+            params: vec![string.clone()],
+            ret: sb.clone(),
+        });
+        ops.push(Op::MoveResultObj(0));
+    };
+    let append_const = |ops: &mut Vec<Op>, text: &str| {
+        ops.push(Op::ConstString(1, text.to_string()));
+        append_str(ops, 1);
+    };
+    // Integer.toString(param_reg) -> StringBuilder
+    let append_int = |ops: &mut Vec<Op>, reg: u8, hex: bool| {
+        ops.push(Op::Invoke {
+            kind: 0x71,
+            args: vec![reg],
+            class: "Ljava/lang/Integer;".into(),
+            name: if hex { "toHexString" } else { "toString" }.into(),
+            params: vec![int.clone()],
+            ret: string.clone(),
+        });
+        ops.push(Op::MoveResultObj(1));
+        append_str(ops, 1);
+    };
+    let finish = |ops: &mut Vec<Op>| {
+        ops.push(Op::SGetObject {
+            dst: 2,
+            class: "Ljava/lang/System;".into(),
+            name: "out".into(),
+            ty: print.clone(),
+        });
+        ops.push(Op::Invoke {
+            kind: 0x6e,
+            args: vec![2, 0],
+            class: print.clone(),
+            name: "println".into(),
+            params: vec![obj.clone()],
+            ret: void.clone(),
+        });
+        ops.push(Op::ReturnVoid);
+    };
+
+    // fill(I)V: param at v3 (regs 4, ins 1)
+    let mut fill_ops = Vec::new();
+    sb_init(&mut fill_ops);
+    append_const(&mut fill_ops, "ALRCANVAS fill 0x");
+    append_int(&mut fill_ops, 3, true);
+    finish(&mut fill_ops);
+
+    // rect(IIIII)V: params at v3..v7 (regs 8, ins 5)
+    let mut rect_ops = Vec::new();
+    sb_init(&mut rect_ops);
+    append_const(&mut rect_ops, "ALRCANVAS rect ");
+    for (i, reg) in [3u8, 4, 5, 6].iter().enumerate() {
+        if i > 0 {
+            append_const(&mut rect_ops, " ");
+        }
+        append_int(&mut rect_ops, *reg, false);
+    }
+    append_const(&mut rect_ops, " 0x");
+    append_int(&mut rect_ops, 7, true);
+    finish(&mut rect_ops);
+
+    // text(String;III)V: params at v3(str), v4(x), v5(y), v6(color) (regs 7, ins 4)
+    let mut text_ops = Vec::new();
+    sb_init(&mut text_ops);
+    append_const(&mut text_ops, "ALRCANVAS text ");
+    append_int(&mut text_ops, 4, false);
+    append_const(&mut text_ops, " ");
+    append_int(&mut text_ops, 5, false);
+    append_const(&mut text_ops, " 0x");
+    append_int(&mut text_ops, 6, true);
+    append_const(&mut text_ops, " ");
+    append_str(&mut text_ops, 3);
+    finish(&mut text_ops);
+
+    ClassSpec {
+        name: cls.clone(),
+        super_name: Some(obj),
+        access: 0x1,
+        methods: vec![
+            MethodSpec {
+                class: cls.clone(),
+                name: "fill".into(),
+                params: vec![int.clone()],
+                ret: void.clone(),
+                access: 0x9,
+                virtual_: false,
+                code: Some((4, 1, fill_ops)),
+            },
+            MethodSpec {
+                class: cls.clone(),
+                name: "rect".into(),
+                params: vec![int.clone(), int.clone(), int.clone(), int.clone(), int.clone()],
+                ret: void.clone(),
+                access: 0x9,
+                virtual_: false,
+                code: Some((8, 5, rect_ops)),
+            },
+            MethodSpec {
+                class: cls.clone(),
+                name: "text".into(),
+                params: vec![string.clone(), int.clone(), int.clone(), int.clone()],
+                ret: void.clone(),
+                access: 0x9,
+                virtual_: false,
+                code: Some((7, 4, text_ops)),
+            },
+        ],
+    }
+}
+
 pub fn build_activity_launcher(activity_binary_name: &str) -> Vec<u8> {
     let act = format!("L{};", activity_binary_name.replace('.', "/"));
     let object = "Ljava/lang/Object;".to_string();
@@ -701,5 +842,5 @@ pub fn build_activity_launcher(activity_binary_name: &str) -> Vec<u8> {
             )),
         }],
     };
-    build_dex(&[stub_activity, stub_bundle, stub_log, launcher])
+    build_dex(&[stub_activity, stub_bundle, stub_log, canvas_stub_class(), launcher])
 }

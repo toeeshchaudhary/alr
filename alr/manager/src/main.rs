@@ -821,12 +821,15 @@ struct PrintHost {
     file: fs::File,
     pid: u32,
     lines: usize,
+    quiet_stdout: bool,
 }
 
 impl Host for PrintHost {
     fn log(&mut self, level: char, tag: &str, msg: &str) {
         let line = format!("{level}/{tag:<20}({:>5}): {msg}", self.pid);
-        println!("{line}");
+        if !self.quiet_stdout {
+            println!("{line}");
+        }
         let _ = writeln!(self.file, "{line}");
         self.lines += 1;
     }
@@ -850,17 +853,59 @@ impl Drop for PidFile {
     }
 }
 
-fn open_app_window(rec: &AppRecord, seconds: f32, json: bool) -> Result<(), String> {
+/// Parse `ALRCANVAS ...` lines emitted by the alr.Canvas DEX framework stub into draw ops.
+fn parse_canvas_ops(lines: &[String]) -> Vec<window::DrawOp> {
+    let mut ops = Vec::new();
+    for l in lines {
+        let Some(rest) = l.strip_prefix("ALRCANVAS ") else { continue };
+        let mut parts = rest.splitn(6, ' ');
+        let kind = parts.next().unwrap_or("");
+        match kind {
+            "fill" => {
+                if let Some(hex) = parts.next() {
+                    if let Ok(c) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                        ops.push(window::DrawOp::Fill(c));
+                    }
+                }
+            }
+            "rect" => {
+                let nums: Vec<i32> = (0..4)
+                    .filter_map(|_| parts.next().and_then(|s| s.parse().ok()))
+                    .collect();
+                let hex = parts.next().unwrap_or("");
+                if nums.len() == 4 {
+                    if let Ok(c) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                        ops.push(window::DrawOp::Rect(nums[0], nums[1], nums[2], nums[3], c));
+                    }
+                }
+            }
+            "text" => {
+                let x: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let y: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let hex = parts.next().unwrap_or("");
+                let msg = parts.next().unwrap_or("").to_string();
+                if let Ok(c) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                    ops.push(window::DrawOp::Text(msg, x, y, c));
+                }
+            }
+            _ => {}
+        }
+    }
+    ops
+}
+
+fn open_app_window(rec: &AppRecord, seconds: f32, json: bool, draw_ops: Vec<window::DrawOp>) -> Result<(), String> {
     let title = format!("{} — {}", rec.label, rec.package);
     let rep = window::show_window(&window::WindowOptions {
         title,
         width: 480,
         height: 280,
         seconds,
+        draw_ops,
     })?;
     let line = format!(
-        "I/alr: window presented {} ({}x{}, configured={}, frames={}, keyboard={})",
-        rec.package, rep.width, rep.height, rep.configured, rep.frames_committed, rep.keyboard_bound
+        "I/alr: window presented {} ({}x{}, configured={}, frames={}, keyboard={}, canvas_ops={})",
+        rec.package, rep.width, rep.height, rep.configured, rep.frames_committed, rep.keyboard_bound, rep.draw_ops
     );
     if json {
         eprintln!("{line}");
@@ -908,9 +953,9 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: b
     let _pid_guard = if is_worker { None } else { Some(PidFile::create(&dir, std::process::id())?) };
     if engine == "art" && !is_worker {
         let logs_dir = dir.join("logs");
-        run_engine_art(package, &rec, &dir, &logs_dir, json)?;
+        let ops = run_engine_art(package, &rec, &dir, &logs_dir, json)?;
         if run_window {
-            open_app_window(&rec, window_seconds, json)?;
+            open_app_window(&rec, window_seconds, json, ops)?;
         }
         return Ok(());
     }
@@ -956,7 +1001,7 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: b
     let file = fs::File::create(&log_path).map_err(|e| format!("log file: {e}"))?;
 
     let pid = std::process::id();
-    let mut host = PrintHost { file, pid, lines: 0 };
+    let mut host = PrintHost { file, pid, lines: 0, quiet_stdout: json };
     if std::env::var("ALR_SANDBOX_WORKER").is_ok() {
         if let Err(e) = unsafe { sys::mount_new_proc() } {
             host.log('W', "Sandbox", &format!("mount /proc failed: {e}"));
@@ -1107,7 +1152,7 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: b
     )
     .map_err(|e| e.to_string())?;
     if run_window && !is_worker {
-        open_app_window(&rec, window_seconds, json)?;
+        open_app_window(&rec, window_seconds, json, Vec::new())?;
     }
     if json {
         return print_json(&report);
@@ -1137,7 +1182,7 @@ fn cmd_logs(package: &str, lines: usize) -> Result<(), String> {
 // `alr run --engine art`: Activity lifecycle on the real Android 16 ART
 // ---------------------------------------------------------------------------
 
-fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, json: bool) -> Result<(), String> {
+fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, json: bool) -> Result<Vec<window::DrawOp>, String> {
     // Cross-ISA (DBT): an arm64-v8a package on an x86-64 host runs ARM64 ART under qemu.
     let cross_isa = rec.abi.as_deref() == Some("arm64-v8a") && host_arch() == "x86_64";
     let sysroot = if cross_isa {
@@ -1212,6 +1257,7 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         file: fs::File::create(&log_path).map_err(|e| format!("log file: {e}"))?,
         pid: std::process::id(),
         lines: 0,
+        quiet_stdout: json,
     };
     host.log(
         'I',
@@ -1238,9 +1284,12 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         if l.is_empty() {
             continue;
         }
-        host.log('I', "ART", l);
+        if !l.starts_with("ALRCANVAS ") {
+            host.log('I', "ART", l);
+        }
         output_lines.push(l.to_string());
     }
+    let draw_ops = parse_canvas_ops(&output_lines);
     let stderr_lines: Vec<String> = stderr
         .lines()
         .map(|l| l.trim_end().to_string())
@@ -1267,6 +1316,7 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
         "native_libs": native_libs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "output": output_lines,
         "stderr": stderr_lines,
+        "canvas_ops": draw_ops.len(),
         "status": "ok",
     });
     fs::write(
@@ -1277,7 +1327,7 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
     if json {
         print_json(&report)?;
     }
-    Ok(())
+    Ok(draw_ops)
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,6 +1497,7 @@ fn cmd_window(args: &[String], json: bool) -> Result<(), String> {
         width: 480,
         height: 280,
         seconds: 2.0,
+        draw_ops: Vec::new(),
     };
     let mut i = 0;
     while i < args.len() {

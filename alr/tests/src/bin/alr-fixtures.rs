@@ -549,6 +549,7 @@ fn build_arsc(pkg: &str, app_label: &str) -> Vec<u8> {
 enum Op {
     ConstString(u8, String),
     Const4(u8, i8),
+    Const32(u8, i32),
     SGetObject { dst: u8, class: String, name: String, ty: String },
     Invoke { kind: u8, args: Vec<u8>, class: String, name: String, params: Vec<String>, ret: String },
     MoveResult(u8),
@@ -855,6 +856,13 @@ fn build_dex(classes: &[ClassSpec]) -> Vec<u8> {
                     Op::Const4(v, n) => {
                         insns.push(0x0012 | ((*v as u16) << 8) | (((*n as u16) & 0xf) << 12));
                     }
+                    Op::Const32(v, val) => {
+                        // const vAA, #+BBBBBBBB (31i): two following code units
+                        insns.push(0x0014 | ((*v as u16) << 8));
+                        let bits = *val as u32;
+                        insns.push((bits & 0xffff) as u16);
+                        insns.push((bits >> 16) as u16);
+                    }
                     Op::SGetObject { dst, class, name, ty } => {
                         insns.push(0x0062 | ((*dst as u16) << 8));
                         insns.push(fidx(class, name, ty));
@@ -879,7 +887,7 @@ fn build_dex(classes: &[ClassSpec]) -> Vec<u8> {
             code_offsets.insert(method_key(m), (base + data.len()) as u32);
             data.extend_from_slice(&u16v(*regs));
             data.extend_from_slice(&u16v(*ins));
-            data.extend_from_slice(&u16v(4)); // outs_size
+            data.extend_from_slice(&u16v(5)); // outs_size (>= max invoke arg count)
             data.extend_from_slice(&u16v(0)); // tries_size
             data.extend_from_slice(&u32v(0)); // debug_info_off
             data.extend_from_slice(&u32v(insns.len() as u32));
@@ -1238,6 +1246,117 @@ fn compile_native_nostdlib(dir: &Path, class_sym: &str, out_name: &str) -> Resul
     std::fs::read(&obj).map_err(|e| e.to_string())
 }
 
+fn dex_canvas() -> Vec<u8> {
+    let class = "Lcom/example/canvas/MainActivity;".to_string();
+    let activity_super = "Landroid/app/Activity;".to_string();
+    let canvas = "Lalr/Canvas;".to_string();
+    let methods = vec![
+        MethodSpec {
+            class: class.clone(),
+            name: "<init>".into(),
+            params: vec![],
+            ret: "V".into(),
+            access: 0x10001,
+            virtual_: false,
+            code: Some((
+                1,
+                1,
+                vec![
+                    Op::Invoke {
+                        kind: 0x70,
+                        args: vec![0],
+                        class: activity_super.clone(),
+                        name: "<init>".into(),
+                        params: vec![],
+                        ret: "V".into(),
+                    },
+                    Op::ReturnVoid,
+                ],
+            )),
+        },
+        MethodSpec {
+            class: class.clone(),
+            name: "onCreate".into(),
+            params: vec!["Landroid/os/Bundle;".into()],
+            ret: "V".into(),
+            access: 0x0001,
+            virtual_: true,
+            code: Some((
+                8,
+                2,
+                vec![
+                    Op::Invoke {
+                        kind: 0x6f,
+                        args: vec![6, 7],
+                        class: activity_super.clone(),
+                        name: "onCreate".into(),
+                        params: vec!["Landroid/os/Bundle;".into()],
+                        ret: "V".into(),
+                    },
+                    // background fill
+                    Op::Const32(0, 0xFF101418u32 as i32),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![0],
+                        class: canvas.clone(),
+                        name: "fill".into(),
+                        params: vec!["I".into()],
+                        ret: "V".into(),
+                    },
+                    // accent bar
+                    Op::Const32(0, 40),
+                    Op::Const32(1, 150),
+                    Op::Const32(2, 440),
+                    Op::Const32(3, 230),
+                    Op::Const32(4, 0xFFFF4D00u32 as i32),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![0, 1, 2, 3, 4],
+                        class: canvas.clone(),
+                        name: "rect".into(),
+                        params: vec!["I".into(), "I".into(), "I".into(), "I".into(), "I".into()],
+                        ret: "V".into(),
+                    },
+                    // headline text
+                    Op::ConstString(0, "HELLO FROM ANDROID CANVAS".into()),
+                    Op::Const32(1, 60),
+                    Op::Const32(2, 80),
+                    Op::Const32(3, 0xFFFFFFFFu32 as i32),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![0, 1, 2, 3],
+                        class: canvas.clone(),
+                        name: "text".into(),
+                        params: vec!["Ljava/lang/String;".into(), "I".into(), "I".into(), "I".into()],
+                        ret: "V".into(),
+                    },
+                    // second line in white under the bar? keep headline + status line
+                    Op::ConstString(0, "ALR CANVAS BRIDGE".into()),
+                    Op::Const32(1, 60),
+                    Op::Const32(2, 100),
+                    Op::Const32(3, 0xFFCCCCCCu32 as i32),
+                    Op::Invoke {
+                        kind: 0x71,
+                        args: vec![0, 1, 2, 3],
+                        class: canvas.clone(),
+                        name: "text".into(),
+                        params: vec!["Ljava/lang/String;".into(), "I".into(), "I".into(), "I".into()],
+                        ret: "V".into(),
+                    },
+                    Op::ReturnVoid,
+                ],
+            )),
+        },
+    ];
+    build_dex(&[ClassSpec {
+        name: class,
+        super_name: Some(activity_super),
+        access: 0x0001,
+        source_file: Some("MainActivity.java".into()),
+        methods,
+    }])
+}
+
 fn dex_hello(pkg_class: &str) -> Vec<u8> {
     // class descriptor e.g. Lcom/example/hello/MainActivity;
     let class = format!("L{pkg_class};");
@@ -1445,6 +1564,7 @@ fn main() {
     println!("fixtures written to {}", out.display());
     for (name, desc) in [
         ("hello-dex.apk", "DEX-only app com.example.hello (label @string/app_name -> Hello DEX)"),
+        ("hello-draw.apk", "Canvas app com.example.canvas (alr.Canvas draw-command Surface bridge)"),
         ("hello-native.apk", "DEX + x86_64 native lib + synthetic arm64 lib (com.example.nativeapp)"),
         ("arm64-only.apk", "ARM64-only native APK (com.example.armonly) — requires DBT on x86_64"),
         ("split-base.apk", "base APK of split set com.example.splitapp (no native libs)"),
@@ -1494,6 +1614,30 @@ fn run(out: &Path) -> Result<(), String> {
         )?;
         write_file(out, "hello-dex.apk", &apk)?;
         let _ = ns;
+    }
+
+    // --- hello-draw.apk: Activity that draws through the alr.Canvas stub (Surface bridge)
+    {
+        let manifest = build_manifest(
+            "com.example.canvas",
+            1,
+            "1.0",
+            0x7f01_0000u32,
+            &[],
+            "com.example.canvas.MainActivity",
+            None,
+        );
+        let arsc = build_arsc("com.example.canvas", "Canvas App");
+        let dex = dex_canvas();
+        let apk = apk_with_entries(
+            vec![
+                ("AndroidManifest.xml".into(), manifest),
+                ("resources.arsc".into(), arsc),
+                ("classes.dex".into(), dex),
+            ],
+            &signer,
+        )?;
+        write_file(out, "hello-draw.apk", &apk)?;
     }
 
     // --- hello-native.apk (x86_64 + arm64 placeholder)
