@@ -145,11 +145,9 @@ fn inspect_native_package_selects_host_abi() {
     let base_libs = v["base"]["libs"].as_array().unwrap();
     let x86lib = base_libs.iter().find(|l| l["abi"] == "x86_64").unwrap();
     assert_eq!(x86lib["elf"]["abi"], "x86_64");
-    assert!(x86lib["elf"]["needed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n.as_str().unwrap().starts_with("libc.so")));
+    // fixture native libs are freestanding (no libc dependency) so they load under both
+    // the host glibc loader and Android's Bionic linker
+    assert!(x86lib["elf"]["needed"].is_array());
 }
 
 #[test]
@@ -274,7 +272,7 @@ fn install_and_run_native_app_with_jni_bridge() {
         &std::fs::read(root.join("apps/com.example.nativeapp/logs/last-run.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(report["native"][0]["name"], "libhello.so");
+    assert_eq!(report["native"][0]["name"], "libnativeapp.so");
     assert_eq!(report["native"][0]["jni_on_load_version"], 0x0001_0006);
     assert_eq!(report["jni_unimplemented_calls"], 0);
     // NewStringUTF went through our fake JNIEnv table at the verified slot index.
@@ -413,6 +411,51 @@ fn isolated_run_uses_namespaces() {
     assert_eq!(iso["rlimit_nofile"], "1024");
     let blocked = iso["blocked_syscalls"].as_str().unwrap();
     assert!(blocked.contains("mount") && blocked.contains("ptrace") && blocked.contains("bpf"));
+}
+
+#[test]
+fn engine_art_runs_apk_activity_lifecycle_and_jni() {
+    let sysroot = std::env::var("ALR_ANDROID_SYSROOT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        format!("{}/.cache/alr/android16/sysroot", std::env::var("HOME").unwrap_or_default())
+    });
+    if !Path::new(&sysroot).join("system/bin").is_dir() {
+        eprintln!("skipping ART engine test: no sysroot at {sysroot}");
+        return;
+    }
+    let (root, xdg) = workdir("run-art");
+
+    // DEX-only APK: Activity lifecycle on real Android 16 ART
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.hello", "--engine", "art"]);
+    assert!(out.status.success(), "art run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hello from DEX (com/example/hello/MainActivity)"), "stdout: {stdout}");
+    assert!(stdout.contains("alr: displayed com.example.hello.MainActivity"), "stdout: {stdout}");
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(root.join("apps/com.example.hello/logs/last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["engine"], "art");
+    assert!(report["runtime"].as_str().unwrap().contains("dalvikvm64"));
+
+    // Native APK: real Bionic linker loads the APK's .so and the JNI method runs
+    assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "art"]);
+    assert!(out.status.success(), "art native run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hello from native JNI"), "stdout: {stdout}");
+    assert!(stdout.contains("alr: displayed com.example.nativeapp.MainActivity"), "stdout: {stdout}");
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(root.join("apps/com.example.nativeapp/logs/last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["engine"], "art");
+    assert_eq!(report["native_libs"][0], "libnativeapp.so");
+
+    // Unknown engine is rejected, no silent fallback
+    let out = run_alr(&root, &xdg, &["run", "com.example.hello", "--engine", "wasm"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown engine"));
 }
 
 #[test]

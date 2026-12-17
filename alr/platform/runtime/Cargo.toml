@@ -8,3 +8,4 @@ description = "Phase 1 Android execution plane: DEX interpreter, framework stubs
 [dependencies]
 alr-apk = { path = "../../apk" }
 serde.workspace = true
+sha1.workspace = true

@@ -46,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "alr-apk",
  "serde",
+ "sha1",
 ]
 
 [[package]]

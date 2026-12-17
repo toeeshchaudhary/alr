@@ -1000,7 +1000,7 @@ fn build_dex(classes: &[ClassSpec]) -> Vec<u8> {
     out.extend_from_slice(&u32v(protos.len() as u32));
     out.extend_from_slice(&u32v(proto_ids_off as u32));
     out.extend_from_slice(&u32v(fields.len() as u32));
-    out.extend_from_slice(&u32v(field_ids_off as u32));
+    out.extend_from_slice(&u32v(if fields.is_empty() { 0 } else { field_ids_off as u32 }));
     out.extend_from_slice(&u32v(methods.len() as u32));
     out.extend_from_slice(&u32v(method_ids_off as u32));
     out.extend_from_slice(&u32v(classes.len() as u32));
@@ -1200,8 +1200,10 @@ fn compile_native(dir: &Path, class_sym: &str, out_name: &str) -> Result<Vec<u8>
     let src = dir.join(format!("{class_sym}.c"));
     let obj = dir.join(out_name);
     std::fs::write(&src, HELLO_C.replace("@@CLASS@@", class_sym)).map_err(|e| e.to_string())?;
+    // Freestanding: no libc dependency, so the same .so loads under both the host glibc
+    // loader (interpreter engine) and Android's Bionic linker inside the sysroot (ART).
     let status = Command::new("gcc")
-        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .args(["-shared", "-fPIC", "-O2", "-nostdlib", "-fno-stack-protector", "-o"])
         .arg(&obj)
         .arg(&src)
         .status()
@@ -1507,16 +1509,16 @@ fn run(out: &Path) -> Result<(), String> {
             None,
         );
         let arsc = build_arsc("com.example.nativeapp", "Hello Native");
-        let dex = dex_native("com/example/nativeapp/MainActivity", "hello");
-        let so = compile_native(&native_dir, "com_example_nativeapp_MainActivity", "libhello.so")?;
-        let arm = synthetic_aarch64_so("libhello.so");
+        let dex = dex_native("com/example/nativeapp/MainActivity", "nativeapp");
+        let so = compile_native(&native_dir, "com_example_nativeapp_MainActivity", "libnativeapp.so")?;
+        let arm = synthetic_aarch64_so("libnativeapp.so");
         let apk = apk_with_entries(
             vec![
                 ("AndroidManifest.xml".into(), manifest),
                 ("resources.arsc".into(), arsc),
                 ("classes.dex".into(), dex),
-                ("lib/x86_64/libhello.so".into(), so),
-                ("lib/arm64-v8a/libhello.so".into(), arm),
+                ("lib/x86_64/libnativeapp.so".into(), so),
+                ("lib/arm64-v8a/libnativeapp.so".into(), arm),
             ],
             &signer,
         )?;
@@ -1536,14 +1538,14 @@ fn run(out: &Path) -> Result<(), String> {
             None,
         );
         let arsc = build_arsc("com.example.armonly", "ARM Only");
-        let dex = dex_native("com/example/armonly/MainActivity", "hello");
-        let arm = synthetic_aarch64_so("libhello.so");
+        let dex = dex_native("com/example/armonly/MainActivity", "armonly");
+        let arm = synthetic_aarch64_so("libarmonly.so");
         let apk = apk_with_entries(
             vec![
                 ("AndroidManifest.xml".into(), manifest),
                 ("resources.arsc".into(), arsc),
                 ("classes.dex".into(), dex),
-                ("lib/arm64-v8a/libhello.so".into(), arm),
+                ("lib/arm64-v8a/libarmonly.so".into(), arm),
             ],
             &signer,
         )?;
@@ -1563,7 +1565,7 @@ fn run(out: &Path) -> Result<(), String> {
             None,
         );
         let arsc = build_arsc("com.example.splitapp", "Split App");
-        let dex = dex_native("com/example/splitapp/MainActivity", "hello");
+        let dex = dex_native("com/example/splitapp/MainActivity", "splitapp");
         let base = apk_with_entries(
             vec![
                 ("AndroidManifest.xml".into(), base_manifest),
@@ -1583,11 +1585,11 @@ fn run(out: &Path) -> Result<(), String> {
             "",
             Some("config.x86_64"),
         );
-        let so = compile_native(&native_dir, "com_example_splitapp_MainActivity", "libhello.so")?;
+        let so = compile_native(&native_dir, "com_example_splitapp_MainActivity", "libsplitapp.so")?;
         let split_apk = apk_with_entries(
             vec![
                 ("AndroidManifest.xml".into(), split_manifest),
-                ("lib/x86_64/libhello.so".into(), so),
+                ("lib/x86_64/libsplitapp.so".into(), so),
             ],
             &signer,
         )?;

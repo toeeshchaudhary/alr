@@ -828,13 +828,23 @@ impl Host for PrintHost {
     }
 }
 
-fn cmd_run(package: &str, json: bool, isolate: bool) -> Result<(), String> {
+fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(), String> {
     if isolate && std::env::var("ALR_SANDBOX_WORKER").is_err() {
-        return spawn_isolated_worker(package, json);
+        return spawn_isolated_worker(package, json, engine);
     }
     let root = alr_root();
     let rec = load_record(&root, package)?;
     let dir = app_dir(&root, package);
+    if engine == "art" && std::env::var("ALR_SANDBOX_WORKER").is_err() {
+        let logs_dir = dir.join("logs");
+        return run_engine_art(package, &rec, &dir, &logs_dir, json);
+    }
+    if engine != "interpreter" && engine != "art" {
+        return Err(format!("unknown engine {engine} (supported: interpreter, art)"));
+    }
+    if engine == "art" && std::env::var("ALR_SANDBOX_WORKER").is_ok() {
+        return Err("engine art is not combined with --isolate yet (run without --isolate)".into());
+    }
     let activity = rec
         .activity
         .clone()
@@ -1029,16 +1039,154 @@ fn cmd_logs(package: &str, lines: usize) -> Result<(), String> {
 
 
 // ---------------------------------------------------------------------------
+// `alr run --engine art`: Activity lifecycle on the real Android 16 ART
+// ---------------------------------------------------------------------------
+
+fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, json: bool) -> Result<(), String> {
+    let sysroot = default_sysroot().ok_or(
+        "engine art needs the extracted Android 16 sysroot; run scripts/fetch-android16-sysroot.sh or set ALR_ANDROID_SYSROOT (no silent fallback to the interpreter)",
+    )?;
+    let sysroot_path = PathBuf::from(&sysroot);
+    ensure_linker_config(&sysroot_path)?;
+    let activity = rec
+        .activity
+        .clone()
+        .ok_or_else(|| format!("{} has no launchable activity", package))?;
+
+    // Collect DEX files and native libraries from the installed APKs.
+    let mut dex_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut native_libs: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in &rec.apk_files {
+        let p = dir.join("apks").join(name);
+        let zip = alr_apk::zip::Zip::open(&p)?;
+        for e in &zip.entries {
+            if e.name.ends_with(".dex") && !e.name.contains('/') {
+                dex_files.push((e.name.clone(), zip.read(&e.name)?));
+            }
+            if let Some(abi) = &rec.abi {
+                if let Some(rest) = e.name.strip_prefix(&format!("lib/{abi}/")) {
+                    if !rest.contains('/') && rest.ends_with(".so") && !native_libs.iter().any(|(n, _)| n == rest) {
+                        native_libs.push((rest.to_string(), zip.read(&e.name)?));
+                    }
+                }
+            }
+        }
+    }
+    if dex_files.is_empty() {
+        return Err("engine art: package has no DEX code".into());
+    }
+
+    // Stage DEX + launcher inside the sysroot (/data is not masked for sysroot runs).
+    let run_dir = sysroot_path.join("data/alr-run").join(package);
+    let _ = fs::remove_dir_all(&run_dir);
+    fs::create_dir_all(&run_dir).map_err(|e| format!("create {}: {e}", run_dir.display()))?;
+    let mut cp_parts: Vec<String> = Vec::new();
+    let launcher = alr_runtime::build_activity_launcher(&activity);
+    let launcher_path = run_dir.join("launcher.dex");
+    fs::write(&launcher_path, &launcher).map_err(|e| e.to_string())?;
+    cp_parts.push(format!("/data/alr-run/{package}/launcher.dex"));
+    for (i, (name, bytes)) in dex_files.iter().enumerate() {
+        let i = i;
+        let file = run_dir.join(format!("app-{i}.dex"));
+        fs::write(&file, bytes).map_err(|e| format!("write {name}: {e}"))?;
+        cp_parts.push(format!("/data/alr-run/{package}/app-{i}.dex"));
+    }
+
+    // Native libraries must be visible to the ART classloader namespace search path
+    // (/system/lib64 is in the generated ld.config.txt default namespace).
+    let libdir = sysroot_path.join("system/lib64");
+    fs::create_dir_all(&libdir).map_err(|e| e.to_string())?;
+    for (name, bytes) in &native_libs {
+        fs::write(libdir.join(name), bytes).map_err(|e| format!("write lib {name}: {e}"))?;
+    }
+
+    fs::create_dir_all(logs_dir).map_err(|e| e.to_string())?;
+    let log_path = logs_dir.join("latest.log");
+    let mut host = PrintHost {
+        file: fs::File::create(&log_path).map_err(|e| format!("log file: {e}"))?,
+        pid: std::process::id(),
+        lines: 0,
+    };
+    host.log(
+        'I',
+        "alr",
+        &format!(
+            "starting {} v{} ({}) | engine=art (Android 16 ART dalvikvm64 + Bionic linker) | profile={} route={}",
+            rec.package,
+            rec.version_name.clone().unwrap_or_default(),
+            rec.label,
+            rec.abi.clone().unwrap_or_else(|| "dex-only".into()),
+            rec.route.clone().unwrap_or_else(|| "dex".into()),
+        ),
+    );
+    let cmd = vec![
+        "/apex/com.android.art/bin/dalvikvm64".to_string(),
+        "-cp".to_string(),
+        cp_parts.join(":"),
+        "AlrLauncher".to_string(),
+    ];
+    let (stdout, stderr) = run_in_sysroot_output(&sysroot_path, &cmd)?;
+    let mut output_lines: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let l = line.trim_end();
+        if l.is_empty() {
+            continue;
+        }
+        host.log('I', "ART", l);
+        output_lines.push(l.to_string());
+    }
+    let stderr_lines: Vec<String> = stderr
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty() && !l.contains("linker: readlink") && !l.starts_with("WARNING: linker"))
+        .collect();
+    host.log(
+        'I',
+        "alr",
+        &format!(
+            "session finished: engine=art, {} output line(s), {} DEX file(s), {} native lib(s)",
+            output_lines.len(),
+            dex_files.len(),
+            native_libs.len()
+        ),
+    );
+    let report = serde_json::json!({
+        "engine": "art",
+        "runtime": "/apex/com.android.art/bin/dalvikvm64",
+        "sysroot": sysroot,
+        "package": rec.package,
+        "activity": activity,
+        "classpath": cp_parts,
+        "native_libs": native_libs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "output": output_lines,
+        "stderr": stderr_lines,
+        "status": "ok",
+    });
+    fs::write(
+        logs_dir.join("last-run.json"),
+        serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    if json {
+        print_json(&report)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Sandboxed execution and Binder probe
 // ---------------------------------------------------------------------------
 
-fn spawn_isolated_worker(package: &str, json: bool) -> Result<(), String> {
+fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__worker").arg(package);
     if json {
         cmd.arg("--json");
+    }
+    if engine != "interpreter" {
+        cmd.arg("--engine").arg(engine);
     }
     cmd.env("ALR_SANDBOX_WORKER", "1");
     let host_ns: Vec<String> = sys::host_ns_inodes()
@@ -1300,6 +1448,68 @@ exit $?
     Ok(())
 }
 
+/// Like run_in_sysroot but captures the target's stdout/stderr.
+fn run_in_sysroot_output(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
+    use std::os::unix::process::CommandExt;
+    if !sysroot.join("system/bin").is_dir() {
+        return Err(format!(
+            "sysroot {} does not look like an extracted Android system image (missing system/bin)",
+            sysroot.display()
+        ));
+    }
+    ensure_linker_config(sysroot)?;
+    for d in ["proc", "dev", "tmp"] {
+        let _ = fs::create_dir_all(sysroot.join(d));
+    }
+    for f in ["null", "zero", "urandom", "random"] {
+        let p = sysroot.join("dev").join(f);
+        if !p.exists() {
+            let _ = fs::write(&p, b"");
+        }
+    }
+    let libpath = lib_search_path(sysroot);
+    let art = "/apex/com.android.art";
+    let boot = format!(
+        "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
+    );
+    let script = format!(
+        r#"S="$1"; shift
+export LD_LIBRARY_PATH={libpath}
+export DEX2OATBOOTCLASSPATH={boot}
+export BOOTCLASSPATH={boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar
+export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_ART_ROOT=/apex/com.android.art
+export ANDROID_I18N_ROOT=/apex/com.android.i18n ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
+export ANDROID_CONSCRYPT_ROOT=/apex/com.android.conscrypt
+/bin/sh -c 'S="$1"; shift; mount --make-rprivate / 2>/dev/null || true; for d in null zero urandom random; do mount --bind "/dev/$d" "$S/dev/$d" 2>/dev/null || true; done; mount -t tmpfs tmpfs "$S/tmp" 2>/dev/null || true; mount -t proc proc "$S/proc" 2>/dev/null || true; export PATH=/system/bin:/system/xbin; exec /usr/bin/chroot "$S" "$@"' alr-child "$S" "$@"
+exit $?
+"#,
+        libpath = shell_quote(&libpath),
+        boot = shell_quote(&boot)
+    );
+    let mut c = std::process::Command::new("/bin/sh");
+    c.arg("-c").arg(&script).arg("alr-sysroot").arg(sysroot);
+    for a in cmd {
+        c.arg(a);
+    }
+    unsafe {
+        c.pre_exec(|| {
+            sys::probe_mount_ns_setup()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        });
+    }
+    let out = c.output().map_err(|e| format!("spawn sysroot helper: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return Err(format!(
+            "command exited with {}{}",
+            out.status,
+            if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) }
+        ));
+    }
+    Ok((stdout, stderr))
+}
+
 /// `alr bionic --sysroot DIR <program> [args...]`
 fn cmd_bionic(args: &[String], json: bool) -> Result<(), String> {
     let (sysroot, rest) = sysroot_default(args);
@@ -1557,7 +1767,9 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--isolate] [--json] start the app (DEX interpreter + native bridge; --isolate uses user/mount/net/ipc/uts namespaces)\n\
+       run <package> [--engine interpreter|art] [--isolate] [--json]
+                                          start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
+                                          --isolate uses user/mount/net/ipc/uts namespaces + seccomp)\n\
        logs <package> [-n N]              show the last run's log\n\
        permissions <package>              show declared permissions\n\
        uninstall [--purge] <package>      remove package code (--purge also removes data)\n\
@@ -1612,6 +1824,7 @@ fn main() {
     let mut json = false;
     let mut purge = false;
     let mut isolate = false;
+    let mut engine = "interpreter".to_string();
     let mut log_lines = 20usize;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
@@ -1620,6 +1833,10 @@ fn main() {
             "--json" => json = true,
             "--purge" => purge = true,
             "--isolate" | "--sandbox" => isolate = true,
+            "--engine" => {
+                i += 1;
+                engine = args.get(i).cloned().unwrap_or_default();
+            }
             "--splits" => {}
             "-n" => {
                 i += 1;
@@ -1642,7 +1859,7 @@ fn main() {
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
         "run" | "__worker" => match positional.first() {
-            Some(p) => cmd_run(p, json, isolate),
+            Some(p) => cmd_run(p, json, isolate, &engine),
             None => Err("usage: alr run <package>".into()),
         },
         "binder" => {

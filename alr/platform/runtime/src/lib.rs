@@ -5,8 +5,11 @@
 //!
 //! See `docs/phase1-report.md` for an honest statement of scope.
 
+pub mod dexgen;
 pub mod native;
 pub mod vm;
+
+pub use dexgen::build_activity_launcher;
 
 use alr_apk::dex::Dex;
 use serde::Serialize;
