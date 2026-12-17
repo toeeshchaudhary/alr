@@ -883,6 +883,9 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(),
     let pid = std::process::id();
     let mut host = PrintHost { file, pid, lines: 0 };
     if std::env::var("ALR_SANDBOX_WORKER").is_ok() {
+        if let Err(e) = unsafe { sys::mount_new_proc() } {
+            host.log('W', "Sandbox", &format!("mount /proc failed: {e}"));
+        }
         if let Err(e) = unsafe { sys::mask_tmp_and_home(&dir) } {
             host.log('W', "Sandbox", &format!("path masking failed: {e}"));
         }
@@ -897,12 +900,13 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(),
             'I',
             "Sandbox",
             &format!(
-                "isolated run: uid_inside={} hostname={} home_entries={} tmp_entries={} net_interfaces={}",
+                "isolated run: uid_inside={} pid_inside={} hostname={} home_masked={} net_interfaces={} seccomp_pending=true cgroup={}",
                 get("uid_inside"),
+                get("pid_inside"),
                 get("hostname"),
-                get("home_entries"),
-                get("tmp_entries"),
-                get("net_interfaces")
+                get("home_masked"),
+                get("net_interfaces"),
+                get("cgroup"),
             ),
         );
         let host_ns_raw = std::env::var("ALR_HOST_NS").unwrap_or_default();
@@ -945,12 +949,25 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str) -> Result<(),
                 limits.summary()
             ),
         );
+        if let Ok(lim) = std::env::var("ALR_CGROUP_LIMITS") {
+            host.log('I', "Sandbox", &format!("cgroup v2: {} ({})", get("cgroup"), lim));
+        } else {
+            host.log('I', "Sandbox", "cgroup v2: no delegated writable subtree (limits skipped)");
+        }
         let mut map = std::collections::BTreeMap::new();
         for (k, v) in &host_ns {
             map.insert(format!("host_{k}"), v.clone());
         }
         for (k, v) in &ev {
             map.insert(k.clone(), v.clone());
+        }
+        if let Ok(u) = std::env::var("ALR_APP_UID") {
+            map.insert("uid_expected".into(), u);
+        }
+        map.insert("pid_inside".into(), get("pid_inside"));
+        map.insert("cgroup".into(), get("cgroup"));
+        if let Ok(lim) = std::env::var("ALR_CGROUP_LIMITS") {
+            map.insert("cgroup_limits".into(), lim);
         }
         map.insert("seccomp_filter".into(), limits.seccomp_filter.to_string());
         map.insert("seccomp_denied_syscalls".into(), limits.denied_syscalls.to_string());
@@ -1180,8 +1197,22 @@ fn run_engine_art(package: &str, rec: &AppRecord, dir: &Path, logs_dir: &Path, j
 fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("__worker").arg(package);
+    let app_uid = sys::app_uid_for(package);
+
+    // Best-effort cgroup v2 caps (memory 1 GiB, pids 512) when the user has a delegated
+    // cgroup subtree.
+    let cgroup = sys::cgroup_prepare(package);
+
+    // The worker must be PID 1 of its own PID namespace. unshare(CLONE_NEWPID) only
+    // affects the *next* forked child, so the unshared process is a small `/bin/sh`
+    // wrapper whose first child (forked because `exit` follows) is the worker.
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("\"$@\"; exit $?")
+        .arg("alr-sandbox")
+        .arg(&exe)
+        .arg("__worker")
+        .arg(package);
     if json {
         cmd.arg("--json");
     }
@@ -1189,17 +1220,33 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
         cmd.arg("--engine").arg(engine);
     }
     cmd.env("ALR_SANDBOX_WORKER", "1");
+    cmd.env("ALR_APP_UID", app_uid.to_string());
+    if let Some(cg) = &cgroup {
+        cmd.env("ALR_CGROUP", cg.path.display().to_string());
+        cmd.env(
+            "ALR_CGROUP_LIMITS",
+            format!("memory.max={},pids.max={}", cg.memory_max, cg.pids_max),
+        );
+    }
     let host_ns: Vec<String> = sys::host_ns_inodes()
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     cmd.env("ALR_HOST_NS", host_ns.join(";"));
     unsafe {
-        cmd.pre_exec(|| {
-            sys::sandbox_setup().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        cmd.pre_exec(move || {
+            sys::sandbox_setup_uid(app_uid)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
         });
     }
-    let status = cmd.status().map_err(|e| format!("spawn sandboxed worker: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("spawn sandboxed worker: {e}"))?;
+    if let Some(cg) = &cgroup {
+        sys::cgroup_add_pid(cg, child.id());
+    }
+    let status = child.wait().map_err(|e| format!("wait sandboxed worker: {e}"))?;
+    if let Some(cg) = &cgroup {
+        sys::cgroup_cleanup(cg);
+    }
     if !status.success() {
         return Err(format!("sandboxed run failed ({status})"));
     }

@@ -403,8 +403,18 @@ fn isolated_run_uses_namespaces() {
         let sandbox = iso[format!("ns_{ns}")].as_str().unwrap();
         assert_ne!(host, sandbox, "{ns} namespace must differ from the host");
     }
-    assert_eq!(iso["uid_inside"], "0");
+    // per-app UID: deterministic in-namespace uid (not 0), matching the expected value
+    assert_eq!(iso["uid_inside"], iso["uid_expected"]);
+    assert_ne!(iso["uid_inside"], "0");
+    assert!(iso["uid_inside"].as_str().unwrap().parse::<u32>().unwrap() >= 10000);
     assert_eq!(iso["hostname"], "alr-sandbox");
+    // PID namespace: worker is PID 1 in its own pidns
+    assert_eq!(iso["pid_inside"], "1");
+    assert_ne!(iso["host_ns_pid"], iso["ns_pid"]);
+    // cgroup v2 caps when a delegated subtree exists
+    if iso["cgroup"].as_str().unwrap_or("none") != "none" {
+        assert!(iso["cgroup_limits"].as_str().unwrap_or("").contains("memory.max="));
+    }
     // sandbox hardening: seccomp-bpf deny-list + rlimits
     assert_eq!(iso["seccomp_filter"], "true");
     assert!(iso["seccomp_denied_syscalls"].as_str().unwrap().parse::<u64>().unwrap() >= 30);

@@ -6,7 +6,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 
 const CLONE_NEWNS: c_int = 0x0002_0000;
@@ -26,7 +26,13 @@ const RLIMIT_NPROC: c_int = 6;
 const RLIMIT_NOFILE: c_int = 7;
 
 // seccomp/prctl
+const PR_SET_KEEPCAPS: c_int = 8;
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
+const PR_CAP_AMBIENT: c_int = 47;
+const PR_CAP_AMBIENT_RAISE: c_ulong = 2;
+const CAP_SYS_ADMIN: u32 = 21;
+const SYS_CAPSET: c_long = 126; // x86_64
+const SYS_CAPSET_AARCH64: c_long = 91;
 const PR_SET_SECCOMP: c_int = 22;
 const SECCOMP_MODE_FILTER: c_ulong = 2;
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -34,6 +40,20 @@ const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
 
 #[repr(C)]
 struct RLimit {
@@ -58,6 +78,7 @@ struct SockFprog {
 
 extern "C" {
     fn unshare(flags: c_int) -> c_int;
+    fn syscall(num: c_long, ...) -> c_long;
     fn prctl(option: c_int, ...) -> c_int;
     fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
     fn mount(
@@ -119,24 +140,39 @@ fn last_err() -> String {
 /// `unshare(CLONE_NEWUSER)` in the same process. The host uid/gid must be captured
 /// *before* the unshare call (inside the new namespace getuid() is 65534 until mapped).
 unsafe fn write_id_maps(host_uid: u32, host_gid: u32) -> Result<(), String> {
+    write_id_maps_for(host_uid, host_gid, 0, 0)
+}
+
+/// Map in-namespace `ns_uid` -> host `host_uid` (and same for gid).
+unsafe fn write_id_maps_for(
+    host_uid: u32,
+    host_gid: u32,
+    ns_uid: u32,
+    ns_gid: u32,
+) -> Result<(), String> {
     let _ = std::fs::write("/proc/self/setgroups", "deny\n");
-    std::fs::write("/proc/self/uid_map", format!("0 {host_uid} 1\n"))
+    std::fs::write("/proc/self/uid_map", format!("{ns_uid} {host_uid} 1\n"))
         .map_err(|e| format!("uid_map: {e}"))?;
-    std::fs::write("/proc/self/gid_map", format!("0 {host_gid} 1\n"))
+    std::fs::write("/proc/self/gid_map", format!("{ns_gid} {host_gid} 1\n"))
         .map_err(|e| format!("gid_map: {e}"))?;
     Ok(())
 }
 
 /// Set up the isolated sandbox view for the worker process: new user, mount, network,
-/// IPC and UTS namespaces; fresh /tmp and empty /home; hostname `alr-sandbox`.
-pub unsafe fn sandbox_setup() -> Result<(), String> {
-    let flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
+/// IPC, UTS and PID namespaces; the app's own in-namespace UID (per-app UID) mapped to the
+/// host UID; private mount propagation; hostname `alr-sandbox`.
+///
+/// `app_uid` is the UID the app sees inside its namespace (and files it owns appear as
+/// that UID). Different packages get different in-namespace UIDs derived from the package
+/// name, giving per-app identity inside the namespace.
+pub unsafe fn sandbox_setup_uid(app_uid: u32) -> Result<(), String> {
+    let flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID;
     let host_uid = getuid();
     let host_gid = getgid();
     if unshare(flags) != 0 {
         return Err(format!("unshare(CLONE_NEWUSER|...): {}", last_err()));
     }
-    write_id_maps(host_uid, host_gid)?;
+    write_id_maps_for(host_uid, host_gid, app_uid, app_uid)?;
     let root = CString::new("/").unwrap();
     if mount(root.as_ptr(), root.as_ptr(), std::ptr::null(), MS_REC | MS_PRIVATE, std::ptr::null()) != 0 {
         return Err(format!("make-rprivate /: {}", last_err()));
@@ -144,6 +180,57 @@ pub unsafe fn sandbox_setup() -> Result<(), String> {
     let host = b"alr-sandbox";
     if sethostname(host.as_ptr() as *const c_char, host.len()) != 0 {
         return Err(format!("sethostname: {}", last_err()));
+    }
+    // The worker runs with a non-root in-namespace UID (per-app UID). Without help, execve
+    // clears effective capabilities, which would break the worker's mount-namespace setup
+    // (fresh /proc, masked /tmp + /home). Carry CAP_SYS_ADMIN across exec as an ambient
+    // capability.
+    enable_ambient_sys_admin()?;
+    Ok(())
+}
+
+/// Grant CAP_SYS_ADMIN as an ambient capability so it survives execve with a non-zero UID.
+unsafe fn enable_ambient_sys_admin() -> Result<(), String> {
+    let bit = 1u32 << CAP_SYS_ADMIN;
+    let mut data = [
+        CapData { effective: bit, permitted: bit, inheritable: bit },
+        CapData::default(),
+    ];
+    let header = CapHeader { version: 0x2008_0522, pid: 0 };
+    let num = if cfg!(target_arch = "aarch64") { SYS_CAPSET_AARCH64 } else { SYS_CAPSET };
+    let rc = syscall(
+        num,
+        &header as *const CapHeader,
+        data.as_mut_ptr() as *mut CapData,
+    );
+    if rc != 0 {
+        return Err(format!("capset: {}", last_err()));
+    }
+    let _ = prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
+    if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_SYS_ADMIN as c_ulong, 0, 0) != 0 {
+        return Err(format!("prctl(PR_CAP_AMBIENT_RAISE): {}", last_err()));
+    }
+    Ok(())
+}
+
+/// Deterministic per-app UID inside the sandbox namespace (>= 10000).
+pub fn app_uid_for(package: &str) -> u32 {
+    // FNV-1a 64-bit
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in package.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    10000 + (h % 30000) as u32
+}
+
+/// Mount a fresh /proc for the worker's PID namespace (call from the worker process,
+/// which must already be PID 1 of a user-namespace-owned PID namespace).
+pub unsafe fn mount_new_proc() -> Result<(), String> {
+    let target = CString::new("/proc").unwrap();
+    let fstype = CString::new("proc").unwrap();
+    if mount(fstype.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, std::ptr::null()) != 0 {
+        return Err(format!("mount proc /proc: {}", last_err()));
     }
     Ok(())
 }
@@ -231,8 +318,11 @@ pub fn sandbox_evidence() -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default();
+    let cgroup = std::env::var("ALR_CGROUP").unwrap_or_else(|_| "none".into());
     vec![
         ("uid_inside".into(), unsafe { getuid() }.to_string()),
+        ("pid_inside".into(), std::process::id().to_string()),
+        ("cgroup".into(), cgroup),
         ("hostname".into(), hostname),
         ("home_entries".into(), home_entries.to_string()),
         (
@@ -365,6 +455,66 @@ pub fn apply_limits_and_seccomp() -> SandboxLimits {
         out.denied_syscalls = n;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// cgroup v2 limits (best effort: requires a delegated user-writable subtree)
+// ---------------------------------------------------------------------------
+
+fn cgroup_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("ALR_CGROUP_ROOT") {
+        v.push(PathBuf::from(p));
+    }
+    let uid = unsafe { getuid() };
+    v.push(PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    )));
+    if let Ok(txt) = std::fs::read_to_string("/proc/self/cgroup") {
+        if let Some(path) = txt.lines().find_map(|l| l.strip_prefix("0::")) {
+            let p = PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+            v.push(p);
+        }
+    }
+    v
+}
+
+pub struct CgroupInfo {
+    pub path: PathBuf,
+    pub memory_max: u64,
+    pub pids_max: u64,
+}
+
+/// Create a per-run cgroup with memory/pids caps. Returns None when no delegated writable
+/// cgroup subtree is available. Caller writes the child's host PID to `cgroup.procs`.
+pub fn cgroup_prepare(name: &str) -> Option<CgroupInfo> {
+    for root in cgroup_candidates() {
+        if !root.is_dir() {
+            continue;
+        }
+        let dir = root.join(format!("alr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let memory_max = 1024u64 * 1024 * 1024; // 1 GiB
+        let pids_max = 512u64;
+        let _ = std::fs::write(dir.join("memory.max"), format!("{memory_max}\n"));
+        let _ = std::fs::write(dir.join("pids.max"), format!("{pids_max}\n"));
+        if dir.join("cgroup.procs").exists() {
+            return Some(CgroupInfo { path: dir, memory_max, pids_max });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    None
+}
+
+pub fn cgroup_add_pid(info: &CgroupInfo, pid: u32) {
+    let _ = std::fs::write(info.path.join("cgroup.procs"), format!("{pid}\n"));
+}
+
+pub fn cgroup_cleanup(info: &CgroupInfo) {
+    let _ = std::fs::remove_dir(&info.path);
 }
 
 // ---------------------------------------------------------------------------
