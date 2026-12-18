@@ -57,17 +57,36 @@ if [ ! -f "$CTX" ]; then
 fi
 "$B/propgen" "$CTX" "$S/dev/__properties__/property_info"
 
-mkdir -p "$B/blib"
-ln -sf "$S/apex/com.android.runtime/lib64/bionic/libc.so" "$B/blib/libc.so"
+ARM=false
+if readelf -h "$S/apex/com.android.runtime/lib64/bionic/libc.so" 2>/dev/null | grep -q "AArch64"; then
+  ARM=true
+fi
+if [ "$ARM" = true ]; then
+  OUT="$B/arm64"
+  BLIB="$B/blib-arm64"
+  CC="${ALR_ARM64_CC:-$HOME/.cache/alr/qemu/cross/arm64-clang}"
+  [ -x "$CC" ] || { echo "bootstrap-framework: arm64 compiler missing: $CC" >&2; exit 1; }
+else
+  OUT="$B"
+  BLIB="$B/blib"
+  CC="gcc"
+fi
+mkdir -p "$OUT" "$BLIB"
+ln -sf "$S/apex/com.android.runtime/lib64/bionic/libc.so" "$BLIB/libc.so"
 build_so() { # src out extra-ldflags...
   local src="$1" out="$2"; shift 2
   if [ ! -f "$out" ] || [ "$src" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
-    gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector \
-      -L"$B/blib" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+    if [ "$CC" = gcc ]; then
+      gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector \
+        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+    else
+      "$CC" -shared -fPIC -O2 -fno-stack-protector \
+        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+    fi
   fi
 }
-build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$B/libpropinit.so" -Wl,-soname,libpropinit.so
-build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$B/libpropserv.so" -Wl,-soname,libpropserv.so
-build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$B/libselinux_shim.so" \
+build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
+build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so
+build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$OUT/libselinux_shim.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/selinux_shim.map"
-echo "bootstrap-framework: helpers in $B, property_info written to $S/dev/__properties__/"
+echo "bootstrap-framework: helpers ($([ "$ARM" = true ] && echo arm64 || echo x86_64)) in $OUT, property_info written to $S/dev/__properties__/"

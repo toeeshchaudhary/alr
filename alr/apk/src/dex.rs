@@ -356,11 +356,10 @@ fn parse_code(data: &[u8], off: usize) -> Result<Code, String> {
     let registers_size = u16le(data, off)?;
     let ins_size = u16le(data, off + 2)?;
     let outs_size = u16le(data, off + 4)?;
-    let tries_size = u16le(data, off + 6)?;
+    let _tries_size = u16le(data, off + 6)?;
     let insns_size = u32le(data, off + 12)? as usize;
-    if tries_size != 0 {
-        return Err("dex: code items with try/catch are not supported by the phase-1 interpreter".into());
-    }
+    // Try/catch metadata follows the instruction array; the phase-1 interpreter ignores
+    // exception tables, but parsing/layout must not fail for DEX files that have them.
     let mut insns = Vec::with_capacity(insns_size);
     for i in 0..insns_size {
         insns.push(u16le(data, off + 16 + i * 2)?);

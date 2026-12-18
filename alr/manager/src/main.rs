@@ -2431,13 +2431,24 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     }
 
     let daemons_flag = std::env::var("ALR_FRAMEWORK_DAEMONS").map(|v| v == "1").unwrap_or(false);
+    let qemu = if fs::metadata("/qemu-aarch64-static").is_ok() {
+        Some("/qemu-aarch64-static")
+    } else {
+        None
+    };
     let mut daemons: Vec<std::process::Child> = Vec::new();
     let mut run_result: Result<(), String> = Ok(());
     if daemons_flag {
         run_result = (|| -> Result<(), String> {
             // 1) Property service daemon: real ART + libpropserv.so initialises a fresh
             //    /dev/__properties__ and serves /dev/socket/property_service.
-            let mut ps = std::process::Command::new("/apex/com.android.art/bin/dalvikvm64");
+            let mut ps = if let Some(q) = qemu {
+                let mut c = std::process::Command::new(q);
+                c.arg("/apex/com.android.art/bin/dalvikvm64");
+                c
+            } else {
+                std::process::Command::new("/apex/com.android.art/bin/dalvikvm64")
+            };
             ps.args(["-cp", "/data/alr-framework/PropServ.dex", "PropServ"]);
             let ps_err = fs::File::create("/data/propserv.err").ok();
             ps.stdin(std::process::Stdio::null())
@@ -2461,8 +2472,14 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "/data/alr-framework/libselinux_shim.so".into());
-            let mut sm = std::process::Command::new("/system/bin/linker64");
-            sm.args(["/system/bin/servicemanager"]);
+            let mut sm = if let Some(q) = qemu {
+                let mut c = std::process::Command::new(q);
+                c.arg("/system/bin/linker64");
+                c
+            } else {
+                std::process::Command::new("/system/bin/linker64")
+            };
+            sm.arg("/system/bin/servicemanager");
             sm.env("LD_PRELOAD", preload);
             let sm_err = fs::File::create("/data/servicemanager.err").ok();
             sm.stdin(std::process::Stdio::null())
@@ -2473,7 +2490,14 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             // Wait until servicemanager advertises readiness via the property service.
             let mut ready = false;
             for _ in 0..100 {
-                if let Ok(out) = std::process::Command::new("/system/bin/linker64")
+                let mut gp = if let Some(q) = qemu {
+                    let mut c = std::process::Command::new(q);
+                    c.arg("/system/bin/linker64");
+                    c
+                } else {
+                    std::process::Command::new("/system/bin/linker64")
+                };
+                if let Ok(out) = gp
                     .args(["/system/bin/getprop", "servicemanager.ready"])
                     .stderr(std::process::Stdio::null())
                     .output()
@@ -2805,6 +2829,21 @@ fn bootstrap_cache_dir() -> PathBuf {
     PathBuf::from(home).join(".cache/alr/bootstrap")
 }
 
+/// True when the sysroot's bionic linker is an ARM64 ELF.
+fn is_arm64_sysroot(sysroot: &Path) -> bool {
+    fs::read(sysroot.join("apex/com.android.runtime/bin/linker64"))
+        .ok()
+        .and_then(|b| alr_apk::elf::parse(&b).ok())
+        .map(|e| e.abi == "arm64-v8a")
+        .unwrap_or(false)
+}
+
+/// Per-arch bootstrap helper directory (arm64 helpers live in `.../bootstrap/arm64`).
+fn bootstrap_arch_dir(sysroot: &Path) -> PathBuf {
+    let base = bootstrap_cache_dir();
+    if is_arm64_sysroot(sysroot) { base.join("arm64") } else { base }
+}
+
 fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
     let mut sub: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
@@ -2867,10 +2906,21 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     let pkg = info.package.clone();
     let activity = match activity_override {
         Some(a) => a,
-        None => info
-            .launcher_activity()
-            .map(|c| c.name.clone())
-            .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?,
+        None => {
+            // Prefer a native game activity when the APK ships one (e.g. Torch Client's
+            // android.app.NativeActivity); otherwise the MAIN/LAUNCHER activity.
+            if let Some(native) = info
+                .components
+                .iter()
+                .find(|c| c.kind == "activity" && c.name == "android.app.NativeActivity")
+            {
+                native.name.clone()
+            } else {
+                info.launcher_activity()
+                    .map(|c| c.name.clone())
+                    .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?
+            }
+        }
     };
     let script = find_repo_script("build-java-helpers.sh")
         .ok_or("scripts/build-java-helpers.sh not found")?;
@@ -2891,6 +2941,23 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
     fs::copy(&apk_path, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
+    // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
+    let abi = if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" };
+    let libdir = sysroot.join("data/alr-app").join(&pkg).join("lib");
+    let _ = fs::remove_dir_all(&libdir);
+    fs::create_dir_all(&libdir).map_err(|e| format!("mkdir {}: {e}", libdir.display()))?;
+    if let Ok(zip) = alr_apk::zip::Zip::open(&apk_path) {
+        let prefix = format!("lib/{abi}/");
+        for e in &zip.entries {
+            if e.name.starts_with(&prefix) && e.name.ends_with(".so") {
+                if let Some(fname) = e.name.rsplit('/').next() {
+                    if let Ok(bytes) = zip.read(&e.name) {
+                        let _ = fs::write(libdir.join(fname), bytes);
+                    }
+                }
+            }
+        }
+    }
     std::env::set_var("ALR_FRAMEWORK_JAR", &jar);
     std::env::set_var("ALR_FRAMEWORK_MAIN", "alr.MiniRuntime");
     std::env::set_var("ALR_APP_PKG", &pkg);
@@ -2913,7 +2980,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     let frame = sysroot.join("data/alr-framework/frame.png");
     let frame_len = fs::metadata(&frame).map(|m| m.len()).unwrap_or(0);
     let rendered = logs.lines().any(|l| l.contains("rendered frame 800x600"));
-    if !rendered || frame_len == 0 {
+    // Java activities must render an offscreen DecorView frame; NativeActivity may hand off
+    // to its native loop (which can render via GL/EGL later) without drawing a Java view tree.
+    let require_frame = activity != "android.app.NativeActivity";
+    if require_frame && !(rendered && frame_len > 0) {
         return Err(format!(
             "activity {} reached performCreate but no offscreen frame was rendered (rendered={}, frame={} bytes)",
             activity, rendered, frame_len
@@ -2938,6 +3008,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
         }
         window_report = Some(rep);
     }
+    let frame_ok = rendered && frame_len > 0;
     if json {
         let mut v = serde_json::json!({
             "mode": "framework-activity",
@@ -2946,20 +3017,27 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
             "activity": activity,
             "apk": apk,
             "perform_create": true,
-            "frame_png": frame.display().to_string(),
-            "frame_bytes": frame_len,
-            "frame_width": 800,
-            "frame_height": 600,
+            "frame_rendered": frame_ok,
             "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
             "exit": "ok",
         });
+        if frame_ok {
+            v["frame_png"] = serde_json::json!(frame.display().to_string());
+            v["frame_bytes"] = serde_json::json!(frame_len);
+            v["frame_width"] = serde_json::json!(800);
+            v["frame_height"] = serde_json::json!(600);
+        }
         if let Some(rep) = &window_report {
             v["window"] = serde_json::to_value(rep).unwrap_or(serde_json::Value::Null);
         }
         print_json(&v)
     } else {
         println!("activity launched: {pkg}/{activity} (real ActivityThread + framework.jar, performCreate reached)");
-        println!("rendered frame: {} (800x600 ARGB DecorView -> PNG, {} bytes)", frame.display(), frame_len);
+        if frame_ok {
+            println!("rendered frame: {} (800x600 ARGB DecorView -> PNG, {} bytes)", frame.display(), frame_len);
+        } else {
+            println!("no Java DecorView frame rendered (native/game activity)");
+        }
         if let Some(rep) = &window_report {
             println!("wayland window: {} ({}x{} stride {}) configured={} frames_committed={} in {} ms",
                 rep.title, rep.width, rep.height, rep.stride, rep.configured, rep.frames_committed, rep.duration_ms);
@@ -2994,7 +3072,7 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let cache = bootstrap_cache_dir();
+    let cache = bootstrap_arch_dir(sysroot);
     let libp = cache.join("libpropinit.so");
     let lib_bytes = fs::read(&libp).map_err(|e| format!("read {}: {e}", libp.display()))?;
 
@@ -3123,7 +3201,7 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     };
     let propserv_dex = alr_runtime::build_propserv();
     fs::write(fwdir.join("PropServ.dex"), &propserv_dex).map_err(|e| format!("write PropServ.dex: {e}"))?;
-    let cache = bootstrap_cache_dir();
+    let cache = bootstrap_arch_dir(sysroot);
     let propserv_so = cache.join("libpropserv.so");
     let propserv_bytes = fs::read(&propserv_so).map_err(|e| format!("read {}: {e}", propserv_so.display()))?;
     // Fresh property area: keep only property_info; propserv recreates context files
@@ -3210,6 +3288,8 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
                 || l.contains("MiniRuntime")
                 || l.contains("performCreate")
                 || l.contains("Displayed")
+                || l.contains("torch-client")
+                || l.contains("Unable to")
                 || l.contains("AndroidRuntime")
                 || l.contains("FATAL")
                 || l.contains("Exception")

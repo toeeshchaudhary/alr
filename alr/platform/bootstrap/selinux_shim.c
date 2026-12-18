@@ -5,6 +5,11 @@
  * Compiled freestanding against Bionic libc (like libpropinit.so). */
 extern long syscall(long, ...);
 extern int* __errno(void);
+#if defined(__aarch64__)
+extern int open(const char*, int, ...);
+extern long write(int, const void*, unsigned long);
+extern int close(int);
+#endif
 static int eq(const char* a, const char* b) {
     while (*a && *b) { if (*a != *b) return 0; a++; b++; }
     return *a == *b;
@@ -18,20 +23,52 @@ static int is_selinux(const char* p) {
     if (eq(p, "/selinux")) return 1;
     return 0;
 }
+#if defined(__aarch64__)
+#define NR_statfs 43
+#define NR_epoll_ctl 21
+#define NR_epoll_pwait 22
+#define NR_ioctl 29
+#else
+#define NR_statfs 137
+#define NR_epoll_ctl 233
+#define NR_epoll_pwait 232
+#define NR_ioctl 16
+#endif
 int statfs_shim(const char* path, void* buf) {
     if (is_selinux(path)) {
         zero(buf, 120);
         *(long*)buf = 0xf97cff8cL; /* SELINUX_MAGIC */
         return 0;
     }
-    return (int)syscall(137, path, buf); /* x86_64 __NR_statfs */
+    return (int)syscall(NR_statfs, path, buf);
 }
 int statvfs_shim(const char* path, void* buf) {
     if (is_selinux(path)) {
         zero(buf, 112); /* struct statvfs (LP64) f_flag = 0 => rw */
         return 0;
     }
+#if defined(__aarch64__)
+    /* arm64 has no statvfs syscall; translate kernel statfs into bionic statvfs. */
+    unsigned char ks[120];
+    int r = (int)syscall(NR_statfs, path, ks);
+    if (r != 0) return r;
+    zero(buf, 112);
+    unsigned long* v = (unsigned long*)buf;
+    unsigned long* f = (unsigned long*)ks;
+    v[0] = f[1]; /* f_bsize */
+    v[1] = f[9]; /* f_frsize */
+    v[2] = f[2]; /* f_blocks */
+    v[3] = f[3]; /* f_bfree */
+    v[4] = f[4]; /* f_bavail */
+    v[5] = f[5]; /* f_files */
+    v[6] = f[6]; /* f_ffree */
+    v[7] = f[6]; /* f_favail */
+    v[9] = f[10]; /* f_flag */
+    v[10] = f[8]; /* f_namemax */
+    return 0;
+#else
     return (int)syscall(99, path, buf); /* x86_64 __NR_statvfs */
+#endif
 }
 int statfs64_shim(const char* path, void* buf) { return statfs_shim(path, buf); }
 int statvfs64_shim(const char* path, void* buf) { return statvfs_shim(path, buf); }
@@ -54,7 +91,7 @@ int selinux_check_access_shim(const char* scon, const char* tcon, const char* tc
 static int tracked_fd = -1;
 static unsigned long tracked_data = 0;
 int epoll_ctl_shim(int epfd, int op, int fd, void* event) {
-    int r = (int)syscall(233, epfd, op, fd, event); /* x86_64 __NR_epoll_ctl */
+    int r = (int)syscall(NR_epoll_ctl, epfd, op, fd, event);
     if (r == 0 && op == 1 && event) { /* EPOLL_CTL_ADD */
         unsigned char* e = (unsigned char*)event;
         unsigned long data = 0;
@@ -65,7 +102,11 @@ int epoll_ctl_shim(int epfd, int op, int fd, void* event) {
 }
 int epoll_wait_shim(int epfd, void* events, int maxevents, int timeout) {
     if (timeout < 0 || timeout > 20) timeout = 20;
-    int n = (int)syscall(232, epfd, events, maxevents, timeout); /* x86_64 __NR_epoll_wait */
+#if defined(__aarch64__)
+    int n = (int)syscall(NR_epoll_pwait, epfd, events, maxevents, timeout, 0, 8);
+#else
+    int n = (int)syscall(NR_epoll_pwait, epfd, events, maxevents, timeout);
+#endif
     if (n == 0 && tracked_fd >= 0 && maxevents > 0) {
         unsigned char* e = (unsigned char*)events;
         for (int i = 0; i < 12; i++) e[i] = 0;
@@ -79,19 +120,21 @@ int epoll_wait_shim(int epfd, void* events, int maxevents, int timeout) {
  * BINDER_SET_CONTEXT_MGR_EXT (flat_binder_object with binder=0); force libbinder to take
  * its documented fallback to the legacy BINDER_SET_CONTEXT_MGR ioctl, which creates the
  * context node with ptr=0 so libbinder dispatches through the_context_object. */
-int ioctl_shim(int fd, unsigned long req, ...) {
+int ioctl_shim(int fd, int req, ...) {
+    unsigned int ureq = (unsigned int)req;
     unsigned long arg = 0;
-    if (req != 0x40046207UL) { /* BINDER_SET_CONTEXT_MGR takes int* */
+    if (ureq != 0x40046207u) { /* BINDER_SET_CONTEXT_MGR takes int* */
         __builtin_va_list ap;
         __builtin_va_start(ap, req);
         arg = __builtin_va_arg(ap, unsigned long);
         __builtin_va_end(ap);
     }
-    if (req == 0x4018620dUL) { /* BINDER_SET_CONTEXT_MGR_EXT */
+    if (ureq == 0x4018620du) { /* BINDER_SET_CONTEXT_MGR_EXT */
         *__errno() = 22; /* EINVAL */
         return -1;
     }
-    return (int)syscall(16, fd, req, arg); /* x86_64 __NR_ioctl */
+    long r = syscall(NR_ioctl, fd, (unsigned long)ureq, arg);
+    return (int)r;
 }
 /* Legacy BINDER_SET_CONTEXT_MGR has no security context extension, so servicemanager's
  * Access::getPidcon() path runs; its CHECK_EQ(nullptr, getServingStackPointer()) assumes

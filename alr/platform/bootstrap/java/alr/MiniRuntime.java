@@ -152,6 +152,23 @@ public class MiniRuntime {
         return info;
     }
 
+    static android.os.storage.StorageVolume makeStorageVolume() throws Exception {
+        Class<?> sv = Class.forName("android.os.storage.StorageVolume");
+        Object userHandle = Class.forName("android.os.UserHandle")
+            .getMethod("getUserHandleForUid", int.class).invoke(null, 0);
+        java.io.File path = new java.io.File("/storage/emulated/0");
+        java.lang.reflect.Constructor<?> ctor = null;
+        for (java.lang.reflect.Constructor<?> c : sv.getDeclaredConstructors()) {
+            if (c.getParameterCount() == 14) { ctor = c; break; }
+        }
+        if (ctor == null) throw new RuntimeException("StorageVolume ctor(14) missing");
+        ctor.setAccessible(true);
+        return (android.os.storage.StorageVolume) ctor.newInstance(
+            "emulated", path, path, "Internal shared storage",
+            Boolean.TRUE, Boolean.FALSE, Boolean.TRUE, Boolean.FALSE, Boolean.FALSE,
+            -1L, userHandle, null, null, "mounted");
+    }
+
     public static void main(String[] args) {
         Log.i(TAG, "MiniRuntime start");
         final String pkg = System.getenv("ALR_APP_PKG");
@@ -334,6 +351,26 @@ public class MiniRuntime {
                 }
             };
             add.invoke(null, "user", userSvc);
+            final android.os.storage.StorageVolume[] volumes = new android.os.storage.StorageVolume[] { makeStorageVolume() };
+            Binder mountSvc = new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    Log.i(TAG, "mount txn code=" + code);
+                    data.enforceInterface("android.os.storage.IStorageManager");
+                    if (code == 29) { // getVolumeList(int userId, String callingPackage, int flags)
+                        data.readInt();
+                        data.readString();
+                        data.readInt();
+                        reply.writeNoException();
+                        reply.writeTypedArray(volumes, 0);
+                        return true;
+                    }
+                    reply.writeNoException();
+                    return true;
+                }
+            };
+            add.invoke(null, "mount", mountSvc);
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
                 "input", "input_method", "power", "overlay", "graphicsstats"

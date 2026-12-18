@@ -133,10 +133,11 @@ fn signing_block(zip: &Zip) -> Option<(usize, Vec<(u32, &[u8])>)> {
     Some((block_start, pairs))
 }
 
-/// Chunked SHA-256 digest per the APK Signature Scheme v2 specification.
-fn chunked_digest_sha256(sections: &[&[u8]]) -> Vec<u8> {
+/// Chunked content digest per the APK Signature Scheme v2/v3 specification.
+/// The hash primitive follows the signer's digest algorithm (SHA-256 or SHA-512).
+fn chunked_digest(sections: &[&[u8]], sha512: bool) -> Vec<u8> {
     const CHUNK: usize = 1024 * 1024;
-    let mut chunk_digests: Vec<[u8; 32]> = Vec::new();
+    let mut chunk_digests: Vec<Vec<u8>> = Vec::new();
     for section in sections {
         let mut off = 0;
         if section.is_empty() {
@@ -146,21 +147,35 @@ fn chunked_digest_sha256(sections: &[&[u8]]) -> Vec<u8> {
         while off < section.len() {
             let end = (off + CHUNK).min(section.len());
             let chunk = &section[off..end];
-            let mut h = Sha256::new();
-            h.update([0xa5u8]);
-            h.update((chunk.len() as u32).to_le_bytes());
-            h.update(chunk);
-            chunk_digests.push(h.finalize().into());
+            let mut buf = Vec::with_capacity(5 + chunk.len());
+            buf.push(0xa5u8);
+            buf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            buf.extend_from_slice(chunk);
+            let d = if sha512 {
+                Sha512::digest(&buf).to_vec()
+            } else {
+                Sha256::digest(&buf).to_vec()
+            };
+            chunk_digests.push(d);
             off = end;
         }
     }
-    let mut h = Sha256::new();
-    h.update([0x5au8]);
-    h.update((chunk_digests.len() as u32).to_le_bytes());
+    let mut buf = Vec::new();
+    buf.push(0x5au8);
+    buf.extend_from_slice(&(chunk_digests.len() as u32).to_le_bytes());
     for d in &chunk_digests {
-        h.update(d);
+        buf.extend_from_slice(d);
     }
-    h.finalize().to_vec()
+    if sha512 {
+        Sha512::digest(&buf).to_vec()
+    } else {
+        Sha256::digest(&buf).to_vec()
+    }
+}
+
+#[allow(dead_code)]
+fn chunked_digest_sha256(sections: &[&[u8]]) -> Vec<u8> {
+    chunked_digest(sections, false)
 }
 
 struct SliceReader<'a> {
@@ -204,9 +219,17 @@ fn is_chunked_digest_alg(alg: u32) -> bool {
     )
 }
 
+fn is_sha512_digest_alg(alg: u32) -> bool {
+    matches!(
+        alg,
+        ALG_RSA_PSS_SHA512 | ALG_RSA_PKCS1_SHA512 | ALG_ECDSA_SHA512
+    )
+}
+
 fn parse_scheme_block(
     value: &[u8],
-    computed_digest: &[u8],
+    computed_sha256: &[u8],
+    computed_sha512: &[u8],
     is_v3: bool,
 ) -> Result<SchemeResult, String> {
     let mut r = SliceReader::new(value);
@@ -290,9 +313,13 @@ fn parse_scheme_block(
         // Digest: the chunked-sha256 digest family is computed here. A signer verifies when
         // at least one CHUNKED digest matches the computed digest (verity-only signers would
         // need the fs-verity Merkle root digest, which is not computed yet).
-        let digest_ok = parsed_digests
-            .iter()
-            .any(|(alg, dig)| is_chunked_digest_alg(*alg) && dig.as_slice() == computed_digest);
+        let digest_ok = parsed_digests.iter().any(|(alg, dig)| {
+            if !is_chunked_digest_alg(*alg) {
+                return false;
+            }
+            let expected = if is_sha512_digest_alg(*alg) { computed_sha512 } else { computed_sha256 };
+            dig.as_slice() == expected
+        });
         let pubkey_matches_cert = match spki_from_cert(&cert_der) {
             Some(spki) => spki == public_key,
             None => false,
@@ -369,11 +396,13 @@ pub fn verify_apk(zip: &Zip) -> VerifyReport {
         eocd[16..20].copy_from_slice(&(block_start as u32).to_le_bytes());
     }
     let _ = eocd_len;
-    let digest = chunked_digest_sha256(&[entries, cd, &eocd]);
+    let sections = [entries, cd, eocd.as_slice()];
+    let digest_sha256 = chunked_digest(&sections, false);
+    let digest_sha512 = chunked_digest(&sections, true);
 
     for (id, value) in pairs {
         match id {
-            V2_BLOCK_ID => match parse_scheme_block(value, &digest, false) {
+            V2_BLOCK_ID => match parse_scheme_block(value, &digest_sha256, &digest_sha512, false) {
                 Ok(r) => {
                     if !r.verified {
                         report.notes.push("v2 verification failed".into());
@@ -382,7 +411,7 @@ pub fn verify_apk(zip: &Zip) -> VerifyReport {
                 }
                 Err(e) => report.notes.push(format!("v2 parse error: {e}")), // debug
             },
-            V3_BLOCK_ID => match parse_scheme_block(value, &digest, true) {
+            V3_BLOCK_ID => match parse_scheme_block(value, &digest_sha256, &digest_sha512, true) {
                 Ok(r) => {
                     if !r.verified {
                         report.notes.push("v3 verification failed".into());
