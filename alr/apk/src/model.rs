@@ -18,6 +18,9 @@ pub struct Component {
     pub launcher: bool,
     pub actions: Vec<String>,
     pub categories: Vec<String>,
+    /// `<meta-data android:name=... android:value=...>` children (e.g. NativeActivity lib_name).
+    #[serde(default)]
+    pub meta_data: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,6 +313,13 @@ fn parse_manifest(
             }
             let launcher = actions.iter().any(|a| a == "android.intent.action.MAIN")
                 && categories.iter().any(|c| c == "android.intent.category.LAUNCHER");
+            let mut meta_data = Vec::new();
+            for md in comp.children_named("meta-data") {
+                if let Some(k) = md.attr_str("name") {
+                    let v = md.attr_str("value").or_else(|| node_label(md, arsc)).unwrap_or_default();
+                    meta_data.push((k, v));
+                }
+            }
             components.push(Component {
                 kind,
                 name,
@@ -317,6 +327,7 @@ fn parse_manifest(
                 launcher,
                 actions,
                 categories,
+                meta_data,
             });
         }
     }

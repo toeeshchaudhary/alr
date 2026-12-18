@@ -2906,22 +2906,23 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     let pkg = info.package.clone();
     let activity = match activity_override {
         Some(a) => a,
-        None => {
-            // Prefer a native game activity when the APK ships one (e.g. Torch Client's
-            // android.app.NativeActivity); otherwise the MAIN/LAUNCHER activity.
-            if let Some(native) = info
-                .components
-                .iter()
-                .find(|c| c.kind == "activity" && c.name == "android.app.NativeActivity")
-            {
-                native.name.clone()
-            } else {
-                info.launcher_activity()
-                    .map(|c| c.name.clone())
-                    .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?
-            }
-        }
+        None => info
+            .launcher_activity()
+            .map(|c| c.name.clone())
+            .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?,
     };
+    let activity_meta = info
+        .components
+        .iter()
+        .find(|c| c.kind == "activity" && c.name == activity)
+        .map(|c| c.meta_data.clone())
+        .unwrap_or_default();
+    if let Some((_, v)) = activity_meta.iter().find(|(k, _)| k == "android.app.lib_name") {
+        std::env::set_var("ALR_APP_LIB_NAME", v);
+    }
+    if let Some((_, v)) = activity_meta.iter().find(|(k, _)| k == "android.app.func_name") {
+        std::env::set_var("ALR_APP_FUNC_NAME", v);
+    }
     let script = find_repo_script("build-java-helpers.sh")
         .ok_or("scripts/build-java-helpers.sh not found")?;
     let out = std::process::Command::new("bash")

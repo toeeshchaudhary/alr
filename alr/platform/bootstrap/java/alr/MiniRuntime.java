@@ -274,7 +274,14 @@ public class MiniRuntime {
                         ai.taskAffinity = pkg;
                         setField(ai, "packageName", pkg);
                         Bundle meta = new Bundle();
-                        meta.putString("android.app.lib_name", "torch_client");
+                        String libName = System.getenv("ALR_APP_LIB_NAME");
+                        if (libName != null && !libName.isEmpty()) {
+                            meta.putString("android.app.lib_name", libName);
+                        }
+                        String funcName = System.getenv("ALR_APP_FUNC_NAME");
+                        if (funcName != null && !funcName.isEmpty()) {
+                            meta.putString("android.app.func_name", funcName);
+                        }
                         setField(ai, "metaData", meta);
                         reply.writeNoException();
                         reply.writeTypedObject(ai, 0);
