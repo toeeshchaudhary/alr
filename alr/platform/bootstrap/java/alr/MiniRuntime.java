@@ -256,6 +256,9 @@ public class MiniRuntime {
                         ai.enabled = true;
                         ai.taskAffinity = pkg;
                         setField(ai, "packageName", pkg);
+                        Bundle meta = new Bundle();
+                        meta.putString("android.app.lib_name", "torch_client");
+                        setField(ai, "metaData", meta);
                         reply.writeNoException();
                         reply.writeTypedObject(ai, 0);
                         return true;
@@ -333,7 +336,7 @@ public class MiniRuntime {
             add.invoke(null, "user", userSvc);
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
-                "input", "power", "overlay", "graphicsstats"
+                "input", "input_method", "power", "overlay", "graphicsstats"
             };
             for (final String dn : dummyNames) {
                 Binder d = new Binder() {
