@@ -2399,16 +2399,15 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    let mut c = std::process::Command::new(&prog);
-    c.args(&rest);
-    c.env("LD_LIBRARY_PATH", &libpath)
-        .env("ANDROID_ROOT", "/system")
-        .env("ANDROID_DATA", "/data")
-        .env("ANDROID_ART_ROOT", "/apex/com.android.art")
-        .env("ANDROID_I18N_ROOT", "/apex/com.android.i18n")
-        .env("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata")
-        .env("ANDROID_CONSCRYPT_ROOT", "/apex/com.android.conscrypt")
-        .env("PATH", "/system/bin:/system/xbin");
+    // All children (framework daemons + target) inherit this process environment.
+    std::env::set_var("LD_LIBRARY_PATH", &libpath);
+    std::env::set_var("ANDROID_ROOT", "/system");
+    std::env::set_var("ANDROID_DATA", "/data");
+    std::env::set_var("ANDROID_ART_ROOT", "/apex/com.android.art");
+    std::env::set_var("ANDROID_I18N_ROOT", "/apex/com.android.i18n");
+    std::env::set_var("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata");
+    std::env::set_var("ANDROID_CONSCRYPT_ROOT", "/apex/com.android.conscrypt");
+    std::env::set_var("PATH", "/system/bin:/system/xbin");
     if framework_boot {
         // Use the canonical Android 16 classpath exports produced by derive_classpath.
         let envfile = fs::read_to_string("/data/classpath.env")
@@ -2418,22 +2417,104 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             if let Some(rest) = line.strip_prefix("export ") {
                 if let Some((k, v)) = rest.split_once(' ') {
                     if !k.is_empty() && !v.is_empty() {
-                        c.env(k, v);
+                        std::env::set_var(k, v);
                     }
                 }
             }
         }
     } else {
-        c.env("DEX2OATBOOTCLASSPATH", &boot).env(
+        std::env::set_var("DEX2OATBOOTCLASSPATH", &boot);
+        std::env::set_var(
             "BOOTCLASSPATH",
             format!("{boot}:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar"),
         );
     }
-    let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
-    if !st.success() {
-        let code = st.code().unwrap_or(1);
-        std::process::exit(code);
+
+    let daemons_flag = std::env::var("ALR_FRAMEWORK_DAEMONS").map(|v| v == "1").unwrap_or(false);
+    let mut daemons: Vec<std::process::Child> = Vec::new();
+    let mut run_result: Result<(), String> = Ok(());
+    if daemons_flag {
+        run_result = (|| -> Result<(), String> {
+            // 1) Property service daemon: real ART + libpropserv.so initialises a fresh
+            //    /dev/__properties__ and serves /dev/socket/property_service.
+            let mut ps = std::process::Command::new("/apex/com.android.art/bin/dalvikvm64");
+            ps.args(["-cp", "/data/alr-framework/PropServ.dex", "PropServ"]);
+            let ps_err = fs::File::create("/data/propserv.err").ok();
+            ps.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(ps_err.map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null));
+            let ps_child = ps.spawn().map_err(|e| format!("spawn propserv: {e}"))?;
+            daemons.push(ps_child);
+            let mut saw_ps_sock = false;
+            for _ in 0..200 {
+                if fs::metadata("/dev/socket/property_service").is_ok() {
+                    saw_ps_sock = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !saw_ps_sock {
+                return Err("propserv did not create /dev/socket/property_service (check /data/propserv.log)".into());
+            }
+            // 2) servicemanager with the SELinux statfs/getcon shim (non-SELinux kernels).
+            let preload = std::env::var("ALR_SELINUX_PRELOAD")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "/data/alr-framework/libselinux_shim.so".into());
+            let mut sm = std::process::Command::new("/system/bin/linker64");
+            sm.args(["/system/bin/servicemanager"]);
+            sm.env("LD_PRELOAD", preload);
+            let sm_err = fs::File::create("/data/servicemanager.err").ok();
+            sm.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(sm_err.map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null));
+            let sm_child = sm.spawn().map_err(|e| format!("spawn servicemanager: {e}"))?;
+            daemons.push(sm_child);
+            // Wait until servicemanager advertises readiness via the property service.
+            let mut ready = false;
+            for _ in 0..100 {
+                if let Ok(out) = std::process::Command::new("/system/bin/linker64")
+                    .args(["/system/bin/getprop", "servicemanager.ready"])
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                {
+                    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+                        ready = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if !ready {
+                return Err("servicemanager did not become ready (servicemanager.ready != true)".into());
+            }
+            // 3) Target process.
+            let mut c = std::process::Command::new(&prog);
+            c.args(&rest);
+            let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
+            if !st.success() {
+                return Err(format!("target exited with {st}"));
+            }
+            Ok(())
+        })();
+    } else {
+        let mut c = std::process::Command::new(&prog);
+        c.args(&rest);
+        run_result = c
+            .status()
+            .map_err(|e| format!("exec {prog}: {e}"))
+            .and_then(|st| if st.success() { Ok(()) } else { Err(format!("target exited with {st}")) });
     }
+    for ch in &mut daemons {
+        let _ = ch.kill();
+    }
+    for ch in &mut daemons {
+        let _ = ch.wait();
+    }
+    if daemons_flag {
+        let _ = fs::remove_file("/dev/socket/property_service");
+    }
+    run_result?;
     Ok(())
 }
 
@@ -2777,6 +2858,20 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
     let dex = alr_runtime::build_propinit();
     fs::write(fwdir.join("PropInit.dex"), &dex).map_err(|e| format!("write PropInit.dex: {e}"))?;
+    let propserv_dex = alr_runtime::build_propserv();
+    fs::write(fwdir.join("PropServ.dex"), &propserv_dex).map_err(|e| format!("write PropServ.dex: {e}"))?;
+    // SELinux shim + fake selinuxfs files for hosts whose kernel has no selinuxfs.
+    let shim_src = cache.join("libselinux_shim.so");
+    let shim_bytes = fs::read(&shim_src).map_err(|e| format!("read {}: {e}", shim_src.display()))?;
+    fs::write(fwdir.join("libselinux_shim.so"), &shim_bytes)
+        .map_err(|e| format!("write libselinux_shim.so: {e}"))?;
+    let selinux_dir = sysroot.join("sys/fs/selinux");
+    fs::create_dir_all(&selinux_dir).map_err(|e| format!("mkdir {}: {e}", selinux_dir.display()))?;
+    let status_path = selinux_dir.join("status");
+    if !status_path.exists() {
+        fs::write(&status_path, vec![0u8; 4096]).map_err(|e| format!("write selinux status: {e}"))?;
+    }
+    fs::write(selinux_dir.join("enforce"), b"0\n").map_err(|e| format!("write selinux enforce: {e}"))?;
 
     let started = std::time::Instant::now();
     let cmd = vec![
@@ -2872,6 +2967,22 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     let dex = alr_runtime::build_framework_probe();
     let jar = stored_jar("classes.dex", &dex);
     fs::write(fwdir.join("probe.jar"), &jar).map_err(|e| format!("write probe.jar: {e}"))?;
+    let propserv_dex = alr_runtime::build_propserv();
+    fs::write(fwdir.join("PropServ.dex"), &propserv_dex).map_err(|e| format!("write PropServ.dex: {e}"))?;
+    let cache = bootstrap_cache_dir();
+    let propserv_so = cache.join("libpropserv.so");
+    let propserv_bytes = fs::read(&propserv_so).map_err(|e| format!("read {}: {e}", propserv_so.display()))?;
+    // Fresh property area: keep only property_info; propserv recreates context files
+    // (libc's writable area init uses O_EXCL and requires them absent).
+    let propdir = sysroot.join("dev/__properties__");
+    if let Ok(rd) = fs::read_dir(&propdir) {
+        for e in rd.flatten() {
+            if e.file_name() != "property_info" {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let _ = fs::remove_file(sysroot.join("data/propserv.log"));
 
     // Capture logd writes (liblog -> /dev/socket/logdw datagram socket).
     let sockdir = sysroot.join("dev/socket");
@@ -2911,9 +3022,10 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
         lines
     });
 
-    let extra: [(&str, &str); 3] = [
+    let extra: [(&str, &str); 4] = [
         ("ALR_FRAMEWORK", "1"),
         ("ALR_FRAMEWORK_BINDER", "1"),
+        ("ALR_FRAMEWORK_DAEMONS", "1"),
         ("CLASSPATH", "/data/alr-framework/probe.jar"),
     ];
     let cmd = vec![
@@ -2923,7 +3035,8 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
         "Probe".to_string(),
     ];
     let started = std::time::Instant::now();
-    let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &[], &extra, None);
+    let libs: Vec<(String, Vec<u8>)> = vec![("libpropserv.so".to_string(), propserv_bytes)];
+    let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &libs, &extra, None);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::thread::sleep(std::time::Duration::from_millis(150));
     let logs = reader.join().unwrap_or_default();
@@ -2933,17 +3046,31 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     })?;
     let probe_lines: Vec<&String> = logs
         .iter()
-        .filter(|l| l.contains("ALRProbe") || l.contains("AndroidRuntime") || l.contains("FATAL"))
+        .filter(|l| l.contains("ALRProbe") || l.contains("ALRSvc") || l.contains("AndroidRuntime") || l.contains("FATAL"))
         .collect();
     let saw_log = logs
         .iter()
         .any(|l| l.contains("ALRProbe") && l.contains("real framework.jar"));
+    let svc_line = logs.iter().find(|l| l.contains("ALRSvc"));
+    let saw_service = svc_line.map(|l| !l.trim_end().ends_with("null")).unwrap_or(false);
     if !saw_log {
+        let pslog = fs::read_to_string(sysroot.join("data/propserv.log")).unwrap_or_default();
         return Err(format!(
-            "framework probe did not observe ALRProbe Log.i on logd (stdout={:?}, stderr={:?}, logs={:?})",
+            "framework probe did not observe ALRProbe Log.i on logd (stdout={:?}, stderr={:?}, logs={:?}, propserv={:?})",
             stdout.trim(),
             stderr.trim(),
-            logs
+            logs,
+            pslog.lines().rev().take(6).collect::<Vec<_>>()
+        ));
+    }
+    if !saw_service {
+        let pslog = fs::read_to_string(sysroot.join("data/propserv.log")).unwrap_or_default();
+        let interesting: Vec<&String> = logs.iter().filter(|l| l.contains("ALR") || l.contains("Abort message") || l.contains("Fatal signal") || l.contains("Exception") || l.contains("Cmdline:")).collect();
+        return Err(format!(
+            "framework probe did not complete a binder round-trip with servicemanager (ALRSvc={:?}, propserv={:?}, logs={:?})",
+            svc_line,
+            pslog.lines().rev().take(8).collect::<Vec<_>>(),
+            interesting,
         ));
     }
     let elapsed = started.elapsed().as_millis() as u64;
@@ -2953,6 +3080,7 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
             "sysroot": sysroot.display().to_string(),
             "runtime": "app_process64 + framework.jar (Android 16 BOOTCLASSPATH)",
             "framework_log": probe_lines,
+            "service_manager": svc_line,
             "logd_lines": logs.len(),
             "isolation": iso,
             "exit": "ok",

@@ -1,0 +1,9 @@
+LIBC {
+  global: statfs; statfs64; statvfs; statvfs64; epoll_wait; epoll_ctl; ioctl;
+};
+LIBSELINUX_R {
+  global: getcon; getcon_raw; getpidcon; getpidcon_raw; freecon; selinux_check_access;
+};
+LIBBINDER {
+  global: _ZNK7android14IPCThreadState22getServingStackPointerEv;
+};

@@ -1020,6 +1020,70 @@ pub fn build_framework_probe() -> Vec<u8> {
                     params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()],
                     ret: "I".into(),
                 },
+                // IPC round-trip to the real servicemanager: listServices() is a
+                // binder transaction returning a String[] (non-null when it answered).
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![],
+                    class: "Landroid/os/ServiceManager;".into(),
+                    name: "listServices".into(),
+                    params: vec![],
+                    ret: "[Ljava/lang/String;".into(),
+                },
+                Op::MoveResultObj(1),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![1],
+                    class: "Ljava/lang/String;".into(),
+                    name: "valueOf".into(),
+                    params: vec!["Ljava/lang/Object;".into()],
+                    ret: "Ljava/lang/String;".into(),
+                },
+                Op::MoveResultObj(1),
+                Op::ConstString(2, "ALRSvc".into()),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![2, 1],
+                    class: "Landroid/util/Log;".into(),
+                    name: "i".into(),
+                    params: vec!["Ljava/lang/String;".into(), "Ljava/lang/String;".into()],
+                    ret: "I".into(),
+                },
+                Op::ReturnVoid,
+            ],
+        )),
+    }];
+    build_dex(&[ClassSpec {
+        name: cls,
+        super_name: Some("Ljava/lang/Object;".into()),
+        access: 0x0001,
+        methods,
+    }])
+}
+
+/// Minimal DEX whose `PropServ.main` loads `libpropserv.so` (property-service daemon).
+pub fn build_propserv() -> Vec<u8> {
+    let cls = "LPropServ;".to_string();
+    let methods = vec![MethodSpec {
+        class: cls.clone(),
+        name: "main".into(),
+        params: vec!["[Ljava/lang/String;".into()],
+        ret: "V".into(),
+        access: 0x0009,
+        virtual_: false,
+        code: Some((
+            3,
+            1,
+            vec![
+                Op::ConstString(1, "propserv".into()),
+                Op::Invoke {
+                    kind: 0x71,
+                    args: vec![1],
+                    class: "Ljava/lang/System;".into(),
+                    name: "loadLibrary".into(),
+                    params: vec!["Ljava/lang/String;".into()],
+                    ret: "V".into(),
+                },
                 Op::ReturnVoid,
             ],
         )),

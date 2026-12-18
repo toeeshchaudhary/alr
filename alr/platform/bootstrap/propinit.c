@@ -51,6 +51,9 @@ int JNI_OnLoad(JavaVM_* vm, void* reserved) {
     addz("ro.secure", "0");
     addz("ro.dalvik.vm.native.bridge", "0");
     addz("ro.kernel.qemu", "1");
+    // Tell libc to use the mmap property-area protocol (version 2) instead of talking
+    // to init's /dev/socket/property_service, which is absent in a standalone chroot.
+    addz("ro.property_service.version", "2");
     // everything from the image's build.prop files
     load_props("/system/build.prop");
     load_props("/vendor/build.prop");

@@ -59,9 +59,15 @@ fi
 
 mkdir -p "$B/blib"
 ln -sf "$S/apex/com.android.runtime/lib64/bionic/libc.so" "$B/blib/libc.so"
-if [ ! -f "$B/libpropinit.so" ] || [ "$ROOT/alr/platform/bootstrap/propinit.c" -nt "$B/libpropinit.so" ]; then
-  gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector \
-    -L"$B/blib" -lc -Wl,-soname,libpropinit.so -Wl,--allow-shlib-undefined \
-    "$ROOT/alr/platform/bootstrap/propinit.c" -o "$B/libpropinit.so"
-fi
+build_so() { # src out extra-ldflags...
+  local src="$1" out="$2"; shift 2
+  if [ ! -f "$out" ] || [ "$src" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
+    gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector \
+      -L"$B/blib" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+  fi
+}
+build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$B/libpropinit.so" -Wl,-soname,libpropinit.so
+build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$B/libpropserv.so" -Wl,-soname,libpropserv.so
+build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$B/libselinux_shim.so" \
+  -Wl,--version-script="$ROOT/alr/platform/bootstrap/selinux_shim.map"
 echo "bootstrap-framework: helpers in $B, property_info written to $S/dev/__properties__/"

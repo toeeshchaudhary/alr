@@ -907,4 +907,6 @@ fn framework_probe_boots_real_framework() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("framework probe OK"), "stdout: {stdout}");
     assert!(stdout.contains("ALRProbe real framework.jar Log.i"), "stdout: {stdout}");
+    assert!(stdout.contains("ALRSvc"), "stdout: {stdout}");
+    assert!(!stdout.contains("ALRSvc null"), "service manager round-trip failed: {stdout}");
 }
