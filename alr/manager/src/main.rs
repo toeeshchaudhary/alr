@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot (real Activity + offscreen render)";
+const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot (real Activity + Wayland window)";
 const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
 
 extern "C" {
@@ -368,7 +368,7 @@ fn cmd_doctor(json: bool) -> Result<(), String> {
         "binder-device".into(),
         "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
     );
-    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI and completes a real servicemanager binder round-trip; `alr framework activity <apk>` boots ActivityThread with minimal AMS/PMS/display/user/settings services (MiniRuntime.java), reaches real Activity performCreate and software-renders the DecorView into an 800x600 PNG (live Wayland Surface/ViewRootImpl output still pending)".into());
+    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI and completes a real servicemanager binder round-trip; `alr framework activity <apk>` boots ActivityThread with minimal AMS/PMS/display/user/settings services (MiniRuntime.java), reaches real Activity performCreate, software-renders the DecorView into an 800x600 PNG/raw RGBA frame, and with `--window` presents that real rendered frame in a Wayland xdg-shell wl_shm toplevel (real ViewRootImpl/Surface + input still pending)".into());
     capabilities.insert("binder-service-plane".into(), "partial — binderfs devices (/dev/binder,/dev/hwbinder,/dev/vndbinder) mounted per session + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
     capabilities.insert("wayland-presentation".into(), "yes — `alr window` / `alr run --window` xdg-shell toplevel with keyboard input and Canvas draw bridge".into());
 
@@ -2835,12 +2835,19 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
 fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result<(), String> {
     let mut apk_path: Option<String> = None;
     let mut activity_override: Option<String> = None;
+    let mut open_window = false;
+    let mut window_seconds: f32 = 2.0;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--activity" => {
                 i += 1;
                 activity_override = rest.get(i).cloned();
+            }
+            "--window" => open_window = true,
+            "--seconds" => {
+                i += 1;
+                window_seconds = rest.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
             }
             "--sysroot" => {
                 i += 1;
@@ -2912,8 +2919,27 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
             activity, rendered, frame_len
         ));
     }
+    let mut window_report: Option<window::WindowReport> = None;
+    if open_window {
+        let raw = sysroot.join("data/alr-framework/frame.rgba");
+        let rgba = fs::read(&raw).map_err(|e| format!("read {}: {e}", raw.display()))?;
+        if rgba.len() != 800 * 600 * 4 {
+            return Err(format!("bad frame.rgba size: {} (expected 1920000)", rgba.len()));
+        }
+        let rep = window::show_window(&window::WindowOptions {
+            title: format!("ALR — {pkg}/{activity}"),
+            width: 800,
+            height: 600,
+            seconds: window_seconds,
+            draw_ops: vec![window::DrawOp::Image { width: 800, height: 600, rgba }],
+        })?;
+        if !rep.ok {
+            return Err("wayland window was not configured/presented".into());
+        }
+        window_report = Some(rep);
+    }
     if json {
-        print_json(&serde_json::json!({
+        let mut v = serde_json::json!({
             "mode": "framework-activity",
             "sysroot": sysroot.display().to_string(),
             "package": pkg,
@@ -2926,10 +2952,18 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
             "frame_height": 600,
             "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
             "exit": "ok",
-        }))
+        });
+        if let Some(rep) = &window_report {
+            v["window"] = serde_json::to_value(rep).unwrap_or(serde_json::Value::Null);
+        }
+        print_json(&v)
     } else {
         println!("activity launched: {pkg}/{activity} (real ActivityThread + framework.jar, performCreate reached)");
         println!("rendered frame: {} (800x600 ARGB DecorView -> PNG, {} bytes)", frame.display(), frame_len);
+        if let Some(rep) = &window_report {
+            println!("wayland window: {} ({}x{} stride {}) configured={} frames_committed={} in {} ms",
+                rep.title, rep.width, rep.height, rep.stride, rep.configured, rep.frames_committed, rep.duration_ms);
+        }
         Ok(())
     }
 }
@@ -3489,8 +3523,9 @@ fn usage() -> &'static str {
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
        framework setup [--sysroot <dir>] [--json]   bootstrap Bionic property area + Android 16 classpath exports
        framework probe [--sysroot <dir>] [--json]   boot app_process64/RuntimeInit + real framework.jar Log.i probe
-       framework activity [--sysroot <dir>] <apk> [--activity <class>] [--json]
-                                          boot real ActivityThread and launch the APK's launcher Activity
+       framework activity [--sysroot <dir>] <apk> [--activity <class>] [--window [--seconds N]] [--json]
+                                          boot real ActivityThread, launch the APK's launcher Activity, render its DecorView;
+                                          --window presents the rendered frame in a Wayland xdg-shell toplevel
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
                                           Phase 0 dependency inventory, profile closure, coverage
        version                            print version and phase"

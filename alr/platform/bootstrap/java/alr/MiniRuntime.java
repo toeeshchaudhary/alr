@@ -18,6 +18,7 @@ import android.view.View;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -499,6 +500,18 @@ public class MiniRuntime {
                     FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png");
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
                     fos.close();
+                    int[] pixels = new int[w * h];
+                    bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+                    ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
+                    for (int px : pixels) {
+                        raw.put((byte) ((px >> 16) & 0xff)); // R
+                        raw.put((byte) ((px >> 8) & 0xff));  // G
+                        raw.put((byte) (px & 0xff));         // B
+                        raw.put((byte) ((px >>> 24) & 0xff)); // A
+                    }
+                    FileOutputStream rfo = new FileOutputStream("/data/alr-framework/frame.rgba");
+                    rfo.write(raw.array());
+                    rfo.close();
                     Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
                 } catch (Throwable t) {
                     Log.e(TAG, "render failed", t);

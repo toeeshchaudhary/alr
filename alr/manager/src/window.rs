@@ -30,6 +30,8 @@ pub enum DrawOp {
     Fill(u32),
     Rect(i32, i32, i32, i32, u32),
     Text(String, i32, i32, u32),
+    /// Raw RGBA8888 pixel buffer (top-left origin) supplied by a renderer.
+    Image { width: i32, height: i32, rgba: Vec<u8> },
 }
 
 pub struct WindowOptions {
@@ -413,6 +415,20 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
             DrawOp::Fill(c) => fill_rect(buf, stride, w, h, 0, 0, w, h, argb(*c)),
             DrawOp::Rect(l, t, r, b, c) => fill_rect(buf, stride, w, h, *l, *t, *r, *b, argb(*c)),
             DrawOp::Text(s, x, y, c) => draw_text(buf, stride, w, h, s, *x, *y, argb(*c)),
+            DrawOp::Image { width: iw, height: ih, rgba } => {
+                if *iw > 0 && *ih > 0 && rgba.len() == (*iw * *ih * 4) as usize {
+                    // Nearest-neighbour scale into the (possibly compositor-resized) surface.
+                    for y in 0..h.max(0) {
+                        let sy = ((y as i64 * *ih as i64) / h.max(1) as i64).clamp(0, *ih as i64 - 1) as i32;
+                        for x in 0..w.max(0) {
+                            let sx = ((x as i64 * *iw as i64) / w.max(1) as i64).clamp(0, *iw as i64 - 1) as i32;
+                            let i = ((sy * *iw + sx) * 4) as usize;
+                            put_px(buf, stride, w, h, x, y,
+                                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                        }
+                    }
+                }
+            }
         }
     }
 }
