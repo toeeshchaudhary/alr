@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot step 1";
+const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot (real Activity performCreate)";
 const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
 
 extern "C" {
@@ -368,7 +368,7 @@ fn cmd_doctor(json: bool) -> Result<(), String> {
         "binder-device".into(),
         "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
     );
-    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI (captured on logd)".into());
+    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI and completes a real servicemanager binder round-trip; `alr framework activity <apk>` boots ActivityThread with a minimal AMS/PMS/display/settings provider (MiniRuntime.java) and reaches real Activity performCreate for a real F-Droid APK (window/Surface output still pending)".into());
     capabilities.insert("binder-service-plane".into(), "partial — binderfs devices (/dev/binder,/dev/hwbinder,/dev/vndbinder) mounted per session + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
     capabilities.insert("wayland-presentation".into(), "yes — `alr window` / `alr run --window` xdg-shell toplevel with keyboard input and Canvas draw bridge".into());
 
@@ -2763,6 +2763,26 @@ fn stored_jar(name: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn find_repo_script(name: &str) -> Option<PathBuf> {
+    let rel = PathBuf::from("scripts").join(name);
+    if rel.is_file() {
+        return Some(rel);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..8 {
+            if let Some(dir) = cur {
+                let cand = dir.join("scripts").join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 fn find_bootstrap_script() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ALR_BOOTSTRAP_SCRIPT") {
         if !p.is_empty() {
@@ -2772,23 +2792,7 @@ fn find_bootstrap_script() -> Option<PathBuf> {
             }
         }
     }
-    let rel = PathBuf::from("scripts/bootstrap-framework.sh");
-    if rel.is_file() {
-        return Some(rel);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..8 {
-            if let Some(dir) = cur {
-                let cand = dir.join("scripts/bootstrap-framework.sh");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-                cur = dir.parent().map(|p| p.to_path_buf());
-            }
-        }
-    }
-    None
+    find_repo_script("bootstrap-framework.sh")
 }
 
 fn bootstrap_cache_dir() -> PathBuf {
@@ -2821,7 +2825,98 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
     match sub.as_str() {
         "setup" => cmd_framework_setup(&sysroot, json),
         "probe" => cmd_framework_probe(&sysroot, json),
-        other => Err(format!("alr framework: unknown subcommand {other} (expected setup|probe)")),
+        "activity" => cmd_framework_activity(&sysroot, &rest, json),
+        other => Err(format!("alr framework: unknown subcommand {other} (expected setup|probe|activity)")),
+    }
+}
+
+/// `alr framework activity <apk> [--activity <class>]`: boot real ActivityThread via
+/// MiniRuntime and launch the APK's launcher Activity with real framework.jar.
+fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result<(), String> {
+    let mut apk_path: Option<String> = None;
+    let mut activity_override: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--activity" => {
+                i += 1;
+                activity_override = rest.get(i).cloned();
+            }
+            "--sysroot" => {
+                i += 1;
+            }
+            other if other.starts_with("--") => {}
+            other => {
+                if apk_path.is_none() {
+                    apk_path = Some(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let apk = apk_path.ok_or("usage: alr framework activity [--sysroot <dir>] <apk> [--activity <class>]")?;
+    let apk_path = fs::canonicalize(&apk).unwrap_or_else(|_| PathBuf::from(&apk));
+    let info = alr_apk::analyze_apk(&apk_path)?;
+    let pkg = info.package.clone();
+    let activity = match activity_override {
+        Some(a) => a,
+        None => info
+            .launcher_activity()
+            .map(|c| c.name.clone())
+            .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?,
+    };
+    let script = find_repo_script("build-java-helpers.sh")
+        .ok_or("scripts/build-java-helpers.sh not found")?;
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("build java helpers: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "build-java-helpers failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let jar = bootstrap_cache_dir().join("miniruntime.jar");
+    if !jar.is_file() {
+        return Err(format!("missing {}", jar.display()));
+    }
+    let fwdir = sysroot.join("data/alr-framework");
+    fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    fs::copy(&apk_path, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
+    std::env::set_var("ALR_FRAMEWORK_JAR", &jar);
+    std::env::set_var("ALR_FRAMEWORK_MAIN", "alr.MiniRuntime");
+    std::env::set_var("ALR_APP_PKG", &pkg);
+    std::env::set_var("ALR_APP_ACTIVITY", &activity);
+    std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
+    cmd_framework_probe(sysroot, false)?;
+    let logs = fs::read_to_string(sysroot.join("data/fw-logs.txt")).unwrap_or_default();
+    let launched = logs
+        .lines()
+        .any(|l| l.contains(&activity) && l.contains("performCreate"));
+    let failed = logs
+        .lines()
+        .find(|l| l.contains("MiniRuntime failed") || l.contains("bindAndLaunch failed"));
+    if !launched || failed.is_some() {
+        return Err(format!(
+            "activity {} did not reach performCreate (launched={}, failure={:?})",
+            activity, launched, failed
+        ));
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "mode": "framework-activity",
+            "sysroot": sysroot.display().to_string(),
+            "package": pkg,
+            "activity": activity,
+            "apk": apk,
+            "perform_create": true,
+            "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
+            "exit": "ok",
+        }))
+    } else {
+        println!("activity launched: {pkg}/{activity} (real ActivityThread + framework.jar, performCreate reached)");
+        Ok(())
     }
 }
 
@@ -2829,6 +2924,7 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
 /// property area (via libpropinit.so JNI_OnLoad on real ART), and run Android's own
 /// derive_classpath to materialise `/data/classpath.env` (BOOTCLASSPATH etc).
 fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
+    let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
     let script = find_bootstrap_script().ok_or(
         "bootstrap script scripts/bootstrap-framework.sh not found (set ALR_BOOTSTRAP_SCRIPT)",
     )?;
@@ -2953,6 +3049,7 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
 /// the canonical BOOTCLASSPATH) with a probe class whose `main` calls real
 /// `android.util.Log.i`; capture the logd socket to prove the JNI path executed.
 fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
+    let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
     if !sysroot.join("dev/__properties__/property_info").is_file()
         || !sysroot.join("data/classpath.env").is_file()
     {
@@ -2964,9 +3061,18 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     }
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
-    let dex = alr_runtime::build_framework_probe();
-    let jar = stored_jar("classes.dex", &dex);
-    fs::write(fwdir.join("probe.jar"), &jar).map_err(|e| format!("write probe.jar: {e}"))?;
+    let custom_jar = std::env::var("ALR_FRAMEWORK_JAR").ok().filter(|v| !v.is_empty());
+    let custom_main = std::env::var("ALR_FRAMEWORK_MAIN").ok().filter(|v| !v.is_empty());
+    let (cp_path, probe_class) = if let Some(jp) = custom_jar.as_deref() {
+        let bytes = fs::read(jp).map_err(|e| format!("read {jp}: {e}"))?;
+        fs::write(fwdir.join("mini.jar"), &bytes).map_err(|e| format!("write mini.jar: {e}"))?;
+        ("/data/alr-framework/mini.jar".to_string(), custom_main.unwrap_or_else(|| "alr.MiniRuntime".into()))
+    } else {
+        let dex = alr_runtime::build_framework_probe();
+        let jar = stored_jar("classes.dex", &dex);
+        fs::write(fwdir.join("probe.jar"), &jar).map_err(|e| format!("write probe.jar: {e}"))?;
+        ("/data/alr-framework/probe.jar".to_string(), "Probe".to_string())
+    };
     let propserv_dex = alr_runtime::build_propserv();
     fs::write(fwdir.join("PropServ.dex"), &propserv_dex).map_err(|e| format!("write PropServ.dex: {e}"))?;
     let cache = bootstrap_cache_dir();
@@ -3026,13 +3132,13 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
         ("ALR_FRAMEWORK", "1"),
         ("ALR_FRAMEWORK_BINDER", "1"),
         ("ALR_FRAMEWORK_DAEMONS", "1"),
-        ("CLASSPATH", "/data/alr-framework/probe.jar"),
+        ("CLASSPATH", cp_path.as_str()),
     ];
     let cmd = vec![
         "/system/bin/linker64".to_string(),
         "/system/bin/app_process64".to_string(),
         "/system/bin".to_string(),
-        "Probe".to_string(),
+        probe_class.clone(),
     ];
     let started = std::time::Instant::now();
     let libs: Vec<(String, Vec<u8>)> = vec![("libpropserv.so".to_string(), propserv_bytes)];
@@ -3044,15 +3150,30 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     let (stdout, stderr, iso) = res.map_err(|e| {
         format!("app_process64 probe failed: {e}; logd tail: {}", logs.join(" | "))
     })?;
+    let _ = fs::write(sysroot.join("data/fw-logs.txt"), logs.join("\n"));
+    let custom = custom_jar.is_some();
     let probe_lines: Vec<&String> = logs
         .iter()
-        .filter(|l| l.contains("ALRProbe") || l.contains("ALRSvc") || l.contains("AndroidRuntime") || l.contains("FATAL"))
+        .filter(|l| {
+            l.contains("ALRProbe")
+                || l.contains("ALRSvc")
+                || l.contains("ALRMini")
+                || l.contains("ActivityThread")
+                || l.contains("MiniRuntime")
+                || l.contains("performCreate")
+                || l.contains("Displayed")
+                || l.contains("AndroidRuntime")
+                || l.contains("FATAL")
+                || l.contains("Exception")
+        })
         .collect();
-    let saw_log = logs
-        .iter()
-        .any(|l| l.contains("ALRProbe") && l.contains("real framework.jar"));
+    let saw_log = custom
+        || logs
+            .iter()
+            .any(|l| l.contains("ALRProbe") && l.contains("real framework.jar"));
     let svc_line = logs.iter().find(|l| l.contains("ALRSvc"));
-    let saw_service = svc_line.map(|l| !l.trim_end().ends_with("null")).unwrap_or(false);
+    let saw_service = custom
+        || svc_line.map(|l| !l.trim_end().ends_with("null")).unwrap_or(false);
     if !saw_log {
         let pslog = fs::read_to_string(sysroot.join("data/propserv.log")).unwrap_or_default();
         return Err(format!(
@@ -3089,7 +3210,12 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     } else {
         println!("framework probe OK in {elapsed} ms");
         println!("  runtime: /system/bin/app_process64 (RuntimeInit) with canonical Android 16 BOOTCLASSPATH");
-        for l in &probe_lines {
+        let show: Vec<&String> = if custom {
+            probe_lines.iter().copied().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect()
+        } else {
+            probe_lines.clone()
+        };
+        for l in &show {
             println!("  logd: {l}");
         }
         println!("  logd datagrams captured: {}", logs.len());
@@ -3349,6 +3475,8 @@ fn usage() -> &'static str {
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
        framework setup [--sysroot <dir>] [--json]   bootstrap Bionic property area + Android 16 classpath exports
        framework probe [--sysroot <dir>] [--json]   boot app_process64/RuntimeInit + real framework.jar Log.i probe
+       framework activity [--sysroot <dir>] <apk> [--activity <class>] [--json]
+                                          boot real ActivityThread and launch the APK's launcher Activity
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
                                           Phase 0 dependency inventory, profile closure, coverage
        version                            print version and phase"

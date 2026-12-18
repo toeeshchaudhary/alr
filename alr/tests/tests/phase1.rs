@@ -910,3 +910,25 @@ fn framework_probe_boots_real_framework() {
     assert!(stdout.contains("ALRSvc"), "stdout: {stdout}");
     assert!(!stdout.contains("ALRSvc null"), "service manager round-trip failed: {stdout}");
 }
+
+
+#[test]
+fn framework_activity_launches_real_apk() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let sysroot = std::env::var("ALR_ANDROID_SYSROOT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        format!("{home}/.cache/alr/android16/sysroot")
+    });
+    let apk = format!("{home}/.cache/alr/apks/org.secuso.privacyfriendlyruler_5.apk");
+    if !Path::new(&sysroot).join("system/bin").is_dir() || !Path::new(&apk).is_file() {
+        eprintln!("skipping framework activity test: sysroot or pinned Ruler APK missing");
+        return;
+    }
+    let (root, xdg) = workdir("framework-activity");
+    let out = run_alr(&root, &xdg, &["framework", "setup", "--sysroot", &sysroot]);
+    assert!(out.status.success(), "setup failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run_alr(&root, &xdg, &["framework", "activity", "--sysroot", &sysroot, &apk]);
+    assert!(out.status.success(), "activity failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("activity launched: org.secuso.privacyfriendlyruler/"), "stdout: {stdout}");
+    assert!(stdout.contains("performCreate"), "stdout: {stdout}");
+}
