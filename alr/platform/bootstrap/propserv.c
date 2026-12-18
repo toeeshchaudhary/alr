@@ -93,6 +93,12 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.dalvik.vm.native.bridge", "0");
     addz("ro.kernel.qemu", "1");
     addz("ro.property_service.version", "2");
+    // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
+    addz("ro.hardware.egl", "emulation");
+    addz("ro.hardware.vulkan", "ranchu");
+    addz("ro.opengles.version", "196610");
+    addz("ro.cpuvulkan.version", "4206592");
+    addz("ro.hardware.gralloc", "ranchu");
     load_props("/system/build.prop");
     load_props("/vendor/build.prop");
     addz("sys.boot_completed", "1");

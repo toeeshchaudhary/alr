@@ -54,6 +54,12 @@ int JNI_OnLoad(JavaVM_* vm, void* reserved) {
     // Tell libc to use the mmap property-area protocol (version 2) instead of talking
     // to init's /dev/socket/property_service, which is absent in a standalone chroot.
     addz("ro.property_service.version", "2");
+    // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
+    addz("ro.hardware.egl", "emulation");
+    addz("ro.hardware.vulkan", "ranchu");
+    addz("ro.opengles.version", "196610");
+    addz("ro.cpuvulkan.version", "4206592");
+    addz("ro.hardware.gralloc", "ranchu");
     // everything from the image's build.prop files
     load_props("/system/build.prop");
     load_props("/vendor/build.prop");

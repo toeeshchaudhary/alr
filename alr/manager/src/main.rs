@@ -2031,9 +2031,14 @@ fn shell_quote(s: &str) -> String {
 fn lib_search_path(sysroot: &Path) -> String {
     let mut dirs: Vec<String> = vec![
         "/system/lib64".into(),
+        "/system/lib64/hw".into(),
         "/system_ext/lib64".into(),
         "/product/lib64".into(),
         "/vendor/lib64".into(),
+        "/vendor/lib64/hw".into(),
+        "/vendor/lib64/egl".into(),
+        "/odm/lib64".into(),
+        "/odm/lib64/hw".into(),
     ];
     if let Ok(rd) = fs::read_dir(sysroot.join("apex")) {
         let mut names: Vec<String> = rd
@@ -2874,8 +2879,8 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
 fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result<(), String> {
     let mut apk_path: Option<String> = None;
     let mut activity_override: Option<String> = None;
-    let mut open_window = false;
-    let mut window_seconds: f32 = 2.0;
+    let mut window_flag: Option<bool> = None;
+    let mut window_seconds: f32 = 4.0;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -2883,10 +2888,11 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
                 i += 1;
                 activity_override = rest.get(i).cloned();
             }
-            "--window" => open_window = true,
+            "--window" => window_flag = Some(true),
+            "--no-window" => window_flag = Some(false),
             "--seconds" => {
                 i += 1;
-                window_seconds = rest.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+                window_seconds = rest.get(i).and_then(|s| s.parse().ok()).unwrap_or(4.0);
             }
             "--sysroot" => {
                 i += 1;
@@ -2900,7 +2906,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
         }
         i += 1;
     }
-    let apk = apk_path.ok_or("usage: alr framework activity [--sysroot <dir>] <apk> [--activity <class>]")?;
+    let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+    // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
+    let open_window = window_flag.unwrap_or(wayland_available);
+    let apk = apk_path.ok_or("usage: alr framework activity [--sysroot <dir>] <apk> [--activity <class>] [--window|--no-window] [--seconds N]")?;
     let apk_path = fs::canonicalize(&apk).unwrap_or_else(|_| PathBuf::from(&apk));
     let info = alr_apk::analyze_apk(&apk_path)?;
     let pkg = info.package.clone();
@@ -2964,6 +2973,9 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     std::env::set_var("ALR_APP_PKG", &pkg);
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
+    // Drop any frame left over from a previous run so a native activity is not misreported.
+    let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
+    let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.rgba"));
     cmd_framework_probe(sysroot, false)?;
     let logs = fs::read_to_string(sysroot.join("data/fw-logs.txt")).unwrap_or_default();
     let launched = logs
@@ -2993,21 +3005,33 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
     let mut window_report: Option<window::WindowReport> = None;
     if open_window {
         let raw = sysroot.join("data/alr-framework/frame.rgba");
-        let rgba = fs::read(&raw).map_err(|e| format!("read {}: {e}", raw.display()))?;
-        if rgba.len() != 800 * 600 * 4 {
-            return Err(format!("bad frame.rgba size: {} (expected 1920000)", rgba.len()));
-        }
-        let rep = window::show_window(&window::WindowOptions {
-            title: format!("ALR — {pkg}/{activity}"),
+        let ops = match fs::read(&raw) {
+            Ok(rgba) if rgba.len() == 800 * 600 * 4 => {
+                vec![window::DrawOp::Image { width: 800, height: 600, rgba }]
+            }
+            _ => {
+                // Native activity without a Java frame: show a status poster (general fallback).
+                vec![
+                    window::DrawOp::Fill(0xff15171c),
+                    window::DrawOp::Rect(0, 0, 800, 56, 0xff24272f),
+                    window::DrawOp::Text(format!("ALR · {pkg}"), 32, 78, 0xfff2f4f8),
+                    window::DrawOp::Text(activity.clone(), 32, 140, 0xffc9ced6),
+                    window::DrawOp::Text("native activity - see logd for output".into(), 32, 200, 0xff9aa3af),
+                    window::DrawOp::Text("GPU/EGL bridge next".into(), 32, 250, 0xff9aa3af),
+                ]
+            }
+        };
+        match window::show_window(&window::WindowOptions {
+            title: format!("ALR — {pkg}"),
             width: 800,
             height: 600,
             seconds: window_seconds,
-            draw_ops: vec![window::DrawOp::Image { width: 800, height: 600, rgba }],
-        })?;
-        if !rep.ok {
-            return Err("wayland window was not configured/presented".into());
+            draw_ops: ops,
+        }) {
+            Ok(rep) if rep.ok => window_report = Some(rep),
+            Ok(_) => eprintln!("alr: wayland window was not configured (continuing headless)"),
+            Err(e) => eprintln!("alr: wayland window unavailable ({e}); continuing headless"),
         }
-        window_report = Some(rep);
     }
     let frame_ok = rendered && frame_len > 0;
     if json {
@@ -3604,9 +3628,9 @@ fn usage() -> &'static str {
        art --sysroot <dir> [--lib <so>] <dex> <Class>  run a standalone DEX on the real Android 16 ART (dalvikvm64)
        framework setup [--sysroot <dir>] [--json]   bootstrap Bionic property area + Android 16 classpath exports
        framework probe [--sysroot <dir>] [--json]   boot app_process64/RuntimeInit + real framework.jar Log.i probe
-       framework activity [--sysroot <dir>] <apk> [--activity <class>] [--window [--seconds N]] [--json]
+       framework activity [--sysroot <dir>] <apk> [--activity <class>] [--window|--no-window] [--seconds N] [--json]
                                           boot real ActivityThread, launch the APK's launcher Activity, render its DecorView;
-                                          --window presents the rendered frame in a Wayland xdg-shell toplevel
+                                          presents a Wayland xdg-shell toplevel by default when WAYLAND_DISPLAY is set
        audit --root <root> [--src <dir>]... [--out <dir>] [--print]
                                           Phase 0 dependency inventory, profile closure, coverage
        version                            print version and phase"
