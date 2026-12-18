@@ -931,4 +931,7 @@ fn framework_activity_launches_real_apk() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("activity launched: org.secuso.privacyfriendlyruler/"), "stdout: {stdout}");
     assert!(stdout.contains("performCreate"), "stdout: {stdout}");
+    assert!(stdout.contains("rendered frame:"), "stdout: {stdout}");
+    let frame = Path::new(&sysroot).join("data/alr-framework/frame.png");
+    assert!(frame.is_file() && std::fs::metadata(&frame).unwrap().len() > 100, "frame missing: {}", frame.display());
 }

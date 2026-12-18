@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot (real Activity performCreate)";
+const PHASE: &str = "Phases 0–5 slices (desktop alpha) + framework boot (real Activity + offscreen render)";
 const AOSP_BASELINE: &str = "android-16.0.0 (API 36) — pinning in Phase 0 backlog";
 
 extern "C" {
@@ -368,7 +368,7 @@ fn cmd_doctor(json: bool) -> Result<(), String> {
         "binder-device".into(),
         "kernel binderfs mountable in a user namespace; probe with `alr binder probe`".into(),
     );
-    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI and completes a real servicemanager binder round-trip; `alr framework activity <apk>` boots ActivityThread with a minimal AMS/PMS/display/settings provider (MiniRuntime.java) and reaches real Activity performCreate for a real F-Droid APK (window/Surface output still pending)".into());
+    capabilities.insert("framework-boot".into(), "partial — `alr framework setup` bootstraps Bionic /dev/__properties__ + canonical Android 16 BOOTCLASSPATH (derive_classpath); `alr framework probe` boots app_process64 RuntimeInit + real framework.jar android.util.Log.i via libandroid_runtime JNI and completes a real servicemanager binder round-trip; `alr framework activity <apk>` boots ActivityThread with minimal AMS/PMS/display/user/settings services (MiniRuntime.java), reaches real Activity performCreate and software-renders the DecorView into an 800x600 PNG (live Wayland Surface/ViewRootImpl output still pending)".into());
     capabilities.insert("binder-service-plane".into(), "partial — binderfs devices (/dev/binder,/dev/hwbinder,/dev/vndbinder) mounted per session + transaction/FD/death verified (`alr binder test`); servicemanager/system_server not yet".into());
     capabilities.insert("wayland-presentation".into(), "yes — `alr window` / `alr run --window` xdg-shell toplevel with keyboard input and Canvas draw bridge".into());
 
@@ -2903,6 +2903,15 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
             activity, launched, failed
         ));
     }
+    let frame = sysroot.join("data/alr-framework/frame.png");
+    let frame_len = fs::metadata(&frame).map(|m| m.len()).unwrap_or(0);
+    let rendered = logs.lines().any(|l| l.contains("rendered frame 800x600"));
+    if !rendered || frame_len == 0 {
+        return Err(format!(
+            "activity {} reached performCreate but no offscreen frame was rendered (rendered={}, frame={} bytes)",
+            activity, rendered, frame_len
+        ));
+    }
     if json {
         print_json(&serde_json::json!({
             "mode": "framework-activity",
@@ -2911,11 +2920,16 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result
             "activity": activity,
             "apk": apk,
             "perform_create": true,
+            "frame_png": frame.display().to_string(),
+            "frame_bytes": frame_len,
+            "frame_width": 800,
+            "frame_height": 600,
             "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
             "exit": "ok",
         }))
     } else {
         println!("activity launched: {pkg}/{activity} (real ActivityThread + framework.jar, performCreate reached)");
+        println!("rendered frame: {} (800x600 ARGB DecorView -> PNG, {} bytes)", frame.display(), frame_len);
         Ok(())
     }
 }

@@ -1,6 +1,8 @@
 package alr;
 
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -12,8 +14,10 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
+import android.view.View;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -310,9 +314,25 @@ public class MiniRuntime {
                 }
             };
             add.invoke(null, "display", displaySvc);
+            Binder userSvc = new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    Log.i(TAG, "user txn code=" + code);
+                    data.enforceInterface("android.os.IUserManager");
+                    reply.writeNoException();
+                    if (code == 78 || code == 89 || code == 90 || code == 91 || code == 92
+                            || code == 96) {
+                        data.readInt();
+                        reply.writeInt(1);
+                    }
+                    return true;
+                }
+            };
+            add.invoke(null, "user", userSvc);
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
-                "user", "input", "power", "overlay", "graphicsstats"
+                "input", "power", "overlay", "graphicsstats"
             };
             for (final String dn : dummyNames) {
                 Binder d = new Binder() {
@@ -436,5 +456,54 @@ public class MiniRuntime {
         Log.i(TAG, "calling scheduleTransaction");
         sched.invoke(proxy, ct);
         Log.i(TAG, "scheduleTransaction sent");
+        scheduleRender();
+    }
+
+    /** After the Activity has been launched on the main thread, measure/layout/draw its
+     * real decor View into an ARGB_8888 Bitmap and write /data/alr-framework/frame.png
+     * (software rendering; no SurfaceFlinger required). */
+    static void scheduleRender() {
+        new Thread(() -> {
+            try { Thread.sleep(900); } catch (InterruptedException e) {}
+            android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+            handler.post(() -> {
+                try {
+                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                    Field f = atCls.getDeclaredField("mActivities");
+                    f.setAccessible(true);
+                    Object map = f.get(at);
+                    Object activity = null;
+                    if (map instanceof java.util.Map) {
+                        for (Object rec : ((java.util.Map<?, ?>) map).values()) {
+                            try {
+                                Field af = rec.getClass().getDeclaredField("activity");
+                                af.setAccessible(true);
+                                Object a = af.get(rec);
+                                if (a != null) { activity = a; break; }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (activity == null) {
+                        Log.w(TAG, "render: no activity in ActivityThread.mActivities");
+                        return;
+                    }
+                    View decor = ((android.app.Activity) activity).getWindow().getDecorView();
+                    int w = 800, h = 600;
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+                    decor.layout(0, 0, w, h);
+                    Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bmp);
+                    decor.draw(canvas);
+                    FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png");
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                    fos.close();
+                    Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
+                } catch (Throwable t) {
+                    Log.e(TAG, "render failed", t);
+                }
+            });
+        }, "alr-render").start();
     }
 }

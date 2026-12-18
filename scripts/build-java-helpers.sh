@@ -22,7 +22,7 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/classes"
-javac -source 17 -target 17 -cp "$T/android36.jar" -d "$WORK/classes" "$SRC" 2>/dev/null
+javac --release 17 -cp "$T/android36.jar" -d "$WORK/classes" "$SRC"
 java -cp "$T/r8.jar" com.android.tools.r8.D8 --min-api 36 --output "$WORK/miniruntime.jar" \
   "$WORK"/classes/alr/*.class >/dev/null
 mv "$WORK/miniruntime.jar" "$OUT"
