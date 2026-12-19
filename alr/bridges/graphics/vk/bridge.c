@@ -365,27 +365,34 @@ int main(int argc,char **argv){
     arena=malloc(CAP);
     if(!arena)fail();
     unsigned submits=0;
+    int profile=getenv("ALR_VK_PROFILE")!=NULL;
+    uint64_t start=profile?now_ns():0;
     for(;;){
         transfer(&header,sizeof(header),0);
-        if(header.command==WRITE_MAP||header.command==READ_MAP){
-            if(header.id>=LIMIT)fail();
-            Map m=mapping[header.id];
-            if(!m.ptr||header.offset>m.len||header.length>m.len-header.offset)fail();
-            transfer(m.ptr+header.offset,header.length,header.command==READ_MAP);
-            continue;
-        }
         if(!header.command||header.command>=sizeof(entries)/sizeof(entries[0])||header.length>CAP)fail();
+        retire_count=retire_kind=pool_id=0;
         nobj=depth=used=0;limit=header.length;header.result=0;
         transfer(arena,limit,0);
         current=entries[header.command].name;
         if(tracing)fprintf(stderr,"alr-vk: %s (%zu)\n",current,limit);
+        uint64_t before=profile?now_ns():0;
         entries[header.command].run();
+        if(profile) {
+            calls[header.command]++;
+            costs[header.command]+=now_ns()-before;
+            if(header.internal_submit && now_ns()-start >= 2000000000UL) {
+                uint64_t end=now_ns();
+                report(end-start);
+                start=end;
+            }
+        }
         if(!strncmp(current,"vkCmd",5))continue;
         if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld\n",current,header.result);
         if(!strcmp(current,"vkQueueSubmit")&&!header.result&&++submits%100==1)
             fprintf(stderr,"alr-vk: %u queue submissions\n",submits);
         transfer(&header,sizeof(header),1);
-        transfer(arena,limit,1);
+        if(header.copy_back)transfer(arena,limit,1);
+        if(map_fd>=0)send_map_fd();
     }
 }
 #endif
