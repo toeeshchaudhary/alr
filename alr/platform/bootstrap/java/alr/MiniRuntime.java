@@ -65,6 +65,136 @@ public class MiniRuntime {
         return f.get(null);
     }
 
+    static int bppForPixelFormat(int format) {
+        switch (format) {
+            case 0x38: return 1; // R_8
+            case 0x4: case 0x10: case 0x11: case 0x14: case 0x30: case 0x39: return 2;
+            case 0x3: return 3; // RGB_888
+            case 0x16: case 0x3a: case 0x3b: return 8; // RGBA_FP16, RG_1616_UINT, RGBA_10101010
+            default: return 4; // RGBA_8888 / RGBX_8888 / BGRA_8888 / RGBA_1010102
+        }
+    }
+
+    /** AIDL android.hardware.graphics.allocator.IAllocator/default over ashmem/memfd. */
+    static Binder makeAllocatorService() {
+        final java.util.concurrent.atomic.AtomicInteger nextId = new java.util.concurrent.atomic.AtomicInteger();
+        final String desc = "android.hardware.graphics.allocator.IAllocator";
+        return new Binder() {
+            { attachInterface(null, desc); }
+
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws RemoteException {
+                if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                Log.i(TAG, "allocator txn code=" + code);
+                if (code == IBinder.LAST_CALL_TRANSACTION) { // getInterfaceVersion
+                    data.enforceInterface(desc);
+                    reply.writeNoException();
+                    reply.writeInt(2);
+                    return true;
+                }
+                if (code == IBinder.LAST_CALL_TRANSACTION - 1) { // getInterfaceHash
+                    data.enforceInterface(desc);
+                    reply.writeNoException();
+                    reply.writeString("9499fec09c544e9de5be3c87125721600f8ade66");
+                    return true;
+                }
+                if (code == 4) { // getIMapperLibrarySuffix()
+                    data.enforceInterface(desc);
+                    reply.writeNoException();
+                    reply.writeString("alr");
+                    return true;
+                }
+                if (code == 3) { // isSupported(BufferDescriptorInfo)
+                    data.enforceInterface(desc);
+                    reply.writeNoException();
+                    reply.writeInt(1);
+                    return true;
+                }
+                if (code == 2) { // allocate2(BufferDescriptorInfo, int count)
+                    data.enforceInterface(desc);
+                    int width, height, layerCount, format, count;
+                    long usage = 0;
+                    try {
+                        data.readInt(); // non-null parcelable marker
+                        int start = data.dataPosition();
+                        int bdiSize = data.readInt();
+                        data.createByteArray(); // name[128]
+                        width = data.readInt();
+                        height = data.readInt();
+                        layerCount = data.readInt();
+                        format = data.readInt();
+                        usage = data.readLong();
+                        data.readLong(); // reservedSize
+                        data.setDataPosition(start + bdiSize);
+                        count = data.readInt();
+                    } catch (RuntimeException malformed) {
+                        reply.writeException(new IllegalArgumentException("Invalid buffer descriptor"));
+                        return true;
+                    }
+                    int stride = width;
+                    long bytes = (long) stride * height;
+                    int bpp = bppForPixelFormat(format);
+                    if (width <= 0 || height <= 0 || layerCount <= 0 || count < 1 || count > 64
+                            || bytes > Integer.MAX_VALUE / bpp / layerCount) {
+                        reply.writeException(new IllegalArgumentException("Invalid buffer dimensions or count"));
+                        return true;
+                    }
+                    long aligned = (bytes * bpp * layerCount + 4095L) & ~4095L;
+                    int[] ints = new int[] {
+                        width, height, format, stride, layerCount,
+                        (int) (usage & 0xffffffffL), (int) (usage >>> 32), 0
+                    };
+                    reply.writeNoException();
+                    reply.writeInt(1); // non-null AllocationResult
+                    int arStart = reply.dataPosition();
+                    reply.writeInt(0); // AllocationResult parcelable size placeholder
+                    reply.writeInt(stride);
+                    reply.writeInt(count);
+                    for (int i = 0; i < count; ++i) {
+                        FileDescriptor fd = null;
+                        try {
+                            fd = android.system.Os.memfd_create("alr-gralloc", 0);
+                            android.system.Os.ftruncate(fd, aligned);
+                            reply.writeInt(1); // non-null NativeHandle
+                            int nhStart = reply.dataPosition();
+                            reply.writeInt(0); // NativeHandle parcelable size placeholder
+                            reply.writeInt(1); // fds[] length
+                            reply.writeInt(1); // non-null ParcelFileDescriptor
+                            reply.writeInt(0); // ParcelFileDescriptor hasComm
+                            reply.writeFileDescriptor(fd);
+                            ints[7] = nextId.incrementAndGet();
+                            reply.writeIntArray(ints);
+                            int nhEnd = reply.dataPosition();
+                            reply.setDataPosition(nhStart);
+                            reply.writeInt(nhEnd - nhStart);
+                            reply.setDataPosition(nhEnd);
+                        } catch (android.system.ErrnoException e) {
+                            reply.setDataSize(0);
+                            reply.setDataPosition(0);
+                            reply.writeException(new IllegalStateException(e));
+                            return true;
+                        } finally {
+                            // Parcel owns a duplicate after writeFileDescriptor.
+                            if (fd != null) {
+                                try { android.system.Os.close(fd); }
+                                catch (android.system.ErrnoException e) { Log.w(TAG, "close gralloc fd", e); }
+                            }
+                        }
+                    }
+                    int arEnd = reply.dataPosition();
+                    reply.setDataPosition(arStart);
+                    reply.writeInt(arEnd - arStart);
+                    reply.setDataPosition(arEnd);
+                    Log.i(TAG, "alloc buffer " + width + "x" + height + " fmt=" + format
+                            + " stride=" + stride + " usage=0x" + Long.toHexString(usage));
+                    return true;
+                }
+                return super.onTransact(code, data, reply, flags);
+            }
+        };
+    }
+
     static Object makeProviderInfoList() throws Exception {
         Class<?> c = Class.forName("android.content.pm.ProviderInfoList");
         Constructor<?> ctor = c.getDeclaredConstructor(java.util.List.class);
