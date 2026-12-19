@@ -189,6 +189,7 @@ struct hwvulkan_device_t {
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x1
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x2
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x4
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x8
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x2
 #define VK_COMMAND_BUFFER_LEVEL_PRIMARY 0
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x1
@@ -505,6 +506,15 @@ static void ensure_memprops(void) {
 
 static u32 pick_memory_type(u32 type_bits, u32 want) {
     ensure_memprops();
+    // Prefer cached memory for the GPU-to-CPU staging buffer. Reading
+    // write-combined upload memory is expensive on discrete cards.
+    if (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        u32 preferred = want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (u32 i = 0; i < g_memprops.memoryTypeCount; i++)
+            if ((type_bits & (1u << i)) &&
+                (g_memprops.memoryTypes[i].propertyFlags & preferred) == preferred)
+                return i;
+    }
     for (u32 i = 0; i < g_memprops.memoryTypeCount; i++) {
         if (!(type_bits & (1u << i))) continue;
         u32 flags = g_memprops.memoryTypes[i].propertyFlags;
