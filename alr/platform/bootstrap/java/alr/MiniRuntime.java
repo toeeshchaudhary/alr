@@ -145,10 +145,10 @@ public class MiniRuntime {
         setField(info, "type", 1); // TYPE_INTERNAL
         setField(info, "uniqueId", "local:0");
         setField(info, "ownerPackageName", "android");
-        setField(info, "appWidth", 800);
-        setField(info, "appHeight", 600);
-        setField(info, "logicalWidth", 800);
-        setField(info, "logicalHeight", 600);
+        setField(info, "appWidth", FRAME_W);
+        setField(info, "appHeight", FRAME_H);
+        setField(info, "logicalWidth", FRAME_W);
+        setField(info, "logicalHeight", FRAME_H);
         setField(info, "logicalDensityDpi", 160);
         setField(info, "physicalXDpi", 160.0f);
         setField(info, "physicalYDpi", 160.0f);
@@ -157,7 +157,7 @@ public class MiniRuntime {
         Class<?> modeCls = Class.forName("android.view.Display$Mode");
         Constructor<?> mc = modeCls.getDeclaredConstructor(int.class, int.class, int.class, float.class);
         mc.setAccessible(true);
-        Object mode = mc.newInstance(1, 800, 600, 60.0f);
+        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, 60.0f);
         Class<?> modeArrCls = java.lang.reflect.Array.newInstance(modeCls, 1).getClass();
         Object arr = java.lang.reflect.Array.newInstance(modeCls, 1);
         java.lang.reflect.Array.set(arr, 0, mode);
@@ -427,9 +427,9 @@ public class MiniRuntime {
         config.setToDefaults();
         config.densityDpi = 160;
         config.fontScale = 1.0f;
-        config.screenWidthDp = 800;
-        config.screenHeightDp = 600;
-        config.smallestScreenWidthDp = 600;
+        config.screenWidthDp = FRAME_W;
+        config.screenHeightDp = FRAME_H;
+        config.smallestScreenWidthDp = Math.min(FRAME_W, FRAME_H);
         config.orientation = Configuration.ORIENTATION_PORTRAIT;
         config.setLocale(java.util.Locale.US);
 
