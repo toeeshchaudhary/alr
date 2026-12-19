@@ -10,6 +10,9 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -145,15 +148,18 @@ impl Dispatch<WlShmPool, ()> for State {
     ) {
     }
 }
-impl Dispatch<WlBuffer, ()> for State {
+impl Dispatch<WlBuffer, Arc<AtomicBool>> for State {
     fn event(
         _state: &mut Self,
         _proxy: &WlBuffer,
-        _event: <WlBuffer as wayland_client::Proxy>::Event,
-        _data: &(),
+        event: <WlBuffer as wayland_client::Proxy>::Event,
+        busy: &Arc<AtomicBool>,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if let wayland_client::protocol::wl_buffer::Event::Release = event {
+            busy.store(false, Ordering::Release);
+        }
     }
 }
 impl Dispatch<XdgWmBase, ()> for State {
