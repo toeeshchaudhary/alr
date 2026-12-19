@@ -114,6 +114,15 @@ fn app_dir(root: &Path, package: &str) -> PathBuf {
     root.join("apps").join(package)
 }
 
+fn package_lock(root: &Path, package: &str) -> Result<fs::File, String> {
+    if !alr_apk::model::is_valid_package_name(package) {
+        return Err(format!("invalid package name: {package}"));
+    }
+    let locks = root.join("locks");
+    fs::create_dir_all(&locks).map_err(|e| e.to_string())?;
+    sys::lock_file(&locks.join(format!("{package}.lock")))
+}
+
 fn load_record(root: &Path, package: &str) -> Result<AppRecord, String> {
     let p = app_dir(root, package).join("app.json");
     let data = fs::read(&p).map_err(|_| format!("package {package} is not installed"))?;
