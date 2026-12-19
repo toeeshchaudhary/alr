@@ -534,6 +534,35 @@ fn render_poster(buf: &mut [u8], w: i32, h: i32, title: &str) {
     let _ = title;
 }
 
+/// Nearest-neighbour scale a valid RGBA image to the full surface. Source x
+/// offsets are computed once per frame and every pixel is written directly.
+fn scale_image_full(buf: &mut [u8], w: i32, h: i32, iw: i32, ih: i32, rgba: &[u8]) {
+    let w = w.max(0) as usize;
+    let h = h.max(0) as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let xs: Vec<usize> = (0..w)
+        .map(|x| {
+            (((x as i64 * iw as i64) / w as i64).min(iw as i64 - 1) as usize) * 4
+        })
+        .collect();
+    let stride = w * 4;
+    let src_stride = iw as usize * 4;
+    for y in 0..h {
+        let sy = ((y as i64 * ih as i64) / h as i64).min(ih as i64 - 1) as usize;
+        let src = &rgba[sy * src_stride..sy * src_stride + src_stride];
+        let dst = &mut buf[y * stride..y * stride + stride];
+        for (px, &sx) in dst.chunks_exact_mut(4).zip(xs.iter()) {
+            let s = &src[sx..sx + 4];
+            px[0] = s[2];
+            px[1] = s[1];
+            px[2] = s[0];
+            px[3] = s[3];
+        }
+    }
+}
+
 /// Render a frame: either the ALR poster (no app draw ops) or the app's own Canvas draw
 /// commands recorded through the `alr.Canvas` stub (Surface bridge).
 fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
@@ -551,6 +580,12 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
             return;
         }
     }
+    if let [DrawOp::Image { width, height, rgba }] = ops {
+        if *width > 0 && *height > 0 && rgba.len() == (*width as usize * *height as usize * 4) {
+            scale_image_full(buf, w, h, *width, *height, rgba);
+            return;
+        }
+    }
     fill_rect(buf, stride, w, h, 0, 0, w, h, [0, 0, 0, 0xff]);
     for op in ops {
         match op {
@@ -559,16 +594,7 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
             DrawOp::Text(s, x, y, c) => draw_text(buf, stride, w, h, s, *x, *y, argb(*c)),
             DrawOp::Image { width: iw, height: ih, rgba } => {
                 if *iw > 0 && *ih > 0 && rgba.len() == (*iw * *ih * 4) as usize {
-                    // Nearest-neighbour scale into the (possibly compositor-resized) surface.
-                    for y in 0..h.max(0) {
-                        let sy = ((y as i64 * *ih as i64) / h.max(1) as i64).clamp(0, *ih as i64 - 1) as i32;
-                        for x in 0..w.max(0) {
-                            let sx = ((x as i64 * *iw as i64) / w.max(1) as i64).clamp(0, *iw as i64 - 1) as i32;
-                            let i = ((sy * *iw + sx) * 4) as usize;
-                            put_px(buf, stride, w, h, x, y,
-                                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
-                        }
-                    }
+                    scale_image_full(buf, w, h, *iw, *ih, rgba);
                 }
             }
         }
