@@ -3,9 +3,12 @@
 //! Commands: doctor, inspect, install, list, run, logs, permissions, uninstall, version.
 //! The CLI is the canonical v0 interface from PRD §5.
 
+mod audio_stream;
 mod bench;
 mod binder_ipc;
 mod gpu;
+mod gpu_bridge;
+mod dns;
 mod sys;
 mod window;
 
