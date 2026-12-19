@@ -3144,10 +3144,58 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_APP_PKG", &pkg);
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
+    if activity == "android.app.NativeActivity" {
+        // Installed interactive apps need time for first-run downloads and setup.
+        if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") {
+            window_seconds = 1800.0;
+        }
+        // Native Activity loads its .so and then needs time to create its renderer/surface.
+        std::env::set_var("ALR_EXIT_SECONDS", format!("{}", (window_seconds as u64 + 14).max(18)));
+    }
     // Drop any frame left over from a previous run so a native activity is not misreported.
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.rgba"));
-    cmd_framework_probe(sysroot, false)?;
+    let _ = fs::remove_file(sysroot.join("data/alr-framework/input.events"));
+    let native_window = open_window && activity == "android.app.NativeActivity";
+    let mut window_report = None;
+    if native_window {
+        let path = sysroot.join("data/alr-framework/frame.rgba");
+        let close = path.with_file_name("window.closed");
+        if let Err(e) = fs::remove_file(&close) {
+            if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("reset window state: {e}")); }
+        }
+        fs::write(path.with_file_name("input.events"), b"")
+            .map_err(|e| format!("initialize input stream: {e}"))?;
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let title = format!("ALR — {pkg}");
+        let presenter = std::thread::spawn(move || {
+            // Wait for the first atomic publication, or stop if the guest exits.
+            while !path.is_file() {
+                match finished.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ if !path.is_file() => return Ok(None),
+                    _ => break,
+                }
+            }
+            let result = window::present(&window::WindowOptions {
+                title, width: fw, height: fh, seconds: window_seconds, draw_ops: vec![],
+            }, Some(&path), Some(&finished)).map(Some);
+            // Also stop the guest if Wayland fails before the first presentation.
+            if let Err(e) = fs::File::create_new(close) {
+                eprintln!("alr: signaling window close: {e}");
+            }
+            result
+        });
+        let result = framework_probe_locked(sysroot, false, host_network, audio);
+        drop(done);
+        match presenter.join().map_err(|_| "Wayland presenter panicked")? {
+            Ok(report) => window_report = report,
+            Err(e) => eprintln!("alr: Wayland presentation failed: {e}"),
+        }
+        result?;
+    } else {
+        framework_probe_locked(sysroot, false, host_network, audio)?;
+    }
     let logs = fs::read_to_string(sysroot.join("data/fw-logs.txt")).unwrap_or_default();
     let launched = logs
         .lines()
