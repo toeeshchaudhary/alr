@@ -1,0 +1,145 @@
+"""Generate matching AArch64 and x86_64 LP64 packet walkers from Khronos vk.xml."""
+import sys, re, xml.etree.ElementTree as ET
+r = ET.parse(sys.argv[1])
+def vk(x):
+    return 'vulkan' in x.get('api','vulkan').split(',')
+def name(x):
+    return x.get('name') or x.findtext('name')
+types = {name(t):t for t in r.findall('types/type') if vk(t)}
+cmds = {c.get('name') or c.findtext('proto/name'):c for c in r.findall('commands/command') if vk(c)}
+handles = sorted(t for t,v in types.items() if v.get('category')=='handle' and not v.get('alias'))
+core = set()
+structs = set()
+for f in r.findall('feature'):
+    if vk(f) and float(f.get('number'))<=1.3:
+        core.update(c.get('name') for c in f.findall('require/command'))
+        structs.update(c.get('name') for c in f.findall('require/type'))
+core -= {'vkGetInstanceProcAddr','vkGetDeviceProcAddr','vkGetBufferDeviceAddress',
+         'vkGetDeviceMemoryOpaqueCaptureAddress','vkGetBufferOpaqueCaptureAddress',
+         'vkCreateDescriptorUpdateTemplate','vkDestroyDescriptorUpdateTemplate',
+         'vkUpdateDescriptorSetWithTemplate'}
+for ext in r.findall('extensions/extension'):
+    if ext.get('name') in ('VK_KHR_robustness2','VK_EXT_robustness2','VK_EXT_subgroup_size_control','VK_EXT_depth_clip_enable',
+        'VK_EXT_memory_budget','VK_EXT_descriptor_indexing','VK_EXT_shader_viewport_index_layer',
+        'VK_EXT_image_robustness','VK_EXT_pipeline_creation_cache_control','VK_EXT_scalar_block_layout',
+        'VK_KHR_shader_float16_int8','VK_EXT_sampler_filter_minmax','VK_EXT_astc_decode_mode',
+        'VK_EXT_texture_compression_astc_hdr','VK_EXT_shader_demote_to_helper_invocation',
+        'VK_EXT_custom_border_color','VK_EXT_conservative_rasterization'):
+        structs.update(t.get('name') for t in ext.findall('require/type'))
+def resolve(t):
+    while t in types and types[t].get('alias'): t=types[t].get('alias')
+    return t
+def isstruct(t):
+    return t in types and types[t].get('category')=='struct'
+def text(x):
+    for m in x.findall("comment"): x.remove(m)
+    return ''.join(x.itertext()).split('//')[0].strip()
+def decl(x):
+    v=text(x)
+    return re.sub(r'\[.*\]','*',v).replace(x.findtext('name')+'*','*'+x.findtext('name')) if '[' in v else v
+def walk(x, parent):
+    n=x.findtext('name')
+    t=resolve(x.findtext('type'))
+    a='s->'+n
+    src=text(x)
+    count=x.get('len','1').split(',')[0]
+    if parent=='VkShaderModuleCreateInfo' and n=='pCode': count='s->codeSize/4'
+    elif n=='pSampleMask': count='((unsigned)s->rasterizationSamples+31)/32'
+    elif re.match('p[A-Z]',count) and '->' not in count: count='*s->'+count
+    elif count not in ('1','null-terminated'): count='s->'+count
+    if '[' in src and not parent.startswith('Vk'): count=src.split('[')[1].split(']')[0]
+    def hcall(ptr,num,out):
+        disp=types[t].findtext('type')=='VK_DEFINE_HANDLE'
+        return f'objects((uint64_t*)({ptr}),{num},{handles.index(t)+1},{int(disp)},{out});'
+    if n=='pNext': return 'chain((void**)&s->pNext,out);'
+    if t=='VkAllocationCallbacks' or t.startswith('PFN_'):return a+'=0;'
+    if t=='VkImageLayout':return f'if({a}==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {a}=VK_IMAGE_LAYOUT_GENERAL;'
+    if t=='VkDescriptorUpdateTemplate':return ''
+    if parent=='vkMapMemory' and n=='ppData':return 'block((void**)&s->ppData,1,8,1,0);'
+    if '*' not in src and not ('[' in src and parent.startswith('vk')):
+        if t in handles:
+            if '[' in src: return hcall(a,'VK_MAX_DEVICE_GROUP_SIZE','out')
+            return hcall('&'+a,'1','out')
+        if isstruct(t) and '[' not in src: return f'walk_{t}(&{a},out);'
+        return ''
+    out='out' if parent.startswith('Vk') else str(int('const' not in src))
+    if t=='char' and count=='null-terminated':return f'string((void**)&{a});'
+    if src.count('*')==2 and t=='char':
+        return f'if(block((void**)&{a},{count},8,0,0)) for(size_t i=0;i<{count};i++) string((void**)&{a}[i]);'
+    if src.count('*')>1:raise ValueError(src)
+    size='1' if t=='void' else 'sizeof('+t+')'
+    skip=16 if isstruct(t) and types[t].findtext('member/name')=='sType' else 0
+    start=''
+    if parent=='VkWriteDescriptorSet':
+        allowed={'pImageInfo':'s->descriptorType<=3 || s->descriptorType==10','pBufferInfo':'s->descriptorType>=6 && s->descriptorType<=9','pTexelBufferView':'s->descriptorType==4 || s->descriptorType==5'}
+        if n in allowed:start=f'if(!({allowed[n]})) {a}=0;'
+    if n=='pImmutableSamplers':start=f'if(s->descriptorType>1) {a}=0;'
+    if n=='pQueueFamilyIndices':start=f'if(s->sharingMode==VK_SHARING_MODE_EXCLUSIVE) {a}=0;'
+    call=f'block((void**)&{a},{count},{size},{out},{skip})'
+    if t in handles:return start+f'if({call}) '+hcall(a,count,out)
+    if isstruct(t):
+        return start+f'if({call}) for(size_t i=0;i<{count};i++) walk_{t}(({t}*)&{a}[i],{out});'
+    return start+call+';'
+needed=set()
+def need(t):
+    t=resolve(t)
+    if not isstruct(t) or t in needed or t=='VkAllocationCallbacks':return
+    needed.add(t)
+    for m in types[t].findall('member'):
+        if vk(m):need(m.findtext('type'))
+for c in core:
+    for x in cmds[c].findall('param'):need(x.findtext('type'))
+for t in structs:
+    if isstruct(t) and types[t].get('structextends'):need(t)
+print('static void chain(void**,int);')
+for t in sorted(needed): print(f'static void walk_{t}({t}*,int);')
+for t in sorted(needed):
+    print(f'static void walk_{t}({t}*s,int out)'+'{')
+    for x in types[t].findall('member'):
+        if vk(x): print(walk(x,t))
+    print('}')
+print('static void chain(void**p,int out){ if(!*p)return; if(++depth>48)fail(); switch(next_type(p)){')
+for t in sorted(needed):
+    if types[t].get('structextends'):
+        st=types[t].find('member').get('values')
+        if st: print(f'case {st}:block(p,1,sizeof({t}),out,16);walk_{t}(*p,out);break;')
+print('default: drop_next(p,out); break;} --depth;}')
+for i,c in enumerate(sorted(core),1):
+    params=[p for p in cmds[c].findall('param') if vk(p)]
+    tp='args_'+c
+    ret=cmds[c].findtext('proto/type')
+    print('typedef struct {'+';'.join(decl(p) for p in params)+';} '+tp+';')
+    print(f'static void visit_{c}({tp}*s)'+'{int out=0;')
+    for x in params:print(walk(x,c))
+    print('}')
+    print('#ifdef GUEST')
+    print(f'{ret} rpc_{c}('+','.join(text(p) for p in params)+'){')
+    print(f'{tp} *a=begin({i},sizeof({tp})); *a=({tp})'+'{'+','.join(name(p) for p in params)+'};')
+    if c in ('vkQueueSubmit','vkQueueSubmit2','vkFlushMappedMemoryRanges'):print('flush_all();')
+    if c in ('vkUnmapMemory','vkFreeMemory'):print('forget((uint64_t)memory);')
+    deferred = c.startswith('vkCmd') and ret == 'void'
+    print(f'visit_{c}(a); '+('record();' if deferred else 'transact();'))
+    if c=='vkMapMemory':print('if(!header.result) *ppData=mirror((uint64_t)memory,offset,(uint64_t)*ppData);')
+    if c=='vkInvalidateMappedMemoryRanges':print('if(!header.result) for(unsigned i=0;i<memoryRangeCount;i++) download(&pMemoryRanges[i]);')
+    print('return finish();}' if ret!='void' else 'finish();}')
+    print('#else')
+    print(f'static void run_{c}(void)'+'{'+f'{tp} *a=take(1,sizeof({tp}));')
+    if c in ('vkMapMemory','vkUnmapMemory','vkFreeMemory'):print('uint64_t id=(uint64_t)a->memory;')
+    print(f'visit_{c}(a);checked();')
+    if c in ('vkFreeMemory','vkUnmapMemory'):print('if(id) mapping[id]=(Map){0};')
+    print(('header.result=' if ret!='void' else '')+c+'('+','.join('a->'+name(p) for p in params)+');')
+    print('encode_outputs();')
+    if c=='vkAllocateMemory':print('if(!header.result) sizes[(uint64_t)*a->pMemory]=a->pAllocateInfo->allocationSize;')
+    if c=='vkMapMemory':print('if(!header.result) save_map(id,a->offset,a->size,a->ppData);')
+    if c=='vkGetPhysicalDeviceProperties':print('gpu(a->pProperties);')
+    if c=='vkGetPhysicalDeviceProperties2':print('gpu(&a->pProperties->properties);')
+    if c in ('vkEnumerateDeviceExtensionProperties','vkEnumerateInstanceExtensionProperties'):
+        print('if(a->pProperties && header.result>=0) filter(a->pPropertyCount,a->pProperties);')
+    print('}\n#endif')
+print('#ifdef GUEST\nstatic const struct {const char *name;void*fn;} entries[]={')
+for c in sorted(cmds):
+    target=cmds[c].get('alias',c)
+    if target in core:print(f' {{"{c}",rpc_{target}}},')
+print('};\n#else\nstatic const struct {const char *name;void(*run)(void);} entries[]={{0,0},')
+for c in sorted(core):print(f' {{"{c}",run_{c}}},')
+print('};\n#endif')
