@@ -145,3 +145,69 @@ focus changes, disconnect, quit and relaunch. Verify bounded handles and RAM,
 no stale frames, no hangs and intact saves. Track the prior disconnect panic
 and destroyed-mutex warning separately. Recheck a second Vulkan app and
 the software fallback before enabling any fast path by default.
+
+## Results from the first measurement round (19 Dec 2026)
+
+Build: `main` c824cdc, release manager, ARM64 guest Vulkan bridge rebuilt via
+`ALR_BUILD_VULKAN_BRIDGE=1 alr framework setup`. Host: Ryzen 3 3300X,
+GTX 1060 6GB, NVIDIA 580.196.11 (Vulkan 1.4), monitor 1920x1080@240 Hz,
+Hyprland 0.57.2. Guest: 3072 MiB memory, `ALR_FRAME_SIZE=1920x1080`,
+Torch Client 0.1.15, `renderDistance=17`, `guiScale=1`, `maxFps=260`,
+`vsync=true` unless noted. The host was not idle (load average ~2.5–3), so
+run-to-run variation is a few FPS. Each sample restored the saved world copy
+and averaged a 20 s window after 38 s of warm-up following the first frame.
+The camera was stationary; an automated 60 s camera route is still pending.
+
+| Run | Description | FPS | median | p95 | p99 |
+|---|---|---:|---:|---:|---:|
+| Before | A, old path (10 s sample, 1080p/100%) | 31.2 | 31.07 ms | 43.73 ms | — |
+| A | floating 1600x900 window, 1080p/100% file path | 56.35 | 17.62 ms | 19.84 ms | 21.36 ms |
+| A (10 s) | same, earlier 10 s sample | 57.60 | 17.16 ms | 19.66 ms | 22.11 ms |
+| B | 1:1 1920x1080 window, 1080p/100% | 55.55 | 17.79 ms | 20.27 ms | 22.46 ms |
+| C | headless, existing file publication, 1080p/100% | 57.65 | 16.92 ms | 20.60 ms | 23.09 ms |
+| D | headless discard sink, no export, 1080p/100% | 59.93 | 16.48 ms | 19.16 ms | 20.94 ms |
+| E-A | A at 50% scene scale, 1080p output | 57.35 | 17.34 ms | 19.48 ms | 21.01 ms |
+| E-D | D at 50% scene scale, 1080p output | 56.63 | 17.51 ms | 19.22 ms | 20.74 ms |
+| F | D at 960x540 output and 960x540 scene (100%) | 59.94 | 16.61 ms | 19.42 ms | 22.34 ms |
+
+Trace-derived frame intervals agree with the inotify publication intervals.
+An uninstrumented C run measured 56.15 FPS (17.21 ms median, 21.60 ms p95,
+23.68 ms p99), so the trace/stats switches are within this round's noise.
+GPU busy averaged 38% for window runs, 15–18% for headless C/D, and 6.4% for
+F. A current host bridge profile (2 s windows) showed ~44,280 calls and
+175–185 ms in handlers (8.8–9.2% of wall time); `vkWaitForFences` was the
+largest item (117–128 ms / 240 calls).
+
+### Decisions and what changed
+
+- Removing readback/presentation (D) was initially worth >3 ms median versus
+  A, so the presentation path was prioritized. The implemented path keeps the
+  existing ARGB8888 scaling path as fallback and adds:
+  - a host tmpfs frame exchange (`/dev/shm/alr-frames`, bind-mounted as
+    `/dev/alr-frames` in the guest);
+  - direct guest `ByteBuffer` → file-channel publication (no Java array copy);
+  - a Wayland consumer that watches frame-ready with inotify plus nonblocking
+    event dispatch (no per-frame round trip), writes directly into mmap'd shm,
+    and on `Xbgr8888`/`Abgr8888` + `wp_viewporter` attaches the guest frame
+    file itself to `wl_shm` for compositor-side scaling with no host pixel copy.
+    `ALR_WINDOW_DIRECT=0` forces the fallback.
+- The remaining A↔D gap is ~1–4 FPS (mostly the Java/ImageReader export in C
+  versus D), not the host Wayland consumer. A host Vulkan Wayland swapchain or
+  DMA-BUF export is therefore not the first next step; a shared buffer ring
+  that removes the Java file export is.
+- The flat ~60 FPS ceiling persists with `vsync=false`, with a smaller output
+  (F), and with the reported Android display refresh overridden to 240 Hz.
+  It is not explained by output resolution, app vsync, or the reported refresh
+  rate. Investigate app/winit/Android frame pacing before attempting 120 FPS.
+
+### Acceptance status
+
+- 60 displayed FPS at true 1080p: **not yet met strictly** (A 56–58 FPS,
+  D ceiling 59.9 FPS; about 2–4% short under load).
+- p95 under 20 ms: met in A30 and E, marginal in B (20.27 ms).
+- p99 under 33 ms: met in all runs (max 23.7 ms).
+- Still to do for rollout: three repeated 60 s camera-route samples from a
+  fresh world copy, 30-minute world soak with >100,000 submissions, resize /
+  minimize / focus / disconnect / relaunch checks, a second Vulkan app and
+  the software fallback, bounded-handle/RAM checks, and removing the direct
+  path's automatic enablement if repeated gains stay within noise.
