@@ -15,6 +15,7 @@ dependencies = [
  "alr-apk",
  "alr-audit",
  "alr-runtime",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

@@ -7,10 +7,11 @@
 //! an Android Surface will be bridged into in the next step.
 
 use serde::Serialize;
+use std::ffi::CString;
 use std::fs::File;
-use std::io::Write;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +27,8 @@ use wayland_client::protocol::wl_seat::{Capability, Event as SeatEvent, WlSeat};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -75,6 +78,7 @@ struct State {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
+    viewporter: Option<WpViewporter>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     input: Option<File>,
@@ -90,6 +94,7 @@ struct State {
     keys_received: u32,
     last_key: Option<u32>,
     pending_size: Option<(i32, i32)>,
+    shm_formats: Vec<u32>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -128,13 +133,18 @@ impl Dispatch<WlSurface, ()> for State {
 }
 impl Dispatch<WlShm, ()> for State {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WlShm,
-        _event: <WlShm as wayland_client::Proxy>::Event,
+        event: <WlShm as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if let wayland_client::protocol::wl_shm::Event::Format { format } = event {
+            if let WEnum::Value(f) = format {
+                state.shm_formats.push(f as u32);
+            }
+        }
     }
 }
 impl Dispatch<WlShmPool, ()> for State {
@@ -162,6 +172,30 @@ impl Dispatch<WlBuffer, Arc<AtomicBool>> for State {
         }
     }
 }
+impl Dispatch<WpViewporter, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: <WpViewporter as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: <WpViewport as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<XdgWmBase, ()> for State {
     fn event(
         state: &mut Self,
@@ -545,7 +579,18 @@ fn render_poster(buf: &mut [u8], w: i32, h: i32, title: &str) {
 fn scale_image_full(buf: &mut [u8], w: i32, h: i32, iw: i32, ih: i32, rgba: &[u8]) {
     let w = w.max(0) as usize;
     let h = h.max(0) as usize;
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || iw <= 0 || ih <= 0 {
+        return;
+    }
+    let src_stride = iw as usize * 4;
+    // 1:1 surface: no resampling, just swap R/B into little-endian ARGB.
+    if w == iw as usize && h == ih as usize && rgba.len() >= w * h * 4 {
+        for (dst, src) in buf.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
         return;
     }
     let xs: Vec<usize> = (0..w)
@@ -554,7 +599,6 @@ fn scale_image_full(buf: &mut [u8], w: i32, h: i32, iw: i32, ih: i32, rgba: &[u8
         })
         .collect();
     let stride = w * 4;
-    let src_stride = iw as usize * 4;
     for y in 0..h {
         let sy = ((y as i64 * ih as i64) / h as i64).min(ih as i64 - 1) as usize;
         let src = &rgba[sy * src_stride..sy * src_stride + src_stride];
@@ -630,6 +674,123 @@ struct ShmSlot {
     busy: Arc<AtomicBool>,
     width: i32,
     height: i32,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmSlot {
+    fn pixels(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+fn create_shm_slot(
+    shm: &WlShm,
+    qh: &QueueHandle<State>,
+    w: i32,
+    h: i32,
+) -> Result<ShmSlot, String> {
+    let stride = w * 4;
+    let size = (stride * h) as usize;
+    let file = create_shm_file(size)?;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err("mmap shm buffer failed".into());
+    }
+    let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
+    let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+    let busy = Arc::new(AtomicBool::new(false));
+    let buffer: WlBuffer = pool.create_buffer(
+        0,
+        w,
+        h,
+        stride,
+        wayland_client::protocol::wl_shm::Format::Argb8888,
+        qh,
+        busy.clone(),
+    );
+    Ok(ShmSlot {
+        file,
+        pool,
+        buffer,
+        busy,
+        width: w,
+        height: h,
+        ptr: ptr as *mut u8,
+        len: size,
+    })
+}
+
+fn destroy_slot(slot: ShmSlot) {
+    unsafe { libc::munmap(slot.ptr as *mut libc::c_void, slot.len); }
+    slot.buffer.destroy();
+    slot.pool.destroy();
+    drop(slot.file);
+}
+
+/// A wl_shm buffer that references the guest's frame file directly. The
+/// compositor mmaps the file; no pixel copy or scaling happens in this process.
+struct FileSlot {
+    file: File,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+    busy: Arc<AtomicBool>,
+}
+
+fn destroy_file_slot(slot: FileSlot) {
+    slot.buffer.destroy();
+    slot.pool.destroy();
+    drop(slot.file);
+}
+
+fn watch_frame_file(path: &std::path::Path) -> Option<(i32, Vec<u8>)> {
+    let name = path.file_name()?.as_bytes().to_vec();
+    let dir = path.parent()?;
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mask = libc::IN_MOVED_TO;
+    if unsafe { libc::inotify_add_watch(fd, dir_c.as_ptr(), mask) } < 0 {
+        unsafe { libc::close(fd); }
+        return None;
+    }
+    Some((fd, name))
+}
+
+fn drain_frame_events(fd: i32, expected: &[u8]) -> bool {
+    let mut ready = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 16 <= n {
+            let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            let end = (off + 16 + len).min(n);
+            let name_bytes = &buf[off + 16..end];
+            let evname = name_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+            if mask & libc::IN_MOVED_TO != 0 && evname == expected {
+                ready = true;
+            }
+            off += 16 + len;
+        }
+    }
+    ready
 }
 
 /// Upper bound on pooled buffers held for reuse between frames.
@@ -667,6 +828,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         state.compositor = Some(compositor);
         state.shm = Some(shm);
         state.wm_base = Some(wm_base);
+        state.viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
         if let Some(path) = stream {
             state.image_size = (opts.width, opts.height);
             state.surface_size = state.image_size;
@@ -688,6 +850,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let toplevel: XdgToplevel = xdg_surface.get_toplevel(&qh, ());
     toplevel.set_title(opts.title.clone());
     toplevel.set_app_id("alr".into());
+    let viewport: Option<WpViewport> = state.viewporter.as_ref()
+        .map(|vp| vp.get_viewport(&surface, &qh, ()));
     surface.commit();
 
     // wait for the first configure event
@@ -698,74 +862,70 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut w = opts.width.max(160);
     let mut h = opts.height.max(120);
     let mut resize_configured: Option<[i32; 2]> = None;
+    if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
+        eprintln!("alr-window: shm formats {:?}", state.shm_formats);
+    }
 
-    // Build a shm file + pool + buffer for the current size, reusing a released
-    // buffer of the same size when one is sitting in the bounded free list.
-    fn acquire_frame(
-        shm: &WlShm,
-        qh: &QueueHandle<State>,
-        free: &mut Vec<ShmSlot>,
-        w: i32,
-        h: i32,
-        title: &str,
-        ops: &[DrawOp],
-    ) -> Result<ShmSlot, String> {
-        let stride = w * 4;
-        let size = (stride * h) as usize;
-        let mut buf = vec![0u8; size];
-        render_frame(&mut buf, w, h, title, ops);
-        if let Some(idx) = free
+    // Reuse a released shm buffer of the same size, and render straight into
+    // its mmap so no per-frame output allocation or write syscall is needed.
+    let acquire_frame = |shm: &WlShm,
+                         qh: &QueueHandle<State>,
+                         free: &mut Vec<ShmSlot>,
+                         w: i32,
+                         h: i32,
+                         image: Option<&[u8]>|
+     -> Result<ShmSlot, String> {
+        let mut slot = if let Some(idx) = free
             .iter()
             .position(|s| s.width == w && s.height == h && !s.busy.load(Ordering::Acquire))
         {
-            let slot = free.swap_remove(idx);
-            slot.file
-                .write_all_at(&buf, 0)
-                .map_err(|e| format!("write shm: {e}"))?;
-            return Ok(slot);
+            free.swap_remove(idx)
+        } else {
+            create_shm_slot(shm, qh, w, h)?
+        };
+        if let Some(rgba) = image {
+            scale_image_full(slot.pixels(), w, h, opts.width, opts.height, rgba);
+        } else {
+            render_frame(slot.pixels(), w, h, &opts.title, &opts.draw_ops);
         }
-        let mut file = create_shm_file(size)?;
-        file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
-        let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
-        let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
-        let busy = Arc::new(AtomicBool::new(false));
-        let buffer: WlBuffer = pool.create_buffer(
-            0,
-            w,
-            h,
-            stride,
-            wayland_client::protocol::wl_shm::Format::Argb8888,
-            qh,
-            busy.clone(),
-        );
-        Ok(ShmSlot { file, pool, buffer, busy, width: w, height: h })
-    }
+        Ok(slot)
+    };
 
     fn recycle(free: &mut Vec<ShmSlot>, slot: ShmSlot, max: usize) {
         free.push(slot);
         while free.len() > max {
-            // Prefer dropping a released buffer; fall back to the oldest entry.
             let idx = free
                 .iter()
                 .position(|s| !s.busy.load(Ordering::Acquire))
                 .unwrap_or(0);
-            let old = free.remove(idx);
-            old.buffer.destroy();
-            old.pool.destroy();
-            drop(old.file);
+            let old = free.swap_remove(idx);
+            destroy_slot(old);
         }
     }
 
-    fn destroy_slot(slot: ShmSlot) {
-        slot.buffer.destroy();
-        slot.pool.destroy();
-        drop(slot.file);
+    let direct_format = if state.shm_formats.contains(&(wayland_client::protocol::wl_shm::Format::Xbgr8888 as u32)) {
+        Some(wayland_client::protocol::wl_shm::Format::Xbgr8888)
+    } else if state.shm_formats.contains(&(wayland_client::protocol::wl_shm::Format::Abgr8888 as u32)) {
+        Some(wayland_client::protocol::wl_shm::Format::Abgr8888)
+    } else {
+        None
+    };
+    let direct_capable = stream.is_some() && direct_format.is_some() && viewport.is_some();
+    if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
+        eprintln!("alr-window: direct={} format={:?} viewporter={}",
+            direct_capable, direct_format, viewport.is_some());
     }
-
-    let mut latest = None;
-    let mut modified = None;
     let mut free: Vec<ShmSlot> = Vec::new();
-    let mut current = Some(acquire_frame(&shm, &qh, &mut free, w, h, &opts.title, &opts.draw_ops)?);
+    let mut file_slots: Vec<FileSlot> = Vec::new();
+    let mut read_buf = vec![0u8; (opts.width.max(0) as usize * opts.height.max(0) as usize * 4).max(1)];
+    let mut frame_watch = stream.and_then(watch_frame_file);
+    let mut image_ready = stream.is_some();
+    let mut have_image = false;
+    let mut current = if direct_capable {
+        None
+    } else {
+        Some(acquire_frame(&shm, &qh, &mut free, w, h, None)?)
+    };
     let mut shown_size: Option<(i32, i32)> = None;
     let mut frames = 0u32;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
@@ -773,18 +933,25 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         if let Some(done) = guest_done {
             if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) { break; }
         }
-        // Read compositor events as well as dispatching already queued ones.
-        event_queue.roundtrip(&mut state).map_err(|e| format!("dispatch: {e}"))?;
         let mut dirty = false;
-        if let Some(path) = stream {
-            if let Ok(mut source) = File::open(path) {
-                use std::io::Read;
-                let stamp = source.metadata().and_then(|m| m.modified()).ok();
-                if stamp.is_none() || stamp != modified {
-                    let mut rgba = vec![0; (opts.width * opts.height * 4) as usize];
-                    if source.read_exact(&mut rgba).is_ok() {
-                        latest = Some([DrawOp::Image { width: opts.width, height: opts.height, rgba }]);
-                        modified = stamp;
+        if direct_capable {
+            // Reap buffers the compositor has released.
+            let mut i = 0;
+            while i < file_slots.len() {
+                if !file_slots[i].busy.load(Ordering::Acquire) {
+                    let slot = file_slots.swap_remove(i);
+                    destroy_file_slot(slot);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if image_ready && !direct_capable {
+            image_ready = false;
+            if let Some(path) = stream {
+                if let Ok(mut source) = File::open(path) {
+                    if source.read_exact(&mut read_buf).is_ok() {
+                        have_image = true;
                         dirty = true;
                     }
                 }
@@ -796,32 +963,123 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 (w, h) = size;
                 state.surface_size = size;
                 resize_configured = Some([w, h]);
-                dirty = true;
+                if direct_capable {
+                    if let Some(vp) = &viewport {
+                        vp.set_destination(w, h);
+                    }
+                    image_ready = true;
+                } else {
+                    dirty = true;
+                }
             }
         }
-        if dirty {
-            let ops = latest.as_ref().map(|ops| &ops[..]).unwrap_or(&opts.draw_ops);
-            if let Some(old) = current.take() {
-                recycle(&mut free, old, MAX_FREE_BUFFERS);
+        if direct_capable && image_ready && state.configured && file_slots.len() < 6 {
+            if let (Some(path), Some(format)) = (stream, direct_format) {
+                let mut opened = None;
+                if let Ok(file) = File::options().read(true).write(true).open(path) {
+                    let len = file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+                    let expected = opts.width as usize * opts.height as usize * 4;
+                    if len == expected {
+                        if let Ok(fd) = file.try_clone() {
+                            let fd: OwnedFd = fd.into();
+                            let pool = shm.create_pool(fd.as_fd(), expected as i32, &qh, ());
+                            let busy = Arc::new(AtomicBool::new(true));
+                            let buffer = pool.create_buffer(
+                                0,
+                                opts.width,
+                                opts.height,
+                                opts.width * 4,
+                                format,
+                                &qh,
+                                busy.clone(),
+                            );
+                            opened = Some(FileSlot {
+                                file,
+                                pool,
+                                buffer,
+                                busy,
+                            });
+                        }
+                    }
+                }
+                if let Some(slot) = opened {
+                    if let Some(vp) = &viewport {
+                        vp.set_destination(w, h);
+                    }
+                    surface.attach(Some(&slot.buffer), 0, 0);
+                    surface.damage(0, 0, w, h);
+                    surface.commit();
+                    frames += 1;
+                    file_slots.push(slot);
+                    image_ready = false;
+                } else {
+                    image_ready = false;
+                }
             }
-            current = Some(acquire_frame(&shm, &qh, &mut free, w, h, &opts.title, ops)?);
-            shown_size = None;
         }
-        if state.configured && shown_size != Some((w, h)) {
-            if let Some(slot) = current.as_ref() {
-                slot.busy.store(true, Ordering::Release);
-                surface.attach(Some(&slot.buffer), 0, 0);
-                surface.damage(0, 0, w, h);
-                surface.commit();
-                frames += 1;
-                shown_size = Some((w, h));
+        if !direct_capable {
+            if dirty {
+                if let Some(old) = current.take() {
+                    recycle(&mut free, old, MAX_FREE_BUFFERS);
+                }
+                let image = if stream.is_some() && have_image { Some(&read_buf[..]) } else { None };
+                current = Some(acquire_frame(&shm, &qh, &mut free, w, h, image)?);
+                shown_size = None;
+            }
+            if state.configured && shown_size != Some((w, h)) {
+                if let Some(slot) = current.as_ref() {
+                    slot.busy.store(true, Ordering::Release);
+                    surface.attach(Some(&slot.buffer), 0, 0);
+                    surface.damage(0, 0, w, h);
+                    surface.commit();
+                    frames += 1;
+                    shown_size = Some((w, h));
+                }
             }
         }
-        // Send the commit immediately rather than holding the frame for a tick.
         event_queue.flush().map_err(|e| format!("flush: {e}"))?;
-        std::thread::sleep(Duration::from_millis(if stream.is_some() { 4 } else { 16 }));
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout_ms = remaining.as_millis().min(20).max(1) as i32;
+        let mut guard = event_queue.prepare_read();
+        let wayland_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd()).unwrap_or(-1);
+        let inotify_fd = frame_watch.as_ref().map(|(fd, _)| *fd).unwrap_or(-1);
+        if wayland_fd >= 0 || inotify_fd >= 0 {
+            let mut fds = [
+                libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: inotify_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            if n > 0 {
+                if wayland_fd >= 0 && (fds[0].revents & libc::POLLIN) != 0 {
+                    if let Some(g) = guard.take() {
+                        let _ = g.read();
+                    }
+                }
+                if inotify_fd >= 0 && (fds[1].revents & libc::POLLIN) != 0 {
+                    if let Some((_, name)) = frame_watch.as_ref() {
+                        if drain_frame_events(inotify_fd, name) {
+                            image_ready = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+        event_queue.dispatch_pending(&mut state).map_err(|e| format!("dispatch: {e}"))?;
     }
 
+    if let Some((fd, _)) = frame_watch.take() {
+        unsafe { libc::close(fd); }
+    }
+    if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
+        eprintln!("alr-window: exit elapsed={:?} deadline_passed={} close_requested={}",
+            t0.elapsed(), Instant::now() >= deadline, state.close_requested);
+    }
     state.touch(3);
     state.release_keys();
     let configured = state.configured;
@@ -836,6 +1094,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         if p.version() >= 3 { p.release(); }
     }
     state.input = None;
+    if let Some(vp) = viewport {
+        vp.destroy();
+    }
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
@@ -844,6 +1105,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     }
     for slot in free.drain(..) {
         destroy_slot(slot);
+    }
+    for slot in file_slots.drain(..) {
+        destroy_file_slot(slot);
     }
     let _ = event_queue.roundtrip(&mut state);
     let _ = event_queue.flush();
