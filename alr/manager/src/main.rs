@@ -1115,6 +1115,53 @@ fn cmd_stop(package: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn run_installed_framework(package: &str, options: &[String], json: bool, enforce: bool) -> Result<(), String> {
+    let root = alr_root();
+    let _package_lock = package_lock(&root, package)?;
+    let rec = load_record(&root, package)?;
+    if enforce {
+        check_permissions_enforced(&rec)?;
+    }
+    let sysroot = if let Some(i) = options.iter().position(|a| a == "--sysroot") {
+        PathBuf::from(options.get(i + 1).ok_or("--sysroot requires a directory")?)
+    } else if rec.abi.as_deref() == Some("arm64-v8a") {
+        arm64_sysroot().ok_or("ARM64 sysroot missing; set ALR_ANDROID_SYSROOT_ARM64 or pass --sysroot")?
+    } else {
+        default_sysroot().map(PathBuf::from).or_else(arm64_sysroot)
+            .ok_or("no Android sysroot found; pass --sysroot")?
+    };
+    let sysroot = fs::canonicalize(&sysroot).map_err(|e| format!("open {}: {e}", sysroot.display()))?;
+    if !sysroot.join("system/bin/app_process64").is_file() {
+        return Err(format!("missing Android app_process64 in {}", sysroot.display()));
+    }
+    let abi = if is_arm64_sysroot(&sysroot) { "arm64-v8a" } else { "x86_64" };
+    if let Some(required) = rec.abi.as_deref() {
+        if required != abi {
+            return Err(format!("{package} requires {required}, selected sysroot is {abi}"));
+        }
+    }
+    let apks = app_dir(&root, package).join("apks");
+    let mut args = Vec::new();
+    for name in &rec.apk_files {
+        let path = apks.join(name);
+        if !path.is_file() {
+            return Err(format!("installed APK not found: {}", path.display()));
+        }
+        args.push(path.display().to_string());
+    }
+    let data = app_dir(&root, package).join("data");
+    for name in ["internal", "external"] {
+        fs::create_dir_all(data.join(name)).map_err(|e| format!("prepare app storage: {e}"))?;
+    }
+    std::env::set_var("ALR_REGISTRY_DATA", fs::canonicalize(data).map_err(|e| e.to_string())?);
+    if options.iter().any(|v| v == "--host-network") &&
+        !rec.permissions.iter().any(|p| p == "android.permission.INTERNET") {
+        return Err(format!("{package} does not declare android.permission.INTERNET"));
+    }
+    args.extend_from_slice(options);
+    cmd_framework_activity(&sysroot, &args, json, Some(&rec))
+}
+
 fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32, enforce_perms: bool) -> Result<(), String> {
     let is_worker = std::env::var("ALR_SANDBOX_WORKER").is_ok();
     let root = alr_root();
@@ -1136,7 +1183,7 @@ fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: b
         return Ok(());
     }
     if engine != "interpreter" && engine != "art" {
-        return Err(format!("unknown engine {engine} (supported: interpreter, art)"));
+        return Err(format!("unknown engine {engine} (supported: interpreter, art, framework)"));
     }
     if isolate && !is_worker {
         if run_window {
@@ -2952,15 +2999,17 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
     match sub.as_str() {
         "setup" => cmd_framework_setup(&sysroot, json),
         "probe" => cmd_framework_probe(&sysroot, json),
-        "activity" => cmd_framework_activity(&sysroot, &rest, json),
+        "activity" => cmd_framework_activity(&sysroot, &rest, json, None),
         other => Err(format!("alr framework: unknown subcommand {other} (expected setup|probe|activity)")),
     }
 }
 
 /// `alr framework activity <apk> [--activity <class>]`: boot real ActivityThread via
 /// MiniRuntime and launch the APK's launcher Activity with real framework.jar.
-fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool) -> Result<(), String> {
-    let mut apk_path: Option<String> = None;
+fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed: Option<&AppRecord>) -> Result<(), String> {
+    let mut audio = false;
+    let mut host_network = false;
+    let mut apk_paths = Vec::new();
     let mut activity_override: Option<String> = None;
     let mut window_flag: Option<bool> = None;
     let mut window_seconds: f32 = 4.0;
