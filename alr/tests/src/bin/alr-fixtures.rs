@@ -1587,6 +1587,14 @@ fn dex_native(pkg_class: &str, lib_name: &str) -> Vec<u8> {
                 4,
                 2,
                 vec![
+                    Op::Invoke {
+                        kind: 0x6f, // invoke-super Activity.onCreate(Bundle)
+                        args: vec![2, 3],
+                        class: activity_super.clone(),
+                        name: "onCreate".into(),
+                        params: vec!["Landroid/os/Bundle;".into()],
+                        ret: "V".into(),
+                    },
                     Op::ConstString(0, lib_name.into()),
                     Op::Invoke {
                         kind: 0x71,
