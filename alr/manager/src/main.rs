@@ -3527,7 +3527,21 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         probe_class.clone(),
     ];
     let started = std::time::Instant::now();
-    let libs: Vec<(String, Vec<u8>)> = vec![("libpropserv.so".to_string(), propserv_bytes)];
+    let mut libs = vec![("libpropserv.so".to_string(), propserv_bytes)];
+    let _gpu = if std::env::var("ALR_HOST_VULKAN").as_deref() == Ok("1") {
+        let binary = bootstrap_arch_dir(sysroot).join("alr-vk-host");
+        if !binary.is_file() || !sysroot.join("vendor/lib64/hw/vulkan.alrhost.so").is_file() {
+            return Err("host Vulkan bridge missing: run ARM64 setup with ALR_BUILD_VULKAN_BRIDGE=1".into());
+        }
+        Some(gpu_bridge::Bridge::start(&binary, &sockdir)?)
+    } else { None };
+    let _audio = if audio {
+        let lib = bootstrap_arch_dir(sysroot).join("libOpenSLES.so");
+        libs.push(("libOpenSLES.so".into(), fs::read(&lib).map_err(|e|
+            format!("read {}: {e}; run ARM64 setup with ALR_OPENSL_HEADERS", lib.display()))?));
+        Some(audio_stream::Output::start(&sockdir)?)
+    } else { None };
+    let _dns = if host_network { Some(dns::Proxy::start(&sockdir)?) } else { None };
     let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &libs, &extra, None);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::thread::sleep(std::time::Duration::from_millis(150));
