@@ -17,6 +17,7 @@ extern long write(int, const void*, ulong);
 extern int close(int);
 extern int unlink(const char*);
 extern int open(const char*, int, ...);
+extern int access(const char*, int);
 extern int chmod(const char*, unsigned);
 extern void* fopen(const char*, const char*);
 extern char* fgets(char*, int, void*);
@@ -95,7 +96,13 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.property_service.version", "2");
     // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
     addz("ro.hardware.egl", "emulation");
-    addz("ro.hardware.vulkan", "ranchu");
+    int software_vk = access("/vendor/lib64/hw/vulkan.alr.so", 4) == 0 &&
+                      access("/vendor/lib64/libvk_swiftshader.so", 4) == 0;
+    extern char *getenv(const char *);
+    const char *mode = getenv("ALR_HOST_VULKAN");
+    int host_vk = mode && mode[0] == '1' && !mode[1] &&
+                  access("/vendor/lib64/hw/vulkan.alrhost.so", 4) == 0;
+    addz("ro.hardware.vulkan", host_vk ? "alrhost" : (software_vk ? "alr" : "ranchu"));
     addz("ro.opengles.version", "196610");
     addz("ro.cpuvulkan.version", "4206592");
     addz("ro.hardware.gralloc", "ranchu");
