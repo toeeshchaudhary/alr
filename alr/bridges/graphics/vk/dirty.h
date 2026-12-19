@@ -1,44 +1,26 @@
-#ifndef DIRTY_H
-#define DIRTY_H
+#pragma once
 
-/* Freestanding: no system includes. */
-extern int memcmp(const void *a, const void *b, unsigned long n);
-extern void *memcpy(void *dst, const void *src, unsigned long n);
-
-#define DIRTY_CHUNK   4096UL
-#define DIRTY_MAX_RUN (1024UL * 1024UL)
-
-static int send_dirty(unsigned char *data, unsigned char *shadow, unsigned long size,
-                      int (*emit)(unsigned long offset, const void *ptr, unsigned long n))
-{
-    unsigned long off = 0, run_start = 0, run_len = 0;
-
-    while (off < size) {
-        unsigned long n = size - off;
-        if (n > DIRTY_CHUNK) n = DIRTY_CHUNK;
-
-        if (memcmp(data + off, shadow + off, n) != 0) {
-            if (run_len &&
-                (run_len + n > DIRTY_MAX_RUN || run_start + run_len != off)) {
-                if (emit(run_start, data + run_start, run_len) != 0) return -1;
-                memcpy(shadow + run_start, data + run_start, run_len);
-                run_len = 0;
+// Compare cached host RAM. Never read GPU write-combined memory to detect
+// guest changes. Avoid overwriting adjacent bytes written by the GPU.
+static void upload_changes(uint8_t *gpu, const uint8_t *shared,
+                           uint8_t *shadow, size_t size) {
+    while (size) {
+        size_t n=size>4096?4096:size;
+        if (memcmp(shared,shadow,n)) {
+            size_t i=0;
+            while (i<n) {
+                while (i<n && shared[i]==shadow[i]) i++;
+                size_t start=i;
+                while (i<n && shared[i]!=shadow[i]) i++;
+                if (i>start) {
+                    memcpy(shadow+start,shared+start,i-start);
+                    memcpy(gpu+start,shadow+start,i-start);
+                }
             }
-            if (run_len == 0) run_start = off;
-            run_len += n;
-        } else if (run_len) {
-            if (emit(run_start, data + run_start, run_len) != 0) return -1;
-            memcpy(shadow + run_start, data + run_start, run_len);
-            run_len = 0;
         }
-        off += n;
+        gpu+=n;
+        shared+=n;
+        shadow+=n;
+        size-=n;
     }
-
-    if (run_len) {
-        if (emit(run_start, data + run_start, run_len) != 0) return -1;
-        memcpy(shadow + run_start, data + run_start, run_len);
-    }
-    return 0;
 }
-
-#endif /* DIRTY_H */
