@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
+use wayland_client::Proxy;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_keyboard::{self, KeyState, WlKeyboard};
@@ -72,6 +74,14 @@ struct State {
     wm_base: Option<XdgWmBase>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
+    input: Option<File>,
+    pointer: Option<WlPointer>,
+    /// Pointer position in image pixels, so a surface resize cannot re-scale a stale point.
+    cursor: Option<(f64, f64)>,
+    surface_size: (i32, i32),
+    image_size: (i32, i32),
+    touching: bool,
+    held: std::collections::BTreeSet<u32>,
     configured: bool,
     close_requested: bool,
     keys_received: u32,
@@ -193,8 +203,126 @@ impl Dispatch<WlSeat, ()> for State {
             if let WEnum::Value(caps) = capabilities {
                 if caps.contains(Capability::Keyboard) && state.keyboard.is_none() {
                     state.keyboard = Some(proxy.get_keyboard(qh, ()));
+                } else if !caps.contains(Capability::Keyboard) {
+                    state.release_keys();
+                    if let Some(k) = state.keyboard.take() {
+                        if k.version() >= 3 { k.release(); }
+                    }
+                }
+                if state.input.is_some() && caps.contains(Capability::Pointer) {
+                    state.pointer.get_or_insert_with(|| proxy.get_pointer(qh, ()));
+                } else if let Some(p) = state.pointer.take() {
+                    state.touch(3);
+                    state.cursor = None;
+                    if p.version() >= 3 { p.release(); }
                 }
             }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for State {
+    fn event(state: &mut Self, pointer: &WlPointer, event: wl_pointer::Event,
+             _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if state.pointer.as_ref() != Some(pointer) { return; }
+        use wl_pointer::Event::*;
+        match event {
+            Enter { surface_x, surface_y, .. } => state.set_cursor(surface_x, surface_y),
+            Motion { surface_x, surface_y, .. } => {
+                state.set_cursor(surface_x, surface_y);
+                state.touch(2);
+            }
+            Button { button: 0x110, state: WEnum::Value(ButtonState::Pressed), .. } => state.touch(0),
+            Button { button: 0x110, state: WEnum::Value(ButtonState::Released), .. } => state.touch(1),
+            Leave { .. } => {
+                state.touch(3);
+                state.cursor = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+// Wayland reports Linux evdev codes. Android letter codes start at KEYCODE_A.
+fn android_key(scan: u32) -> Option<u32> {
+    let letter = |c: u8| 29 + u32::from(c - b'a');
+    Some(match scan {
+        16..=25 => letter(b"qwertyuiop"[(scan - 16) as usize]),
+        30..=38 => letter(b"asdfghjkl"[(scan - 30) as usize]),
+        44..=50 => letter(b"zxcvbnm"[(scan - 44) as usize]),
+        2..=10 => scan + 6,
+        11 => 7,
+        12 => 69, 13 => 70, 26 => 71, 27 => 72, 43 => 73,
+        39 => 74, 40 => 75, 41 => 68, 51 => 55, 52 => 56, 53 => 76,
+        59..=68 => scan + 72, 87..=88 => scan + 54,
+        102 => 122, 107 => 123, 104 => 92, 109 => 93, 110 => 124, 111 => 112,
+        103 => 19, 108 => 20, 105 => 21, 106 => 22,
+        28 => 66, 1 => 111, 14 => 67, 57 => 62, 15 => 61,
+        42 => 59, 54 => 60, 29 => 113, 97 => 114, 56 => 57, 100 => 58,
+        _ => return None,
+    })
+}
+
+impl State {
+    // Six-byte records: kind, Android action, two big-endian unsigned shorts.
+    fn send_input(&mut self, kind: u8, action: u8, a: u16, b: u16) {
+        if let Some(file) = &mut self.input {
+            let [ah, al] = a.to_be_bytes();
+            let [bh, bl] = b.to_be_bytes();
+            if let Err(e) = file.write_all(&[kind, action, ah, al, bh, bl]) {
+                eprintln!("alr: input forwarding failed: {e}");
+                self.input = None;
+            }
+        }
+    }
+
+    /// Convert surface-local pointer coordinates to image pixels when the event
+    /// arrives, so later resizes do not reinterpret the stored position.
+    fn set_cursor(&mut self, surface_x: f64, surface_y: f64) {
+        let (sw, sh) = self.surface_size;
+        let (iw, ih) = self.image_size;
+        if iw > 0 && ih > 0 {
+            let map = |v: f64, surface: i32, image: i32| {
+                (v * image as f64 / surface.max(1) as f64)
+                    .clamp(0., (image - 1) as f64)
+            };
+            self.cursor = Some((map(surface_x, sw, iw), map(surface_y, sh, ih)));
+        } else {
+            self.cursor = Some((surface_x, surface_y));
+        }
+    }
+
+    fn touch(&mut self, action: u8) {
+        if (action == 0) == self.touching { return; }
+        let Some((x, y)) = self.cursor else { return };
+        let (iw, ih) = self.image_size;
+        let (px, py) = if iw > 0 && ih > 0 {
+            (
+                x.clamp(0., (iw - 1) as f64) as u16,
+                y.clamp(0., (ih - 1) as f64) as u16,
+            )
+        } else {
+            // No image stream (standalone window): keep raw surface coordinates.
+            (x.clamp(0., u16::MAX as f64) as u16, y.clamp(0., u16::MAX as f64) as u16)
+        };
+        self.send_input(2, action, px, py);
+        self.touching = action == 0 || action == 2;
+    }
+
+    fn forward_key(&mut self, scan: u32, pressed: bool) {
+        let Some(code) = android_key(scan) else { return };
+        if pressed {
+            // Forward every press, including compositor-generated key repeats.
+            self.held.insert(scan);
+            self.send_input(1, 0, scan as u16, code as u16);
+        } else if self.held.remove(&scan) {
+            self.send_input(1, 1, scan as u16, code as u16);
+        }
+    }
+
+    fn release_keys(&mut self) {
+        while let Some(&scan) = self.held.first() {
+            self.forward_key(scan, false);
         }
     }
 }
@@ -202,27 +330,32 @@ impl Dispatch<WlSeat, ()> for State {
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
-        _proxy: &WlKeyboard,
+        proxy: &WlKeyboard,
         event: <WlKeyboard as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        // Ignore events from a keyboard object that has since been replaced.
+        if state.keyboard.as_ref() != Some(proxy) { return; }
         match event {
             wl_keyboard::Event::Key { key, state: ks, .. } => {
                 if ks == WEnum::Value(KeyState::Pressed) {
                     state.keys_received += 1;
                     state.last_key = Some(key);
-                    // Escape or q closes the ALR window
-                    if key == 1 || key == 16 {
+                    if state.input.is_none() && (key == 1 || key == 16) {
                         state.close_requested = true;
                     }
                 }
+                if let WEnum::Value(action) = ks {
+                    state.forward_key(key, action == KeyState::Pressed);
+                }
             }
+            wl_keyboard::Event::Leave { .. } => state.release_keys(),
             wl_keyboard::Event::Keymap { .. } => {}
-            wl_keyboard::Event::Enter { .. }
-            | wl_keyboard::Event::Leave { .. }
-            | wl_keyboard::Event::Modifiers { .. }
+            // New focus: release anything still held from a previous focus.
+            wl_keyboard::Event::Enter { .. } => state.release_keys(),
+            wl_keyboard::Event::Modifiers { .. }
             | wl_keyboard::Event::RepeatInfo { .. } => {}
             _ => {}
         }
