@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // ALR experimental Vulkan bridge. LP64 little-endian on both ends.
 // Trusted applications only: the packet validator is not a Vulkan sandbox.
 #ifdef GUEST
@@ -19,9 +20,10 @@ extern void free(void*),abort(void);
 extern int strcmp(const char*,const char*);
 extern size_t strlen(const char*);
 extern int __android_log_print(int,const char*,const char*,...);
-#include "dirty.h"
+
 #else
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -39,14 +41,12 @@ extern int __android_log_print(int,const char*,const char*,...);
 #define CAP (32u<<20)
 #define LIMIT 262144
 #define MAX_RANGES 65536
-#define WRITE_MAP 10001
-#define READ_MAP 10002
 #define MAGIC 0x01cdc0de
 _Static_assert(sizeof(void*)==8,"LP64 required");
 static struct Header {
     uint32_t command, length;
     int64_t result;
-    uint64_t id,offset;
+    uint64_t internal_submit,copy_back,map_offset;
 } header;
 static int fd=-1;
 static size_t used,depth,limit;
