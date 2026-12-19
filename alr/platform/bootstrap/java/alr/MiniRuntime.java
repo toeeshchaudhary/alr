@@ -1041,7 +1041,7 @@ public class MiniRuntime {
                                 android.view.InputDevice.SOURCE_KEYBOARD);
                         sendEvent(key);
                     }
-                    if (!handler.postDelayed(this, 16)) cleanup();
+                    if (!handler.postDelayed(this, 8)) cleanup();
                 } catch (Throwable e) {
                     Log.e(TAG, "input delivery failed", e);
                     cleanup();
