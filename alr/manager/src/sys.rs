@@ -549,6 +549,91 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Bind-mount the app's private and external storage into the sysroot before chroot:
+/// `<data>/internal` -> `<sysroot>/data/alr-private` and `<data>/external` ->
+/// `<sysroot>/storage/emulated/0`. Rejects symlinked sources/targets and any source that
+/// escapes the `data` root after canonicalization. Must run inside the private mount
+/// namespace with CAP_SYS_ADMIN.
+pub fn mount_app_storage(sysroot: &Path, data: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    fn cpath(path: &Path, what: &str) -> Result<CString, String> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("bad {what} path {}", path.display()))
+    }
+
+    fn bind_mount(src: &Path, dst: &Path) -> Result<(), String> {
+        let csrc = cpath(src, "source")?;
+        let cdst = cpath(dst, "target")?;
+        unsafe {
+            if mount(csrc.as_ptr(), cdst.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0 {
+                return Err(format!(
+                    "bind {} -> {}: {}",
+                    src.display(),
+                    dst.display(),
+                    last_err()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_real_dir(path: &Path) -> Result<(), String> {
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let md = std::fs::symlink_metadata(path)
+                    .map_err(|e| format!("stat mountpoint {}: {e}", path.display()))?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(format!("invalid storage mountpoint {}", path.display()));
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("mkdir {}: {e}", path.display())),
+        }
+    }
+
+    let sysroot_real = std::fs::canonicalize(sysroot)
+        .map_err(|e| format!("canonicalize sysroot {}: {e}", sysroot.display()))?;
+    let data_real = std::fs::canonicalize(data)
+        .map_err(|e| format!("canonicalize data {}: {e}", data.display()))?;
+    let binds: [(&str, &str); 2] = [
+        ("internal", "data/alr-private"),
+        ("external", "storage/emulated/0"),
+    ];
+    for (src_name, rel_target) in binds {
+        let src = data.join(src_name);
+        let src_md = std::fs::symlink_metadata(&src)
+            .map_err(|e| format!("stat source {}: {e}", src.display()))?;
+        if src_md.file_type().is_symlink() {
+            return Err(format!("source {} is a symlink", src.display()));
+        }
+        if !src_md.is_dir() {
+            return Err(format!("source {} is not a directory", src.display()));
+        }
+        let src_real = std::fs::canonicalize(&src)
+            .map_err(|e| format!("canonicalize source {}: {e}", src.display()))?;
+        if !src_real.starts_with(&data_real) {
+            return Err(format!(
+                "source {} escapes data root {}",
+                src_real.display(),
+                data_real.display()
+            ));
+        }
+
+        let mut dst_real = sysroot_real.clone();
+        for part in rel_target.split('/') {
+            dst_real.push(part);
+            ensure_real_dir(&dst_real)?;
+        }
+        if !dst_real.starts_with(&sysroot_real) {
+            return Err(format!("target {} escapes sysroot", dst_real.display()));
+        }
+        bind_mount(&src_real, &dst_real)?;
+    }
+    Ok(())
+}
+
 /// Advisory exclusive lock file (flock LOCK_EX) around shared-sysroot mutations (linker
 /// config per-run search paths, ART staging). Hold the returned File for the lock.
 pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
