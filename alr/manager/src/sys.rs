@@ -719,12 +719,17 @@ fn cgroup_candidates() -> Vec<PathBuf> {
         v.push(PathBuf::from(p));
     }
     let uid = unsafe { getuid() };
-    v.push(PathBuf::from(format!(
-        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
-    )));
     if let Ok(txt) = std::fs::read_to_string("/proc/self/cgroup") {
         if let Some(path) = txt.lines().find_map(|l| l.strip_prefix("0::")) {
             let p = PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+            // A login session scope cannot migrate into a sibling user service
+            // without write access to their common ancestor's cgroup.procs.
+            let delegated = PathBuf::from(format!(
+                "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+            ));
+            if p.starts_with(&delegated) {
+                v.push(delegated);
+            }
             v.push(p);
         }
     }
