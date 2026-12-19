@@ -213,8 +213,11 @@ public class MiniRuntime {
         appInfo.processName = pkg;
         appInfo.sourceDir = apk;
         appInfo.publicSourceDir = apk;
-        appInfo.dataDir = "/data/alr-app/" + pkg;
-        appInfo.nativeLibraryDir = appInfo.dataDir + "/lib";
+        String legacy = "/data/alr-app/" + pkg;
+        String privateData = System.getenv("ALR_PRIVATE_DATA");
+        appInfo.dataDir = privateData != null && pkg.equals(System.getenv("ALR_APP_PKG"))
+                ? privateData : legacy;
+        appInfo.nativeLibraryDir = legacy + "/lib";
         setField(appInfo, "credentialProtectedDataDir", appInfo.dataDir);
         setField(appInfo, "deviceProtectedDataDir", appInfo.dataDir);
         appInfo.className = null;
