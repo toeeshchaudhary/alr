@@ -3192,6 +3192,17 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
         fs::write(&status_path, vec![0u8; 4096]).map_err(|e| format!("write selinux status: {e}"))?;
     }
     fs::write(selinux_dir.join("enforce"), b"0\n").map_err(|e| format!("write selinux enforce: {e}"))?;
+    // Declare the ALR software gralloc mapper (native HAL "mapper") so libui's
+    // AServiceManager_openDeclaredPassthroughHal("mapper", "alr") can open
+    // /vendor/lib64/hw/mapper.alr.so.
+    let vintf_dir = sysroot.join("vendor/etc/vintf/manifest");
+    if sysroot.join("vendor/lib64/hw/mapper.alr.so").is_file() {
+        fs::create_dir_all(&vintf_dir).map_err(|e| format!("create mapper manifest directory: {e}"))?;
+        fs::write(
+            vintf_dir.join("mapper.alr.xml"),
+            "<manifest version=\"9.0\" type=\"device\">\n    <hal format=\"native\">\n        <name>mapper</name>\n        <fqname>@5.0/alr</fqname>\n    </hal>\n</manifest>\n",
+        ).map_err(|e| format!("write mapper manifest: {e}"))?;
+    }
 
     let started = std::time::Instant::now();
     let cmd = vec![
