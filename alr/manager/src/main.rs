@@ -2415,6 +2415,13 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
         "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
     );
     sys::mount_sysroot_runtime(&sysroot)?;
+    if framework_boot {
+        if let Some(data) = std::env::var_os("ALR_REGISTRY_DATA") {
+            sys::mount_app_storage(&sysroot, Path::new(&data))?;
+            std::env::remove_var("ALR_REGISTRY_DATA");
+            std::env::set_var("ALR_PRIVATE_DATA", "/data/alr-private");
+        }
+    }
     if std::env::var("ALR_FRAMEWORK_BINDER").map(|v| v == "1").unwrap_or(false) {
         sys::mount_binder_roles(&sysroot)?;
     }
