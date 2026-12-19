@@ -229,8 +229,44 @@ public class MiniRuntime {
         appInfo.flags = 4; // FLAG_HAS_CODE
         setField(appInfo, "versionCode", 1);
         setField(appInfo, "versionName", "1.0");
+        if (pkg.equals(System.getenv("ALR_APP_PKG"))) applySplits(appInfo);
         new File(appInfo.dataDir).mkdirs();
         return appInfo;
+    }
+
+    static String[] alrSplitNames() {
+        String raw = System.getenv("ALR_SPLIT_NAMES");
+        return raw == null || raw.isEmpty() ? null : raw.split(",");
+    }
+
+    static void applySplits(ApplicationInfo appInfo) {
+        String[] names = alrSplitNames();
+        if (names == null) return;
+        String[] dirs = new String[names.length];
+        for (int i = 0; i < names.length; i++) {
+            dirs[i] = "/data/alr-framework/split-" + i + ".apk";
+        }
+        setField(appInfo, "splitNames", names);
+        setField(appInfo, "splitSourceDirs", dirs);
+        setField(appInfo, "splitPublicSourceDirs", dirs);
+    }
+
+    // DeviceConfig registers observers even for immutable framework settings.
+    // There is no settings writer in this runtime, so no notifications arise.
+    static Binder makeContentService() throws Exception {
+        Class<?> stub = Class.forName("android.content.IContentService$Stub");
+        final int register = (Integer) getStatic(stub, "TRANSACTION_registerContentObserver");
+        final int unregister = (Integer) getStatic(stub, "TRANSACTION_unregisterContentObserver");
+        return new Binder() {
+            @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws RemoteException {
+                if (code != register && code != unregister)
+                    return super.onTransact(code, data, reply, flags);
+                data.enforceInterface("android.content.IContentService");
+                if (reply != null) reply.writeNoException();
+                return true;
+            }
+        };
     }
 
     static Binder makeSettingsProvider(final String apk) throws Exception {
