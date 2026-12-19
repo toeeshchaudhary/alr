@@ -614,13 +614,21 @@ public class MiniRuntime {
             };
             add.invoke(null, "user", userSvc);
             final android.os.storage.StorageVolume[] volumes = new android.os.storage.StorageVolume[] { makeStorageVolume() };
+            int volumeList = (Integer) getStatic(Class.forName("android.os.storage.IStorageManager$Stub"),
+                    "TRANSACTION_getVolumeList");
+            if (System.getenv("ALR_PRIVATE_DATA") != null) {
+                for (String suffix : new String[]{"files", "cache"}) {
+                    File dir = new File("/storage/emulated/0/Android/data/" + pkg, suffix);
+                    if (!dir.isDirectory() && !dir.mkdirs()) Log.w(TAG, "cannot create " + dir);
+                }
+            }
             Binder mountSvc = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
                     Log.i(TAG, "mount txn code=" + code);
                     data.enforceInterface("android.os.storage.IStorageManager");
-                    if (code == 29) { // getVolumeList(int userId, String callingPackage, int flags)
+                    if (code == volumeList) { // getVolumeList(int userId, String callingPackage, int flags)
                         data.readInt();
                         data.readString();
                         data.readInt();
