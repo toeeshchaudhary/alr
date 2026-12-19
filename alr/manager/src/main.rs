@@ -614,11 +614,28 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
     let root = alr_root();
     let apps = root.join("apps");
     fs::create_dir_all(&apps).map_err(|e| format!("cannot create {}: {e}", apps.display()))?;
+    let _package_lock = package_lock(&root, &set.package)?;
     let final_dir = app_dir(&root, &set.package);
-    let existing = load_record(&root, &set.package).ok();
+    let existing = if final_dir.join("app.json").try_exists().map_err(|e| e.to_string())? {
+        Some(load_record(&root, &set.package)?)
+    } else {
+        None
+    };
 
     // Signature mismatch must prevent an ordinary update (PRD §5).
     let new_signers = set.base.signature.signer_cert_sha256();
+    let retained = final_dir.join("retained-signers.json");
+    if retained.try_exists().map_err(|e| e.to_string())? {
+        let previous: Vec<String> = serde_json::from_slice(&fs::read(retained).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("read retained signers: {e}"))?;
+        if previous != new_signers {
+            return Err(format!("{} has retained data from a different signer; use uninstall --purge to discard it", set.package));
+        }
+    } else if existing.is_none() && final_dir.join("data").is_dir()
+        && fs::read_dir(final_dir.join("data")).map_err(|e| e.to_string())?.next().is_some()
+    {
+        return Err(format!("cannot verify the signer of retained data in {}", final_dir.display()));
+    }
     if let Some(old) = &existing {
         if old.signer_cert_sha256 != new_signers {
             return Err(format!(
