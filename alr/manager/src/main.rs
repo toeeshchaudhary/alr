@@ -2557,9 +2557,26 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             if !ready {
                 return Err("servicemanager did not become ready (servicemanager.ready != true)".into());
             }
+            // Keep Java Binder callbacks on ART's Binder pool. Native app threads
+            // can call a local Java Binder without having a JNIEnv.
+            if rest.last().map(String::as_str) == Some("alr.MiniRuntime") {
+                let child = std::process::Command::new(&prog)
+                    .args(&rest)
+                    .arg("--graphics-service")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("spawn graphics service: {e}"))?;
+                daemons.push(child);
+            }
             // 3) Target process.
             let mut c = std::process::Command::new(&prog);
             c.args(&rest);
+            if let Ok(p) = std::env::var("ALR_TARGET_PRELOAD") {
+                if !p.is_empty() {
+                    c.env("LD_PRELOAD", p);
+                }
+            }
             let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
             if !st.success() {
                 return Err(format!("target exited with {st}"));
