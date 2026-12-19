@@ -2690,9 +2690,18 @@ pub(crate) fn run_dalvik_uid(
             format!("memory.max={},pids.max={}", cg.memory_max, cg.pids_max),
         );
     }
+    // Join before __sysroot-init can fork PID 1. Moving its parent after
+    // spawn races that fork and can leave the whole guest outside the cap.
+    let mut membership = cgroup.as_ref().map(|cg| {
+        fs::OpenOptions::new().write(true).open(cg.path.join("cgroup.procs"))
+    }).transpose().map_err(|e| format!("open guest cgroup: {e}"))?;
+    let host_network = key == "framework-probe" && extra_env.contains(&("ALR_HOST_NETWORK", "1"));
     unsafe {
         c.pre_exec(move || {
-            sys::sandbox_setup_uid(uid)
+            if let Some(file) = membership.as_mut() {
+                file.write_all(b"0\n")?;
+            }
+            sys::sandbox_setup_uid_with_network(uid, host_network)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             sys::become_process_group_leader();
             Ok(())
@@ -2703,14 +2712,16 @@ pub(crate) fn run_dalvik_uid(
     if let Some(pf) = pid_file {
         let _ = fs::write(pf, format!("{child_pid}\n"));
     }
-    if let Some(cg) = &cgroup {
-        sys::cgroup_add_pid(cg, child_pid);
-    }
     let out = child.wait_with_output().map_err(|e| format!("wait __sysroot-init: {e}"))?;
     if let Some(pf) = pid_file {
         let _ = fs::remove_file(pf);
     }
     if let Some(cg) = &cgroup {
+        if let Ok(events) = fs::read_to_string(cg.path.join("memory.events")) {
+            if events.lines().any(|line| line.strip_prefix("oom_kill ").is_some_and(|n| n != "0")) {
+                eprintln!("alr: guest killed by OOM killer (memory cap {memory_mib} MiB)");
+            }
+        }
         sys::cgroup_cleanup(cg);
     }
     // restore the shared base config and drop the per-run library directory
