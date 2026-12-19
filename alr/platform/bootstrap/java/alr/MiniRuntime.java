@@ -792,63 +792,358 @@ public class MiniRuntime {
         scheduleRender();
     }
 
-    /** After the Activity has been launched on the main thread, measure/layout/draw its
-     * real decor View into an ARGB_8888 Bitmap and write /data/alr-framework/frame.png
-     * (software rendering; no SurfaceFlinger required). */
+    static Object findActivity() throws Exception {
+        Class<?> atCls = Class.forName("android.app.ActivityThread");
+        Object at = atCls.getMethod("currentActivityThread").invoke(null);
+        if (at == null) return null;
+        Field f = atCls.getDeclaredField("mActivities");
+        f.setAccessible(true);
+        Object map = f.get(at);
+        if (map instanceof java.util.Map) {
+            for (Object rec : ((java.util.Map<?, ?>) map).values()) {
+                try {
+                    Field af = rec.getClass().getDeclaredField("activity");
+                    af.setAccessible(true);
+                    Object a = af.get(rec);
+                    if (a != null) return a;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    /** After the Activity has been launched, render it:
+     *  - Java views: measure/layout/draw DecorView into ARGB Bitmap -> frame.png/frame.rgba.
+     *  - NativeActivity: create an ImageReader Surface (generic Android BufferQueue/ANativeWindow),
+     *    deliver natural surface callbacks, poll frames -> frame.rgba for Wayland presentation. */
     static void scheduleRender() {
         new Thread(() -> {
-            try { Thread.sleep(900); } catch (InterruptedException e) {}
-            android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
-            handler.post(() -> {
-                try {
-                    Class<?> atCls = Class.forName("android.app.ActivityThread");
-                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
-                    Field f = atCls.getDeclaredField("mActivities");
-                    f.setAccessible(true);
-                    Object map = f.get(at);
-                    Object activity = null;
-                    if (map instanceof java.util.Map) {
-                        for (Object rec : ((java.util.Map<?, ?>) map).values()) {
-                            try {
-                                Field af = rec.getClass().getDeclaredField("activity");
-                                af.setAccessible(true);
-                                Object a = af.get(rec);
-                                if (a != null) { activity = a; break; }
-                            } catch (Throwable ignored) {}
+            try {
+                Object activity = null;
+                for (int i = 0; i < 100 && activity == null; i++) {
+                    Thread.sleep(100);
+                    activity = findActivity();
+                }
+                if (activity == null) {
+                    Log.w(TAG, "render: no activity in ActivityThread.mActivities");
+                    return;
+                }
+                if (activity instanceof android.app.NativeActivity) {
+                    android.app.NativeActivity nativeActivity = (android.app.NativeActivity) activity;
+                    nativeActivity.runOnUiThread(() -> {
+                        try {
+                            // LaunchActivityItem alone stops at onCreate. Native event
+                            // loops need START and RESUME before they process redraws.
+                            android.app.Instrumentation instrumentation = new android.app.Instrumentation();
+                            instrumentation.callActivityOnStart(nativeActivity);
+                            instrumentation.callActivityOnResume(nativeActivity);
+                            startNativeSurface(nativeActivity);
+                        } catch (Throwable t) {
+                            Log.e(TAG, "native lifecycle failed", t);
                         }
+                    });
+                } else {
+                    final Object actObj = activity;
+                    android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+                    handler.post(() -> {
+                        try {
+                            renderJavaDecor((android.app.Activity) actObj);
+                        } catch (Throwable t) {
+                            Log.e(TAG, "render failed", t);
+                        }
+                    });
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "render setup failed", t);
+            }
+        }, "alr-render").start();
+    }
+
+    static void renderJavaDecor(android.app.Activity activity) throws Exception {
+        View decor = activity.getWindow().getDecorView();
+        int w = FRAME_W, h = FRAME_H;
+        decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+        decor.layout(0, 0, w, h);
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        decor.draw(canvas);
+        FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png");
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+        fos.close();
+        int[] pixels = new int[w * h];
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+        ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
+        for (int px : pixels) {
+            raw.put((byte) ((px >> 16) & 0xff));
+            raw.put((byte) ((px >> 8) & 0xff));
+            raw.put((byte) (px & 0xff));
+            raw.put((byte) ((px >>> 24) & 0xff));
+        }
+        FileOutputStream rfo = new FileOutputStream("/data/alr-framework/frame.rgba");
+        rfo.write(raw.array());
+        rfo.close();
+        Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
+    }
+
+    private static final class HeldKey {
+        final long downTime;
+        final int code;
+        int repeat;
+
+        HeldKey(long downTime, int code) {
+            this.downTime = downTime;
+            this.code = code;
+        }
+    }
+
+    // Called on the main looper so native completion callbacks return to ART.
+    static void startNativeInput(android.app.NativeActivity activity) throws Exception {
+        File path = new File("/data/alr-framework/input.events");
+        if (!path.isFile()) return;
+        Class<?> queueType = android.view.InputQueue.class;
+        final android.view.InputQueue queue = (android.view.InputQueue)
+                queueType.getDeclaredConstructor().newInstance();
+        Class<?> callbackType = Class.forName("android.view.InputQueue$FinishedInputEventCallback");
+        final Method send = queueType.getDeclaredMethod("sendInputEvent", android.view.InputEvent.class,
+                Object.class, boolean.class, callbackType);
+        send.setAccessible(true);
+        final Object callback = java.lang.reflect.Proxy.newProxyInstance(callbackType.getClassLoader(),
+                new Class<?>[]{callbackType}, (proxy, method, args) -> {
+                    if (method.getName().equals("onFinishedInputEvent")
+                            && args[0] instanceof android.view.MotionEvent) {
+                        ((android.view.MotionEvent) args[0]).recycle();
                     }
-                    if (activity == null) {
-                        Log.w(TAG, "render: no activity in ActivityThread.mActivities");
+                    return null;
+                });
+        final RandomAccessFile input = new RandomAccessFile(path, "r");
+        final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        try {
+            activity.onInputQueueCreated(queue);
+        } catch (RuntimeException | Error failure) {
+            input.close();
+            throw failure;
+        }
+
+        class InputPump implements Runnable {
+            final java.util.Map<Integer, HeldKey> down = new java.util.HashMap<>();
+            long touchStart = -1;
+            boolean cleaned;
+            boolean hadFocus;
+
+            int meta(int left, int right, int mask) {
+                return down.containsKey(left) || down.containsKey(right) ? mask : 0;
+            }
+
+            int modifiers() {
+                return meta(42, 54, android.view.KeyEvent.META_SHIFT_ON)
+                        | meta(29, 97, android.view.KeyEvent.META_CTRL_ON)
+                        | meta(56, 100, android.view.KeyEvent.META_ALT_ON);
+            }
+
+            void sendEvent(android.view.InputEvent event) throws Exception {
+                send.invoke(queue, event, event, false, callback);
+            }
+
+            void releaseHeldKeys() {
+                if (down.isEmpty()) return;
+                long now = android.os.SystemClock.uptimeMillis();
+                java.util.List<Integer> scans = new java.util.ArrayList<>(down.keySet());
+                for (int scan : scans) {
+                    HeldKey held = down.remove(scan);
+                    if (held == null) continue;
+                    android.view.KeyEvent up = new android.view.KeyEvent(held.downTime, now,
+                            android.view.KeyEvent.ACTION_UP, held.code, 0, modifiers(), -1, scan, 0,
+                            android.view.InputDevice.SOURCE_KEYBOARD);
+                    try {
+                        sendEvent(up);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "release key failed", t);
+                    }
+                }
+            }
+
+            void cleanup() {
+                if (cleaned) return;
+                cleaned = true;
+                handler.removeCallbacks(this);
+                releaseHeldKeys();
+                try { input.close(); }
+                catch (java.io.IOException e) { Log.w(TAG, "close input stream", e); }
+                try { activity.onInputQueueDestroyed(queue); }
+                catch (RuntimeException e) { Log.w(TAG, "input queue destroy failed", e); }
+            }
+
+            // Only one poll is pending at a time, on the activity main looper.
+            public void run() {
+                if (cleaned) return;
+                try {
+                    if (activity.isDestroyed() || activity.isFinishing()) {
+                        cleanup();
                         return;
                     }
-                    View decor = ((android.app.Activity) activity).getWindow().getDecorView();
-                    int w = 800, h = 600;
-                    decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
-                    decor.layout(0, 0, w, h);
-                    Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                    Canvas canvas = new Canvas(bmp);
-                    decor.draw(canvas);
-                    FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png");
-                    bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-                    fos.close();
-                    int[] pixels = new int[w * h];
-                    bmp.getPixels(pixels, 0, w, 0, 0, w, h);
-                    ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
-                    for (int px : pixels) {
-                        raw.put((byte) ((px >> 16) & 0xff)); // R
-                        raw.put((byte) ((px >> 8) & 0xff));  // G
-                        raw.put((byte) (px & 0xff));         // B
-                        raw.put((byte) ((px >>> 24) & 0xff)); // A
+                    boolean focused = activity.hasWindowFocus();
+                    if (focused) {
+                        hadFocus = true;
+                    } else if (hadFocus) {
+                        hadFocus = false;
+                        releaseHeldKeys();
                     }
-                    FileOutputStream rfo = new FileOutputStream("/data/alr-framework/frame.rgba");
-                    rfo.write(raw.array());
-                    rfo.close();
-                    Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
-                } catch (Throwable t) {
-                    Log.e(TAG, "render failed", t);
+                    long available = input.length() - input.getFilePointer();
+                    // Consume complete 6-byte records only, preserving keyboard and touch order.
+                    for (int i = 0; i < 64 && available >= 6; ++i, available -= 6) {
+                        int kind = input.readUnsignedByte();
+                        int action = input.readUnsignedByte();
+                        int a = input.readUnsignedShort();
+                        int b = input.readUnsignedShort();
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (kind == 2) {
+                            if (action == android.view.MotionEvent.ACTION_DOWN) touchStart = now;
+                            if (touchStart < 0 || action > android.view.MotionEvent.ACTION_CANCEL) continue;
+                            android.view.MotionEvent motion = android.view.MotionEvent.obtain(
+                                    touchStart, now, action, (float) a, (float) b, 0);
+                            motion.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            try {
+                                sendEvent(motion);
+                            } catch (Throwable t) {
+                                try { motion.recycle(); } catch (Throwable ignored) {}
+                                throw t;
+                            }
+                            if (action == android.view.MotionEvent.ACTION_UP
+                                    || action == android.view.MotionEvent.ACTION_CANCEL) touchStart = -1;
+                            continue;
+                        }
+                        if (kind != 1 || action > 1) continue;
+                        int scan = a, code = b;
+                        boolean pressed = action == android.view.KeyEvent.ACTION_DOWN;
+                        long start;
+                        int repeat;
+                        if (pressed) {
+                            HeldKey held = down.get(scan);
+                            if (held != null) {
+                                start = held.downTime;
+                                repeat = ++held.repeat;
+                            } else {
+                                start = now;
+                                repeat = 0;
+                                down.put(scan, new HeldKey(now, code));
+                            }
+                        } else {
+                            HeldKey held = down.remove(scan);
+                            start = held != null ? held.downTime : now;
+                            repeat = 0;
+                        }
+                        int modifiers = modifiers();
+                        android.view.KeyEvent key = new android.view.KeyEvent(start, now,
+                                pressed ? android.view.KeyEvent.ACTION_DOWN
+                                        : android.view.KeyEvent.ACTION_UP,
+                                code, repeat, modifiers, -1, scan, 0,
+                                android.view.InputDevice.SOURCE_KEYBOARD);
+                        sendEvent(key);
+                    }
+                    if (!handler.postDelayed(this, 16)) cleanup();
+                } catch (Throwable e) {
+                    Log.e(TAG, "input delivery failed", e);
+                    cleanup();
+                }
+            }
+        }
+
+        InputPump pump = new InputPump();
+        if (!handler.post(pump)) {
+            pump.cleanup();
+            throw new IllegalStateException("failed to schedule input delivery");
+        }
+        Log.i(TAG, "native input queue ready");
+    }
+
+    static void startNativeSurface(android.app.NativeActivity activity) throws Exception {
+        // Wait until NativeActivity has stored its native handle (loadNativeCode done).
+        long handle = 0;
+        Class<?> nac = android.app.NativeActivity.class;
+        Field hf = null;
+        try { hf = nac.getDeclaredField("mNativeHandle"); hf.setAccessible(true); } catch (Throwable ignored) {}
+        for (int i = 0; i < 100; i++) {
+            if (hf != null) {
+                Object v = hf.get(activity);
+                if (v instanceof Long) handle = (Long) v;
+            }
+            if (handle != 0) break;
+            Thread.sleep(50);
+        }
+        Log.i(TAG, "native surface: handle=" + handle);
+        final ImageReader reader = ImageReader.newInstance(FRAME_W, FRAME_H, android.graphics.PixelFormat.RGBA_8888, 4);
+        final Surface surface = reader.getSurface();
+        final android.graphics.Rect frame = new android.graphics.Rect(0, 0, FRAME_W, FRAME_H);
+        SurfaceHolder holder = (SurfaceHolder) java.lang.reflect.Proxy.newProxyInstance(
+            SurfaceHolder.class.getClassLoader(), new Class<?>[] { SurfaceHolder.class },
+            (p, m, a) -> {
+                switch (m.getName()) {
+                    case "getSurface": return surface;
+                    case "isCreating": return Boolean.FALSE;
+                    case "getSurfaceFrame": return frame;
+                    default: return null;
                 }
             });
-        }, "alr-render").start();
+        Log.i(TAG, "native surface: delivering surfaceCreated/Changed");
+        try { startNativeInput(activity); }
+        catch (Exception e) { Log.e(TAG, "input initialization failed", e); }
+        activity.surfaceCreated(holder);
+        activity.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, FRAME_W, FRAME_H);
+        try {
+            java.lang.reflect.Method focus = nac.getMethod("onWindowFocusChanged", boolean.class);
+            focus.invoke(activity, true);
+        } catch (Throwable ignored) {}
+        // Poll frames from the ImageReader (RGBA_8888 -> frame.rgba for Wayland).
+        new Thread(() -> {
+            int count = 0;
+            byte[] out = new byte[FRAME_W * FRAME_H * 4];
+            while (!Thread.currentThread().isInterrupted()) {
+                Image img = null;
+                try {
+                    img = reader.acquireLatestImage();
+                    if (img != null) {
+                        Image.Plane plane = img.getPlanes()[0];
+                        ByteBuffer buf = plane.getBuffer();
+                        int rowStride = plane.getRowStride();
+                        int pixelStride = plane.getPixelStride();
+                        int pos = 0;
+                        if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
+                                && pixelStride == 4) {
+                            int bytes = FRAME_W * 4;
+                            if (rowStride == bytes) buf.get(out);
+                            else for (int y = 0; y < FRAME_H; ++y) {
+                                buf.position(y * rowStride);
+                                buf.get(out, y * bytes, bytes);
+                            }
+                        } else for (int y = 0; y < FRAME_H; y++) {
+                            int row = (y * img.getHeight() / FRAME_H) * rowStride;
+                            for (int x = 0; x < FRAME_W; x++) {
+                                int i = row + (x * img.getWidth() / FRAME_W) * pixelStride;
+                                out[pos++] = buf.get(i);
+                                out[pos++] = buf.get(i + 1);
+                                out[pos++] = buf.get(i + 2);
+                                out[pos++] = (pixelStride > 3 && i + 3 < buf.limit()) ? buf.get(i + 3) : (byte) 0xff;
+                            }
+                        }
+                        String path = "/data/alr-framework/frame.rgba";
+                        try (FileOutputStream rfo = new FileOutputStream(path + ".tmp")) {
+                            rfo.write(out);
+                        }
+                        android.system.Os.rename(path + ".tmp", path);
+                        ++count;
+                        if (count == 1 || count % 30 == 0) {
+                            Log.i(TAG, "rendered frame " + FRAME_W + "x" + FRAME_H + " view=NativeActivity(ImageReader) frames=" + count);
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (count == 0) Log.w(TAG, "native frame poll: " + t);
+                } finally {
+                    if (img != null) try { img.close(); } catch (Throwable ignored) {}
+                }
+                try { Thread.sleep(16); } catch (InterruptedException e) { break; }
+            }
+            Log.i(TAG, "native frame polling done frames=" + count);
+        }, "alr-native-frames").start();
     }
 }
