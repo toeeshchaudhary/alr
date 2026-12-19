@@ -100,7 +100,9 @@ static void *begin(unsigned op,size_t size){
     ncopy=nobj=used=depth=0;limit=CAP;
     return take(1,size);
 }
+static unsigned fresh_dispatch;
 static int64_t finish(void){
+    fresh_dispatch=0;
     int64_t result=header.result;
     pthread_mutex_unlock(mutex);
     return result;
@@ -143,7 +145,7 @@ static void transact(void){
             uint64_t id=o.p[k];
             if(!id)continue;
             if(id>=LIMIT)fail();
-            if(!boxes[id].token) boxes[id]=(Box){MAGIC,id};
+            if(fresh_dispatch || !boxes[id].token) boxes[id]=(Box){MAGIC,id};
             o.p[k]=(uint64_t)&boxes[id];
         }
     }
