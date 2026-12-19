@@ -91,10 +91,15 @@ for c in core:
     for x in cmds[c].findall('param'):need(x.findtext('type'))
 for t in structs:
     if isstruct(t) and types[t].get('structextends'):need(t)
-print('static void chain(void**,int);')
+print('#ifndef GUEST\nstatic uint64_t range_ids[MAX_RANGES];\nstatic unsigned range_count;\n#endif\nstatic void chain(void**,int);')
 for t in sorted(needed): print(f'static void walk_{t}({t}*,int);')
 for t in sorted(needed):
     print(f'static void walk_{t}({t}*s,int out)'+'{')
+    if t=='VkBufferMemoryRequirementsInfo2': print('#ifndef GUEST\ncurrent_buffer=(uint64_t)s->buffer;\n#endif')
+    if t=='VkMappedMemoryRange': print('#ifndef GUEST\nif(range_count>=MAX_RANGES)fail();\nrange_ids[range_count++]=(uint64_t)s->memory;\n#endif')
+    if t in ('VkCommandBufferAllocateInfo','VkDescriptorSetAllocateInfo'):
+        field='commandPool' if t=='VkCommandBufferAllocateInfo' else 'descriptorPool'
+        print(f'#ifndef GUEST\npool_id=(uint64_t)s->{field}; if(pool_id>=LIMIT)fail();\n#endif')
     for x in types[t].findall('member'):
         if vk(x): print(walk(x,t))
     print('}')
