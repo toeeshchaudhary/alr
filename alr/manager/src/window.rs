@@ -621,6 +621,20 @@ fn create_shm_file(size: usize) -> Result<File, String> {
     Ok(f)
 }
 
+/// One host-side wl_shm buffer; kept alive (and reused) while the compositor
+/// owns it, and only written again after `wl_buffer.release`.
+struct ShmSlot {
+    file: File,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+    busy: Arc<AtomicBool>,
+    width: i32,
+    height: i32,
+}
+
+/// Upper bound on pooled buffers held for reuse between frames.
+const MAX_FREE_BUFFERS: usize = 4;
+
 /// Open an xdg-shell toplevel titled `opts.title`, present a rendered frame for
 /// `opts.seconds`, then close. Returns what happened for logs/tests.
 pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
@@ -685,31 +699,73 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut h = opts.height.max(120);
     let mut resize_configured: Option<[i32; 2]> = None;
 
-    // Build a shm file + pool + buffer + rendered frame for the current size.
-    let make_frame = |w: i32, h: i32, ops: &[DrawOp]| -> Result<(File, WlShmPool, WlBuffer), String> {
+    // Build a shm file + pool + buffer for the current size, reusing a released
+    // buffer of the same size when one is sitting in the bounded free list.
+    fn acquire_frame(
+        shm: &WlShm,
+        qh: &QueueHandle<State>,
+        free: &mut Vec<ShmSlot>,
+        w: i32,
+        h: i32,
+        title: &str,
+        ops: &[DrawOp],
+    ) -> Result<ShmSlot, String> {
         let stride = w * 4;
         let size = (stride * h) as usize;
         let mut buf = vec![0u8; size];
-        render_frame(&mut buf, w, h, &opts.title, ops);
+        render_frame(&mut buf, w, h, title, ops);
+        if let Some(idx) = free
+            .iter()
+            .position(|s| s.width == w && s.height == h && !s.busy.load(Ordering::Acquire))
+        {
+            let slot = free.swap_remove(idx);
+            slot.file
+                .write_all_at(&buf, 0)
+                .map_err(|e| format!("write shm: {e}"))?;
+            return Ok(slot);
+        }
         let mut file = create_shm_file(size)?;
         file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
         let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
-        let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, &qh, ());
+        let pool: WlShmPool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+        let busy = Arc::new(AtomicBool::new(false));
         let buffer: WlBuffer = pool.create_buffer(
             0,
             w,
             h,
             stride,
             wayland_client::protocol::wl_shm::Format::Argb8888,
-            &qh,
-            (),
+            qh,
+            busy.clone(),
         );
-        Ok((file, pool, buffer))
-    };
+        Ok(ShmSlot { file, pool, buffer, busy, width: w, height: h })
+    }
+
+    fn recycle(free: &mut Vec<ShmSlot>, slot: ShmSlot, max: usize) {
+        free.push(slot);
+        while free.len() > max {
+            // Prefer dropping a released buffer; fall back to the oldest entry.
+            let idx = free
+                .iter()
+                .position(|s| !s.busy.load(Ordering::Acquire))
+                .unwrap_or(0);
+            let old = free.remove(idx);
+            old.buffer.destroy();
+            old.pool.destroy();
+            drop(old.file);
+        }
+    }
+
+    fn destroy_slot(slot: ShmSlot) {
+        slot.buffer.destroy();
+        slot.pool.destroy();
+        drop(slot.file);
+    }
 
     let mut latest = None;
     let mut modified = None;
-    let (mut file, mut pool, mut wl_buffer) = make_frame(w, h, &opts.draw_ops)?;
+    let mut free: Vec<ShmSlot> = Vec::new();
+    let mut current = Some(acquire_frame(&shm, &qh, &mut free, w, h, &opts.title, &opts.draw_ops)?);
     let mut shown_size: Option<(i32, i32)> = None;
     let mut frames = 0u32;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
@@ -745,21 +801,25 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         }
         if dirty {
             let ops = latest.as_ref().map(|ops| &ops[..]).unwrap_or(&opts.draw_ops);
-            let next = make_frame(w, h, ops)?;
-            wl_buffer.destroy();
-            pool.destroy();
-            (file, pool, wl_buffer) = next;
+            if let Some(old) = current.take() {
+                recycle(&mut free, old, MAX_FREE_BUFFERS);
+            }
+            current = Some(acquire_frame(&shm, &qh, &mut free, w, h, &opts.title, ops)?);
             shown_size = None;
         }
         if state.configured && shown_size != Some((w, h)) {
-            surface.attach(Some(&wl_buffer), 0, 0);
-            surface.damage(0, 0, w, h);
-            surface.commit();
-            frames += 1;
-            shown_size = Some((w, h));
+            if let Some(slot) = current.as_ref() {
+                slot.busy.store(true, Ordering::Release);
+                surface.attach(Some(&slot.buffer), 0, 0);
+                surface.damage(0, 0, w, h);
+                surface.commit();
+                frames += 1;
+                shown_size = Some((w, h));
+            }
         }
-        std::thread::sleep(Duration::from_millis(16));
+        // Send the commit immediately rather than holding the frame for a tick.
         event_queue.flush().map_err(|e| format!("flush: {e}"))?;
+        std::thread::sleep(Duration::from_millis(if stream.is_some() { 4 } else { 16 }));
     }
 
     state.touch(3);
@@ -779,9 +839,12 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
-    wl_buffer.destroy();
-    pool.destroy();
-    drop(file);
+    if let Some(slot) = current.take() {
+        destroy_slot(slot);
+    }
+    for slot in free.drain(..) {
+        destroy_slot(slot);
+    }
     let _ = event_queue.roundtrip(&mut state);
     let _ = event_queue.flush();
 
