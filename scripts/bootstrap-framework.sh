@@ -161,5 +161,30 @@ if [ "$ARM" = true ]; then
   mkdir -p "$HW"
   build_so "$ROOT/alr/platform/bootstrap/mapper_alr.c" "$HW/mapper.alr.so" \
     -mno-outline-atomics -L"$S/system/lib64" -lsync -Wl,-soname,mapper.alr.so
+  if [ "${ALR_BUILD_VULKAN_BRIDGE:-0}" = 1 ]; then
+    VK="$ROOT/alr/bridges/graphics/vk"
+    GEN="$(mktemp -d "$B/vkbuild.XXXXXX")"
+    python3 "$VK/generate.py" "${ALR_VK_XML:-/usr/share/vulkan/registry/vk.xml}" > "$GEN/generated.h"
+    gcc -O2 -fno-strict-aliasing -I"$GEN" "$VK/bridge.c" -lvulkan -o "$GEN/alr-vk-host"
+    "$CC" -shared -fPIC -O2 -fno-stack-protector -fno-strict-aliasing -DGUEST \
+      -I"$GEN" -isystem /usr/include "$VK/bridge.c" "$ROOT/alr/platform/bootstrap/vulkan_alr.c" \
+      -L"$BLIB" -lc -L"$S/system/lib64" -llog -lnativewindow -lsync \
+      -Wl,-soname,vulkan.alrhost.so -o "$GEN/vulkan.alrhost.so"
+    stage_atomic "$GEN/vulkan.alrhost.so" "$HW/vulkan.alrhost.so" AArch64
+    mv "$GEN/alr-vk-host" "$OUT/alr-vk-host"
+    rm -f "$GEN/generated.h" "$GEN/vulkan.alrhost.so"
+    rmdir "$GEN"
+  fi
+  SS="$S/vendor/lib64/libvk_swiftshader.so"
+  if [ -n "${ALR_SWIFTSHADER_LIB:-}" ] && [ ! -f "$SS" ]; then
+    # Keep any existing vendor ICD/config untouched; only supply the missing lib.
+    stage_atomic "$ALR_SWIFTSHADER_LIB" "$SS" AArch64
+  fi
+  if [ -f "$SS" ]; then
+    elf_has_arch "$SS" AArch64 || { echo "Invalid ARM64 SwiftShader library: $SS" >&2; exit 1; }
+    build_so "$ROOT/alr/platform/bootstrap/vulkan_alr.c" "$HW/vulkan.alr.so" \
+      -L"$S/vendor/lib64" -lvk_swiftshader -L"$S/system/lib64" -lnativewindow -lsync \
+      -Wl,-soname,vulkan.alr.so
+  fi
 fi
 echo "bootstrap-framework: helpers ($([ "$ARM" = true ] && echo arm64 || echo x86_64)) in $OUT, property_info written to $S/dev/__properties__/"
