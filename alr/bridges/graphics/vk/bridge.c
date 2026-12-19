@@ -115,8 +115,7 @@ static void drain(void){
     if(pending_size)transfer(pending,pending_size,1);
     pending_size=0;
 }
-static void record(void){
-    if(ncopy||nobj)fail();
+static void enqueue_packet(void){
     header.length=used;
     size_t bytes=sizeof(header)+used;
     if(bytes+pending_size>sizeof(pending))drain();
@@ -129,14 +128,19 @@ static void record(void){
         pending_size+=bytes;
     }
 }
+static void record(void){
+    if(ncopy || nobj)fail();
+    enqueue_packet();
+}
 static void transact(void){
+    // Piggyback the synchronous request on any queued command records.
+    // Status-only operations never need the argument arena returned.
+    header.copy_back=ncopy!=0;
+    enqueue_packet();
     drain();
-    header.length=used;
-    transfer(&header,sizeof(header),1);
-    transfer(arena,used,1);
     transfer(&header,sizeof(header),0);
-    if(header.length!=used)fail();
-    transfer(arena,used,0);
+    if(header.length!=used || header.copy_back!=(ncopy!=0))fail();
+    if(ncopy)transfer(arena,used,0);
     if(header.result<0)return;
     for(size_t i=0;i<nobj;i++){
         Objects o=outputs[i];
