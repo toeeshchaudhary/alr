@@ -104,6 +104,7 @@ def main():
             "fps": round(fps, 2),
             "median_ms": round(percentile(intervals, 50), 3) if intervals else None,
             "p95_ms": round(percentile(intervals, 95), 3) if intervals else None,
+            "p99_ms": round(percentile(intervals, 99), 3) if intervals else None,
             "coalesced_reads": coalesced_reads,
         }))
         return
@@ -118,6 +119,7 @@ def main():
     print("fps:      %.2f" % fps)
     print("median:   %s" % fmt(percentile(intervals, 50)))
     print("p95:      %s" % fmt(percentile(intervals, 95)))
+    print("p99:      %s" % fmt(percentile(intervals, 99)))
 
 
 if __name__ == "__main__":
