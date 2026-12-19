@@ -740,7 +740,13 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
     if final_dir.exists() {
         fs::rename(&final_dir, &old_dir).map_err(|e| format!("move old install: {e}"))?;
     }
-    fs::rename(&tmp_dir, &final_dir).map_err(|e| format!("commit install: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_dir, &final_dir) {
+        if old_dir.exists() {
+            fs::rename(&old_dir, &final_dir)
+                .map_err(|restore| format!("commit failed ({e}); restore {} failed: {restore}", old_dir.display()))?;
+        }
+        return Err(format!("commit install: {e}"));
+    }
     if old_dir.exists() {
         let _ = fs::remove_dir_all(&old_dir);
     }
