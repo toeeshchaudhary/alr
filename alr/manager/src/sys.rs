@@ -167,7 +167,20 @@ unsafe fn write_id_maps_for(
 /// that UID). Different packages get different in-namespace UIDs derived from the package
 /// name, giving per-app identity inside the namespace.
 pub unsafe fn sandbox_setup_uid(app_uid: u32) -> Result<(), String> {
-    let flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID;
+    sandbox_setup_uid_with_network(app_uid, false)
+}
+
+/// Same as `sandbox_setup_uid`, but allows opting into the host network namespace.
+///
+/// When `host_network` is `true` the `CLONE_NEWNET` flag is omitted so the sandboxed
+/// process shares the host network namespace; all other isolation (user, mount, IPC,
+/// UTS and PID namespaces) is kept. Any value other than explicit `true` (i.e. `false`)
+/// retains the isolated network namespace default.
+pub unsafe fn sandbox_setup_uid_with_network(app_uid: u32, host_network: bool) -> Result<(), String> {
+    let mut flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID;
+    if !host_network {
+        flags |= CLONE_NEWNET;
+    }
     let host_uid = getuid();
     let host_gid = getgid();
     if unshare(flags) != 0 {
