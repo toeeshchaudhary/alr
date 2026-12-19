@@ -115,7 +115,9 @@ impl PackageSet {
     }
 
     pub fn launcher_activity(&self) -> Option<Component> {
-        self.base.launcher_activity().cloned()
+        self.all_apks().flat_map(|apk| &apk.components)
+            .find(|c| c.kind == "activity" && c.launcher)
+            .or_else(|| self.base.launcher_activity()).cloned()
     }
 
     /// All APK paths in install order (base first).
