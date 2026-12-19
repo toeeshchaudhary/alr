@@ -496,6 +496,7 @@ public class MiniRuntime {
                         pi.versionCode = 1;
                         pi.versionName = "1.0";
                         pi.applicationInfo = makeAppInfo(pkg, apk);
+                        pi.splitNames = alrSplitNames();
                         reply.writeNoException();
                         reply.writeTypedObject(pi, 0);
                         return true;
