@@ -1077,6 +1077,7 @@ public class MiniRuntime {
         }
         Log.i(TAG, "native surface: handle=" + handle);
         final ImageReader reader = ImageReader.newInstance(FRAME_W, FRAME_H, android.graphics.PixelFormat.RGBA_8888, 4);
+        activeNativeReader = reader;
         final Surface surface = reader.getSurface();
         final android.graphics.Rect frame = new android.graphics.Rect(0, 0, FRAME_W, FRAME_H);
         SurfaceHolder holder = (SurfaceHolder) java.lang.reflect.Proxy.newProxyInstance(
@@ -1092,17 +1093,14 @@ public class MiniRuntime {
         Log.i(TAG, "native surface: delivering surfaceCreated/Changed");
         try { startNativeInput(activity); }
         catch (Exception e) { Log.e(TAG, "input initialization failed", e); }
-        activity.surfaceCreated(holder);
-        activity.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, FRAME_W, FRAME_H);
-        try {
-            java.lang.reflect.Method focus = nac.getMethod("onWindowFocusChanged", boolean.class);
-            focus.invoke(activity, true);
-        } catch (Throwable ignored) {}
-        // Poll frames from the ImageReader (RGBA_8888 -> frame.rgba for Wayland).
-        new Thread(() -> {
-            int count = 0;
-            byte[] out = new byte[FRAME_W * FRAME_H * 4];
-            while (!Thread.currentThread().isInterrupted()) {
+        // Publish immediately on image availability. A dedicated looper keeps
+        // disk I/O out of the activity and acquireLatestImage drops stale frames.
+        android.os.HandlerThread frames = new android.os.HandlerThread("alr-native-frames");
+        frames.start();
+        reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+            int count;
+            final byte[] out = new byte[FRAME_W * FRAME_H * 4];
+            @Override public void onImageAvailable(ImageReader reader) {
                 Image img = null;
                 try {
                     img = reader.acquireLatestImage();
@@ -1141,13 +1139,18 @@ public class MiniRuntime {
                         }
                     }
                 } catch (Throwable t) {
-                    if (count == 0) Log.w(TAG, "native frame poll: " + t);
+                    if (count == 0) Log.w(TAG, "native frame publication: " + t);
                 } finally {
                     if (img != null) try { img.close(); } catch (Throwable ignored) {}
                 }
-                try { Thread.sleep(16); } catch (InterruptedException e) { break; }
             }
-            Log.i(TAG, "native frame polling done frames=" + count);
-        }, "alr-native-frames").start();
+        }, new android.os.Handler(frames.getLooper()));
+        activity.surfaceCreated(holder);
+        activity.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, FRAME_W, FRAME_H);
+        try {
+            java.lang.reflect.Method focus = nac.getMethod("onWindowFocusChanged", boolean.class);
+            focus.invoke(activity, true);
+        } catch (Throwable ignored) {}
+
     }
 }
