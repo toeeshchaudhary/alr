@@ -8,12 +8,16 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.ProviderInfo;
 import android.content.res.Configuration;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.View;
 import java.io.File;
 import java.io.FileDescriptor;
@@ -25,6 +29,17 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 public class MiniRuntime {
+    private static final int FRAME_W = dimension("ALR_FRAME_WIDTH", 800);
+    private static final int FRAME_H = dimension("ALR_FRAME_HEIGHT", 600);
+
+    private static int dimension(String name, int fallback) {
+        try {
+            int value = Integer.parseInt(System.getenv(name));
+            if (value >= 240 && value <= 2048) return value;
+        } catch (NumberFormatException ignored) {}
+        return fallback;
+    }
+
     private static final String TAG = "ALRMini";
 
     static void setField(Object obj, String name, Object value) {
