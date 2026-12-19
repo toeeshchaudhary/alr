@@ -553,6 +553,14 @@ public class MiniRuntime {
 
             Class<?> sm = Class.forName("android.os.ServiceManager");
             Method add = sm.getMethod("addService", String.class, IBinder.class);
+            Method check = sm.getMethod("checkService", String.class);
+            long deadline = android.os.SystemClock.elapsedRealtime() + 15000;
+            while (check.invoke(null, ALLOCATOR) == null) {
+                if (android.os.SystemClock.elapsedRealtime() >= deadline)
+                    throw new IllegalStateException("graphics service registration timed out");
+                Thread.sleep(50);
+            }
+            add.invoke(null, "content", makeContentService());
             add.invoke(null, "activity", activity);
             add.invoke(null, "package", pkgSvc);
             final Object displayInfo = makeDisplayInfo();
