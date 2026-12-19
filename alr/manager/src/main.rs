@@ -3848,7 +3848,7 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--engine interpreter|art] [--isolate] [--window [--seconds N]] [--no-enforce-permissions] [--json]
+       run <package> [--engine interpreter|art|framework] [--activity CLASS] [--sysroot DIR] [--no-window] [--host-network] [--audio] [--isolate] [--window [--seconds N]] [--no-enforce-permissions] [--json]
                                           start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
                                           --isolate uses namespaces/seccomp; --window presents an xdg-shell window)
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
@@ -3999,6 +3999,7 @@ fn main() {
     let mut purge = false;
     let mut isolate = false;
     let mut engine = "interpreter".to_string();
+    let mut framework_options = Vec::new();
     let mut run_window = false;
     let mut enforce_perms = true;
     let mut window_seconds = 2.0f32;
@@ -4014,12 +4015,25 @@ fn main() {
                 i += 1;
                 engine = args.get(i).cloned().unwrap_or_default();
             }
-            "--window" => run_window = true,
+            "--activity" | "--sysroot" if command == "run" => {
+                if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                    eprintln!("alr: {} requires a value", args[i]);
+                    std::process::exit(1);
+                }
+                framework_options.extend_from_slice(&args[i..=i + 1]);
+                i += 1;
+            }
+            "--no-window" | "--host-network" | "--audio" if command == "run" => framework_options.push(args[i].clone()),
+            "--window" => {
+                run_window = true;
+                framework_options.push(args[i].clone());
+            }
             "--enforce-permissions" => enforce_perms = true,
             "--no-enforce-permissions" => enforce_perms = false,
             "--seconds" => {
                 i += 1;
                 window_seconds = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+                framework_options.extend(["--seconds".into(), args.get(i).cloned().unwrap_or_default()]);
             }
             "--splits" => {}
             "-n" => {
@@ -4043,6 +4057,10 @@ fn main() {
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
         "run" | "__worker" => match positional.first() {
+            Some(p) if command == "run" && engine == "framework" =>
+                run_installed_framework(p, &framework_options, json, enforce_perms),
+            Some(_) if framework_options.iter().any(|v| matches!(v.as_str(), "--activity" | "--sysroot" | "--no-window" | "--host-network" | "--audio")) =>
+                Err("--activity, --sysroot, --host-network, --audio and --no-window require --engine framework".into()),
             Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds, enforce_perms),
             None => Err("usage: alr run <package>".into()),
         },
