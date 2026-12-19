@@ -508,13 +508,11 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
     let mut candidates = Vec::new();
     for abi in host_abi_preference(host_arch) {
         if let Some(libs) = by_abi.get(abi) {
-            let complete = libs.iter().all(|name| {
-                let found = std::iter::once(&base)
-                    .chain(splits.iter())
-                    .flat_map(|a| a.libs.iter())
-                    .find(|l| l.abi == abi && &l.name == name);
-                matches!(found, Some(l) if l.elf.as_ref().map(|e| e.abi == *abi).unwrap_or(false))
-            });
+            let complete = std::iter::once(&base)
+                .chain(splits.iter())
+                .flat_map(|apk| &apk.libs)
+                .filter(|lib| lib.abi == abi)
+                .all(|lib| lib.elf.as_ref().is_some_and(|elf| elf.abi == abi));
             let host_native = native_abis.contains(&abi);
             let (route, available) = if host_native {
                 ("native".to_string(), true)
@@ -540,15 +538,7 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
     }
     let selected = candidates
         .iter()
-        .find(|c| c.complete && c.translation_available)
-        .or_else(|| {
-            // DEX-only package: no native code at all
-            if by_abi.is_empty() {
-                None
-            } else {
-                None
-            }
-        });
+        .find(|c| c.complete && c.translation_available);
 
     let abis: Vec<String> = by_abi.keys().cloned().collect();
     Ok(PackageSet {
