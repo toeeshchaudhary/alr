@@ -592,6 +592,10 @@ fn create_shm_file(size: usize) -> Result<File, String> {
 /// Open an xdg-shell toplevel titled `opts.title`, present a rendered frame for
 /// `opts.seconds`, then close. Returns what happened for logs/tests.
 pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
+    present(opts, None, None)
+}
+
+pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>) -> Result<WindowReport, String> {
     let t0 = Instant::now();
     let conn = Connection::connect_to_env().map_err(|e| {
         format!("Wayland connect failed ({e}); is WAYLAND_DISPLAY set and a compositor running?")
@@ -617,6 +621,12 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         state.compositor = Some(compositor);
         state.shm = Some(shm);
         state.wm_base = Some(wm_base);
+        if let Some(path) = stream {
+            state.image_size = (opts.width, opts.height);
+            state.surface_size = state.image_size;
+            state.input = Some(File::options().append(true).open(path.with_file_name("input.events"))
+                .map_err(|e| format!("open input stream: {e}"))?);
+        }
         state.seat = globals.bind::<WlSeat, _, _>(&qh, 1..=7, ()).ok();
         state
     };
@@ -644,11 +654,11 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
     let mut resize_configured: Option<[i32; 2]> = None;
 
     // Build a shm file + pool + buffer + rendered frame for the current size.
-    let make_frame = |w: i32, h: i32, title: &str| -> Result<(File, WlShmPool, WlBuffer), String> {
+    let make_frame = |w: i32, h: i32, ops: &[DrawOp]| -> Result<(File, WlShmPool, WlBuffer), String> {
         let stride = w * 4;
         let size = (stride * h) as usize;
         let mut buf = vec![0u8; size];
-        render_frame(&mut buf, w, h, title, &opts.draw_ops);
+        render_frame(&mut buf, w, h, &opts.title, ops);
         let mut file = create_shm_file(size)?;
         file.write_all(&buf).map_err(|e| format!("write shm: {e}"))?;
         let fd: OwnedFd = file.try_clone().map_err(|e| format!("dup shm fd: {e}"))?.into();
@@ -665,26 +675,49 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         Ok((file, pool, buffer))
     };
 
-    let (mut file, mut pool, mut wl_buffer) = make_frame(w, h, &opts.title)?;
+    let mut latest = None;
+    let mut modified = None;
+    let (mut file, mut pool, mut wl_buffer) = make_frame(w, h, &opts.draw_ops)?;
     let mut shown_size: Option<(i32, i32)> = None;
     let mut frames = 0u32;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
     while Instant::now() < deadline && !state.close_requested {
-        event_queue
-            .dispatch_pending(&mut state)
-            .map_err(|e| format!("dispatch: {e}"))?;
-        if let Some((nw, nh)) = state.pending_size.take() {
-            if (nw, nh) != (w, h) {
-                wl_buffer.destroy();
-                pool.destroy();
-                w = nw.max(160);
-                h = nh.max(120);
-                let new = make_frame(w, h, &opts.title)?;
-                file = new.0;
-                pool = new.1;
-                wl_buffer = new.2;
-                resize_configured = Some([w, h]);
+        if let Some(done) = guest_done {
+            if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) { break; }
+        }
+        // Read compositor events as well as dispatching already queued ones.
+        event_queue.roundtrip(&mut state).map_err(|e| format!("dispatch: {e}"))?;
+        let mut dirty = false;
+        if let Some(path) = stream {
+            if let Ok(mut source) = File::open(path) {
+                use std::io::Read;
+                let stamp = source.metadata().and_then(|m| m.modified()).ok();
+                if stamp.is_none() || stamp != modified {
+                    let mut rgba = vec![0; (opts.width * opts.height * 4) as usize];
+                    if source.read_exact(&mut rgba).is_ok() {
+                        latest = Some([DrawOp::Image { width: opts.width, height: opts.height, rgba }]);
+                        modified = stamp;
+                        dirty = true;
+                    }
+                }
             }
+        }
+        if let Some((nw, nh)) = state.pending_size.take() {
+            let size = (nw.max(160), nh.max(120));
+            if size != (w, h) {
+                (w, h) = size;
+                state.surface_size = size;
+                resize_configured = Some([w, h]);
+                dirty = true;
+            }
+        }
+        if dirty {
+            let ops = latest.as_ref().map(|ops| &ops[..]).unwrap_or(&opts.draw_ops);
+            let next = make_frame(w, h, ops)?;
+            wl_buffer.destroy();
+            pool.destroy();
+            (file, pool, wl_buffer) = next;
+            shown_size = None;
         }
         if state.configured && shown_size != Some((w, h)) {
             surface.attach(Some(&wl_buffer), 0, 0);
@@ -697,8 +730,20 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         event_queue.flush().map_err(|e| format!("flush: {e}"))?;
     }
 
+    state.touch(3);
+    state.release_keys();
     let configured = state.configured;
+    let keyboard_bound = state.keyboard.is_some();
     let stride = w * 4;
+    // Release input devices before tearing down the surface so the compositor
+    // never sees them outlive the xdg toplevel.
+    if let Some(k) = state.keyboard.take() {
+        if k.version() >= 3 { k.release(); }
+    }
+    if let Some(p) = state.pointer.take() {
+        if p.version() >= 3 { p.release(); }
+    }
+    state.input = None;
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
@@ -723,7 +768,7 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
         shm: state.shm.is_some(),
         xdg_wm_base: state.wm_base.is_some(),
         seat: state.seat.is_some(),
-        keyboard_bound: state.keyboard.is_some(),
+        keyboard_bound,
         keys_received: state.keys_received,
         last_key: state.last_key,
         resize_configured,
