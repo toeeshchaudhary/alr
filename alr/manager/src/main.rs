@@ -910,14 +910,22 @@ fn check_permissions_enforced(rec: &AppRecord) -> Result<(), String> {
 
 fn cmd_uninstall(package: &str, purge: bool) -> Result<(), String> {
     let root = alr_root();
-    let rec = load_record(&root, package)?;
+    let _package_lock = package_lock(&root, package)?;
     let dir = app_dir(&root, package);
+    if purge && !dir.join("app.json").exists() && dir.join("retained-signers.json").is_file() {
+        fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        println!("purged retained data for {package}");
+        return Ok(());
+    }
+    let rec = load_record(&root, package)?;
     let desktop = applications_dir().join(format!("{package}.desktop"));
     let _ = fs::remove_file(&desktop);
     if purge {
         fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
     } else {
         // PRD §5: uninstall removes launch entries and package code; data stays until --purge.
+        fs::write(dir.join("retained-signers.json"), serde_json::to_vec(&rec.signer_cert_sha256)
+            .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(dir.join("apks"));
         let _ = fs::remove_file(dir.join("app.json"));
         let _ = fs::remove_dir_all(dir.join("cache"));
