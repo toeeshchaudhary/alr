@@ -166,27 +166,66 @@ static uint32_t next_type(void **p){return *(uint32_t*)*p;}
 static void chain(void**,int);
 static void drop_next(void **p,int out){ *p=(void*)((VkBaseInStructure*)*p)->pNext; chain(p,out); }
 #else
-static struct {uint64_t value; unsigned kind;} tokens[LIMIT];
-static size_t last;
+// Pool-owned handles form intrusive lists. Vulkan implicitly frees descriptor
+// sets on a pool reset and both types of children on pool destruction.
+typedef struct Token {
+    uint64_t value;
+    unsigned kind,first,parent,next,prev;
+} Token;
+static Token tokens[LIMIT];
+static unsigned last,free_head,pool_id;
+static unsigned retiring[MAX_RANGES],retire_count,retire_kind;
 static const char *current;
 static int tracing;
 static void checked(void){
     if(used!=limit)fail();
 }
+static void recycle(unsigned id){
+    Token *t=tokens+id;
+    if(!id || !t->kind)return;
+    while(t->first)recycle(t->first);
+    if(t->prev)tokens[t->prev].next=t->next;
+    else if(t->parent)tokens[t->parent].first=t->next;
+    if(t->next)tokens[t->next].prev=t->prev;
+    *t=(Token){.next=free_head};
+    free_head=id;
+}
+static unsigned allocate_token(void){
+    if(free_head){
+        unsigned id=free_head;
+        free_head=tokens[id].next;
+        return id;
+    }
+    if(last+1>=LIMIT){
+        fprintf(stderr,"alr-vk: handle limit reached in %s\n",current);
+        fail();
+    }
+    return ++last;
+}
 static void encode_outputs(void){
     if(header.result<0)return;
+    for(unsigned k=0;k<retire_count;k++)recycle(retiring[k]);
     for(size_t i=0;i<nobj;i++){
         Objects o=outputs[i];
         for(size_t j=0;j<o.count;j++){
             uint64_t value=o.p[j];
             if(!value)continue;
-            size_t id=1;
-            // Queue and physical-device queries may return an existing handle.
-            if(o.dispatch)while(id<=last && (tokens[id].value!=value || tokens[id].kind!=o.kind))id++;
-            else id=last+1;
-            if(id>=LIMIT)fail();
-            if(id>last)last=id;
-            tokens[id]=(__typeof__(tokens[0])){value,o.kind};
+            unsigned id=0;
+            // Only repeated device/queue queries can return existing objects.
+            if(o.dispatch && !pool_id && strncmp(current,"vkCreate",8)){
+                for(unsigned n=1;n<=last;n++)
+                    if(tokens[n].kind==o.kind && tokens[n].value==value){id=n;break;}
+            }
+            if(!id){
+                id=allocate_token();
+                tokens[id]=(Token){.value=value,.kind=o.kind,.parent=pool_id};
+                if(pool_id){
+                    unsigned first=tokens[pool_id].first;
+                    tokens[id].next=first;
+                    if(first)tokens[first].prev=id;
+                    tokens[pool_id].first=id;
+                }
+            }
             o.p[j]=id;
         }
     }
