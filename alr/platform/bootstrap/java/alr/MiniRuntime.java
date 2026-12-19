@@ -1057,6 +1057,10 @@ public class MiniRuntime {
         Log.i(TAG, "native input queue ready");
     }
 
+    // ImageReader native callbacks hold only a weak reference. Keep the
+    // consumer alive for this single-activity runtime process.
+    private static volatile ImageReader activeNativeReader;
+
     static void startNativeSurface(android.app.NativeActivity activity) throws Exception {
         // Wait until NativeActivity has stored its native handle (loadNativeCode done).
         long handle = 0;
