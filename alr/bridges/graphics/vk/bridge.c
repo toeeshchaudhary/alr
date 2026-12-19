@@ -325,6 +325,30 @@ void *vk_icdGetInstanceProcAddr(void *instance,const char *name){
     return 0;
 }
 #else
+// Optional, aggregated host timings. The gap between requests includes
+// guest computation and transport time, not just idle CPU time.
+#define NOPS (sizeof(entries)/sizeof(entries[0]))
+static uint64_t costs[NOPS], calls[NOPS];
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+static void report(uint64_t elapsed) {
+    uint64_t total=0,count=0;
+    for(size_t i=1;i<NOPS;i++) { total+=costs[i]; count+=calls[i]; }
+    fprintf(stderr,"alr-vk: %.1f ms, %lu calls, %.1f ms in handlers, %u token slots",elapsed/1e6,count,total/1e6,last);
+    for(unsigned k=0;k<6;k++) {
+        size_t top=0;
+        for(size_t i=1;i<NOPS;i++) if(costs[i]>costs[top])top=i;
+        if(!top)break;
+        fprintf(stderr," %s=%lu/%.2fms",entries[top].name,calls[top],costs[top]/1e6);
+        costs[top]=0;
+    }
+    fputc('\n',stderr);
+    memset(costs,0,sizeof(costs));
+    memset(calls,0,sizeof(calls));
+}
 int main(int argc,char **argv){
     if(argc!=2)return 2;
     prctl(PR_SET_PDEATHSIG,SIGTERM);
