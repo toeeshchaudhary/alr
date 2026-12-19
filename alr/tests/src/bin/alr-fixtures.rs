@@ -484,7 +484,8 @@ fn build_arsc(pkg: &str, app_label: &str) -> Vec<u8> {
     let mut type_chunk = Vec::new();
     type_chunk.extend_from_slice(&u16v(0x0201));
     type_chunk.extend_from_slice(&u16v(header_size as u16));
-    type_chunk.extend_from_slice(&u32v(entries_start + 8));
+    // Both ResTable_entry and its Res_value occupy eight bytes.
+    type_chunk.extend_from_slice(&u32v(entries_start + 16));
     type_chunk.push(0x01); // id = string
     type_chunk.push(0x00); // flags
     type_chunk.extend_from_slice(&u16v(0));
