@@ -114,4 +114,48 @@ build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-so
 build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so
 build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$OUT/libselinux_shim.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/selinux_shim.map"
+ensure_opensl_headers() { # dir
+  local dir="$1" name sha tmp got
+  mkdir -p "$dir"
+  while IFS=: read -r name sha; do
+    [ -n "$name" ] || continue
+    if [ -f "$dir/$name" ]; then
+      got="$(sha256sum "$dir/$name" | awk '{print $1}')"
+      [ "$got" = "$sha" ] && continue
+    fi
+    tmp="$(mktemp "$dir/$name.tmp.XXXXXX")"
+    if ! curl -fsSL "https://android.googlesource.com/platform/frameworks/wilhelm/+/$TAG/include/SLES/$name?format=TEXT" \
+        | base64 -d > "$tmp"; then
+      echo "bootstrap-framework: failed to fetch OpenSL header: $name" >&2
+      rm -f "$tmp"
+      return 1
+    fi
+    got="$(sha256sum "$tmp" | awk '{print $1}')"
+    if [ "$got" != "$sha" ]; then
+      echo "bootstrap-framework: OpenSL header $name sha256 mismatch: $got" >&2
+      rm -f "$tmp"
+      return 1
+    fi
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$dir/$name"
+  done <<'EOF'
+OpenSLES.h:580dca493bdf75a0541ed18b7d05b9e087e1bf95fe5e8d52695584670de03e20
+OpenSLES_Platform.h:993bd76a087fd99e12205b9872c19567b0a17098f124ff71800bb1a3e5fef28a
+EOF
+}
+
+if [ "$ARM" = true ]; then
+  OPENSL_INC=""
+  if [ -n "${ALR_OPENSL_HEADERS:-}" ]; then
+    OPENSL_INC="$ALR_OPENSL_HEADERS"
+  elif [ "${ALR_BUILD_OPENSL:-0}" = 1 ]; then
+    OSINC="$B/opensl"
+    ensure_opensl_headers "$OSINC"
+    OPENSL_INC="$OSINC"
+  fi
+  if [ -n "$OPENSL_INC" ]; then
+    build_so "$ROOT/alr/platform/bootstrap/opensl_alr.c" "$OUT/libOpenSLES.so" \
+      -I"$OPENSL_INC" -Wl,-soname,libOpenSLES.so
+  fi
+fi
 echo "bootstrap-framework: helpers ($([ "$ARM" = true ] && echo arm64 || echo x86_64)) in $OUT, property_info written to $S/dev/__properties__/"
