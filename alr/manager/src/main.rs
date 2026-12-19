@@ -3344,6 +3344,10 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
 /// `android.util.Log.i`; capture the logd socket to prove the JNI path executed.
 fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
+    framework_probe_locked(sysroot, json, false, false)
+}
+
+fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio: bool) -> Result<(), String> {
     if !sysroot.join("dev/__properties__/property_info").is_file()
         || !sysroot.join("data/classpath.env").is_file()
     {
@@ -3422,7 +3426,8 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
         lines
     });
 
-    let extra: [(&str, &str); 4] = [
+    let extra = [
+        ("ALR_HOST_NETWORK", if host_network { "1" } else { "0" }),
         ("ALR_FRAMEWORK", "1"),
         ("ALR_FRAMEWORK_BINDER", "1"),
         ("ALR_FRAMEWORK_DAEMONS", "1"),
