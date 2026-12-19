@@ -3020,41 +3020,60 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
                 i += 1;
                 activity_override = rest.get(i).cloned();
             }
+            "--audio" => audio = true,
+            "--host-network" if installed.is_some() => host_network = true,
+            "--host-network" => return Err("--host-network requires an installed package".into()),
             "--window" => window_flag = Some(true),
             "--no-window" => window_flag = Some(false),
             "--seconds" => {
                 i += 1;
-                window_seconds = rest.get(i).and_then(|s| s.parse().ok()).unwrap_or(4.0);
+                window_seconds = rest.get(i).and_then(|s| s.parse::<f32>().ok())
+                    .filter(|n| n.is_finite() && *n > 0.0 && *n < u32::MAX as f32)
+                    .ok_or("--seconds requires a positive duration")?;
             }
             "--sysroot" => {
                 i += 1;
             }
             other if other.starts_with("--") => {}
-            other => {
-                if apk_path.is_none() {
-                    apk_path = Some(other.to_string());
-                }
-            }
+            other => apk_paths.push(PathBuf::from(other)),
         }
         i += 1;
     }
     let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
     // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
     let open_window = window_flag.unwrap_or(wayland_available);
-    let apk = apk_path.ok_or("usage: alr framework activity [--sysroot <dir>] <apk> [--activity <class>] [--window|--no-window] [--seconds N]")?;
-    let apk_path = fs::canonicalize(&apk).unwrap_or_else(|_| PathBuf::from(&apk));
-    let info = alr_apk::analyze_apk(&apk_path)?;
-    let pkg = info.package.clone();
+    let size = std::env::var("ALR_FRAME_SIZE").unwrap_or_else(|_| "800x600".into());
+    let (fw, fh) = size.split_once('x')
+        .and_then(|(w,h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
+        .filter(|(w,h)| (320..=2048).contains(w) && (240..=2048).contains(h))
+        .ok_or("ALR_FRAME_SIZE must be WIDTHxHEIGHT between 320x240 and 2048x2048")?;
+    std::env::set_var("ALR_FRAME_WIDTH", fw.to_string());
+    std::env::set_var("ALR_FRAME_HEIGHT", fh.to_string());
+    let set = analyze_package(&apk_paths, &host_arch())?;
+    if !set.splits.is_empty() && (set.base.signature.signer_cert_sha256().is_empty()
+        || set.all_apks().any(|part| !part.signature.verified)) {
+        return Err("framework split launch requires verified APKs with a common signer".into());
+    }
+    if let Some(rec) = installed {
+        if set.package != rec.package || set.version_code != rec.version_code
+            || !set.base.signature.verified
+            || set.base.signature.signer_cert_sha256() != rec.signer_cert_sha256
+            || set.splits.len() != rec.splits.len()
+            || set.splits.iter().any(|s| !rec.splits.contains(s.split.as_ref().unwrap()))
+        {
+            return Err("installed APK set no longer matches its registry record".into());
+        }
+    }
+    let apk = &set.base.path;
+    let pkg = set.package.clone();
     let activity = match activity_override {
         Some(a) => a,
-        None => info
+        None => set
             .launcher_activity()
             .map(|c| c.name.clone())
             .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?,
     };
-    let activity_meta = info
-        .components
-        .iter()
+    let activity_meta = set.all_apks().flat_map(|apk| &apk.components)
         .find(|c| c.kind == "activity" && c.name == activity)
         .map(|c| c.meta_data.clone())
         .unwrap_or_default();
@@ -3082,21 +3101,41 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
-    fs::copy(&apk_path, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
+    // The APK, frame and input stream are shared by all launches in this sysroot.
+    // Serialize staging through presentation, including the initial frame cleanup.
+    let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
+    let names: Vec<_> = set.splits.iter().map(|s| s.split.as_deref().unwrap()).collect();
+    std::env::set_var("ALR_SPLIT_NAMES", names.join(","));
+    for entry in fs::read_dir(&fwdir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n|
+            n.strip_prefix("split-").and_then(|n| n.strip_suffix(".apk"))
+                .is_some_and(|n| n.parse::<usize>().is_ok())) {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+    }
+    for (index, split) in set.splits.iter().enumerate() {
+        fs::copy(&split.path, fwdir.join(format!("split-{index}.apk")))
+            .map_err(|e| format!("stage split {}: {e}", split.path))?;
+    }
+    fs::copy(apk, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
     // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
     let abi = if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" };
     let libdir = sysroot.join("data/alr-app").join(&pkg).join("lib");
     let _ = fs::remove_dir_all(&libdir);
     fs::create_dir_all(&libdir).map_err(|e| format!("mkdir {}: {e}", libdir.display()))?;
-    if let Ok(zip) = alr_apk::zip::Zip::open(&apk_path) {
-        let prefix = format!("lib/{abi}/");
+    let prefix = format!("lib/{abi}/");
+    for part in set.all_apks() {
+        let zip = alr_apk::zip::Zip::open(Path::new(&part.path))?;
         for e in &zip.entries {
-            if e.name.starts_with(&prefix) && e.name.ends_with(".so") {
-                if let Some(fname) = e.name.rsplit('/').next() {
-                    if let Ok(bytes) = zip.read(&e.name) {
-                        let _ = fs::write(libdir.join(fname), bytes);
-                    }
+            if let Some(name) = e.name.strip_prefix(&prefix) {
+                if !name.ends_with(".so") || name.contains('/') { continue; }
+                let dest = libdir.join(name);
+                let bytes = zip.read(&e.name)?;
+                if dest.exists() && fs::read(&dest).map_err(|e| e.to_string())? != bytes {
+                    return Err(format!("conflicting native library {name} in {}", part.path));
                 }
+                fs::write(dest, bytes).map_err(|e| format!("extract {name}: {e}"))?;
             }
         }
     }
