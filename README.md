@@ -71,12 +71,42 @@ Omit `--activity` for the manifest launcher. Omit `ALR_HOST_VULKAN` to return
 to the default renderer. The host helper logs the selected adapter and queue
 submissions. Set `ALR_VK_TRACE=1` to log individual API calls.
 
+For a 1080p test, set `ALR_FRAME_SIZE=1920x1080` and check the app's own
+render scale. Torch Client uses `"renderScalePhysical": 100` in options.json
+for 100%. Verify that its log reports a 1920×1080 scene at scale 1.
+Wayland can display that frame in a smaller window. To float ALR windows
+on Hyprland with Lua configuration, add this rule to hyprland.lua.
+
+```lua
+hl.window_rule({
+    name = "alr-floating",
+    match = { initial_class = "^alr$" },
+    float = true,
+    center = true,
+    size = "1600 900",
+})
+```
+
 The generated bridge supports a subset of core Vulkan through 1.3. It translates
 Android presentation into offscreen images and reads frames back for Wayland.
-Mapped memory uses mirrored buffers and explicit invalidation for GPU readback.
+The host shares each mapped allocation with the guest through a size-sealed
+Linux memfd. On compatible drivers the bridge imports eligible coherent
+buffer allocations using `VK_EXT_external_memory_host`. The GPU and guest
+then use the same pages. Other allocations use a snapshot and copy changed
+spans before application submissions. That fallback needs explicit
+invalidation for GPU readback. Set `ALR_VK_NO_IMPORT=1` to force the fallback
+or `ALR_VK_PROFILE=1` for host timing and allocation logs. Rebuild both
+sides together whenever the bridge changes.
+
+Measure frame publication on a running guest with
+`python3 scripts/alr-frame-rate.py "$HOME/.cache/alr/android16-arm64/sysroot/data/alr-framework" --seconds 10`.
+This counts completed frame files before Wayland presentation. It can include
+identical frames and excludes any subsequent compositor delays.
+
 Device addresses, descriptor update templates, general external memory sharing
 and arbitrary extension chains are unsupported. The current implementation
-serializes calls and limits packets to 32 MiB and handle tokens to 262143 per run.
+serializes calls and limits packets to 32 MiB and handle tokens to 262143 live slots.
+Destroying objects and resetting descriptor pools returns their slots for reuse.
 
 ### Framework storage and optional services
 
