@@ -157,5 +157,9 @@ if [ "$ARM" = true ]; then
     build_so "$ROOT/alr/platform/bootstrap/opensl_alr.c" "$OUT/libOpenSLES.so" \
       -I"$OPENSL_INC" -Wl,-soname,libOpenSLES.so
   fi
+  HW="$S/vendor/lib64/hw"
+  mkdir -p "$HW"
+  build_so "$ROOT/alr/platform/bootstrap/mapper_alr.c" "$HW/mapper.alr.so" \
+    -mno-outline-atomics -L"$S/system/lib64" -lsync -Wl,-soname,mapper.alr.so
 fi
 echo "bootstrap-framework: helpers ($([ "$ARM" = true ] && echo arm64 || echo x86_64)) in $OUT, property_info written to $S/dev/__properties__/"
