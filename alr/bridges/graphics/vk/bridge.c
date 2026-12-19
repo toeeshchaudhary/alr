@@ -275,80 +275,19 @@ static void objects(uint64_t *p,size_t count,unsigned kind,unsigned dispatch,int
         if(p[i]>last||tokens[p[i]].kind!=kind){
             fprintf(stderr,"alr-vk: %s invalid object %lu type %u\n",current,p[i],kind);fail();
         }
+        if(kind==retire_kind){
+            if(retire_count>=MAX_RANGES)fail();
+            retiring[retire_count++]=p[i];
+        }
         p[i]=tokens[p[i]].value;
 #endif
     }
 }
-#ifdef GUEST
-typedef struct Mirror {
-    uint64_t id,offset,size;
-    uint8_t *data,*shadow;
-    struct Mirror *next;
-} Mirror;
-static Mirror *maps,*sending;
-static void move_memory(unsigned op,uint64_t id,size_t offset,void *p,size_t n){
-    drain();
-    struct Header h={.command=op,.length=n,.id=id,.offset=offset};
-    transfer(&h,sizeof(h),1);
-    transfer(p,n,op==WRITE_MAP);
-}
-static int upload(size_t off,const void *p,size_t n){
-    move_memory(WRITE_MAP,sending->id,off,(void*)p,n);
-    return 0;
-}
-static void flush(Mirror*m){
-    sending=m;
-    if(send_dirty(m->data,m->shadow,m->size,upload))fail();
-}
-static void flush_all(void){
-    for(Mirror*m=maps;m;m=m->next)flush(m);
-}
-static void forget(uint64_t id){
-    for(Mirror **link=&maps;*link;link=&(*link)->next){
-        Mirror*m=*link;
-        if(m->id!=id)continue;
-        flush(m); *link=m->next;
-        free(m->data);free(m->shadow);free(m);
-        return;
-    }
-}
-static void download(const VkMappedMemoryRange*r){
-    for(Mirror*m=maps;m;m=m->next)if(m->id==(uint64_t)r->memory){
-        size_t off=r->offset-m->offset;
-        if(off>m->size)fail();
-        size_t n=r->size==VK_WHOLE_SIZE?m->size-off:r->size;
-        if(n>m->size-off)fail();
-        while(n){
-            size_t chunk=n>DIRTY_MAX_RUN?DIRTY_MAX_RUN:n;
-            move_memory(READ_MAP,m->id,off,m->data+off,chunk);
-            memcpy(m->shadow+off,m->data+off,chunk);
-            n-=chunk;off+=chunk;
-        }
-        return;
-    }
-}
-static void *mirror(uint64_t id,size_t offset,size_t size){
-    if(!size||size>(1UL<<31))fail();
-    Mirror*m=calloc(1,sizeof(*m));
-    if(!m)fail();
-    *m=(Mirror){id,offset,size,malloc(size),malloc(size),maps};
-    if(!m->data||!m->shadow)fail();
-    maps=m;
-    VkMappedMemoryRange r={.memory=(VkDeviceMemory)id,.offset=offset,.size=size};
-    download(&r);
-    return m->data;
-}
-#else
-typedef struct {uint8_t *ptr;uint64_t len;} Map;
-static Map mapping[LIMIT];
-static size_t sizes[LIMIT];
-static void save_map(size_t id,size_t off,size_t size,void**ptr){
-    if(off>sizes[id])fail();
-    if(size==VK_WHOLE_SIZE)size=sizes[id]-off;
-    if(size>sizes[id]-off)fail();
-    mapping[id]=(Map){*ptr,size};
-    *ptr=(void*)size;
-}
+#include "mapped.h"
+#ifndef GUEST
+static uint64_t current_buffer;
+#endif
+#ifndef GUEST
 static void gpu(VkPhysicalDeviceProperties *p){
     static int logged;
     if(!logged++)fprintf(stderr,"alr-vk: %s (Vulkan %u.%u)\n",p->deviceName,VK_VERSION_MAJOR(p->apiVersion),VK_VERSION_MINOR(p->apiVersion));
