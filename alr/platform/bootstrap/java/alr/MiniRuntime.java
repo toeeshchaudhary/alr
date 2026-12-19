@@ -641,6 +641,28 @@ public class MiniRuntime {
                 }
             };
             add.invoke(null, "mount", mountSvc);
+            // There are no posted notifications to cancel in the mini runtime.
+            Method notificationName = Class.forName("android.app.INotificationManager$Stub")
+                    .getMethod("getDefaultTransactionName", int.class);
+            add.invoke(null, "notification", new Binder() {
+                { attachInterface(null, "android.app.INotificationManager"); }
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    String name;
+                    try {
+                        name = (String) notificationName.invoke(null, code);
+                    } catch (ReflectiveOperationException e) {
+                        return false;
+                    }
+                    if ("cancelNotificationWithTag".equals(name) || "cancelAllNotifications".equals(name)) {
+                        data.enforceInterface("android.app.INotificationManager");
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    return super.onTransact(code, data, reply, flags);
+                }
+            });
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
                 "input", "input_method", "power", "overlay", "graphicsstats"
