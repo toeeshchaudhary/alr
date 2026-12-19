@@ -326,7 +326,12 @@ public class MiniRuntime {
         Class<?> modeCls = Class.forName("android.view.Display$Mode");
         Constructor<?> mc = modeCls.getDeclaredConstructor(int.class, int.class, int.class, float.class);
         mc.setAccessible(true);
-        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, 60.0f);
+        float refresh = 60.0f;
+        try {
+            String rr = System.getenv("ALR_DISPLAY_REFRESH");
+            if (rr != null && !rr.isEmpty()) refresh = Float.parseFloat(rr);
+        } catch (Throwable ignored) {}
+        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, refresh);
         Class<?> modeArrCls = java.lang.reflect.Array.newInstance(modeCls, 1).getClass();
         Object arr = java.lang.reflect.Array.newInstance(modeCls, 1);
         java.lang.reflect.Array.set(arr, 0, mode);
@@ -414,8 +419,8 @@ public class MiniRuntime {
         } catch (Throwable ignored) {}
         final long exitMsFinal = exitMs;
         new Thread(() -> {
-            File closed = new File("/data/alr-framework/window.closed");
-            boolean interactive = new File("/data/alr-framework/input.events").isFile();
+            File closed = new File("/dev/alr-frames/window.closed");
+            boolean interactive = new File("/dev/alr-frames/input.events").isFile();
             long deadline = android.os.SystemClock.elapsedRealtime() + exitMsFinal;
             while (true) {
                 long left = deadline - android.os.SystemClock.elapsedRealtime();
@@ -880,7 +885,7 @@ public class MiniRuntime {
             raw.put((byte) (px & 0xff));
             raw.put((byte) ((px >>> 24) & 0xff));
         }
-        FileOutputStream rfo = new FileOutputStream("/data/alr-framework/frame.rgba");
+        FileOutputStream rfo = new FileOutputStream("/dev/alr-frames/frame.rgba");
         rfo.write(raw.array());
         rfo.close();
         Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
@@ -899,7 +904,7 @@ public class MiniRuntime {
 
     // Called on the main looper so native completion callbacks return to ART.
     static void startNativeInput(android.app.NativeActivity activity) throws Exception {
-        File path = new File("/data/alr-framework/input.events");
+        File path = new File("/dev/alr-frames/input.events");
         if (!path.isFile()) return;
         Class<?> queueType = android.view.InputQueue.class;
         final android.view.InputQueue queue = (android.view.InputQueue)
@@ -1098,44 +1103,79 @@ public class MiniRuntime {
         android.os.HandlerThread frames = new android.os.HandlerThread("alr-native-frames");
         frames.start();
         reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+            final boolean discard = "discard".equals(System.getenv("ALR_FRAME_SINK"));
+            final boolean trace = System.getenv("ALR_FRAME_TRACE") != null;
+            final boolean statsEnabled = System.getenv("ALR_FRAME_STATS") != null;
+            FileOutputStream traceOut;
             int count;
-            final byte[] out = new byte[FRAME_W * FRAME_H * 4];
+            byte[] out = null;
             @Override public void onImageAvailable(ImageReader reader) {
                 Image img = null;
                 try {
                     img = reader.acquireLatestImage();
                     if (img != null) {
-                        Image.Plane plane = img.getPlanes()[0];
-                        ByteBuffer buf = plane.getBuffer();
-                        int rowStride = plane.getRowStride();
-                        int pixelStride = plane.getPixelStride();
-                        int pos = 0;
-                        if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
-                                && pixelStride == 4) {
-                            int bytes = FRAME_W * 4;
-                            if (rowStride == bytes) buf.get(out);
-                            else for (int y = 0; y < FRAME_H; ++y) {
-                                buf.position(y * rowStride);
-                                buf.get(out, y * bytes, bytes);
+                        if (!discard) {
+                            Image.Plane plane = img.getPlanes()[0];
+                            ByteBuffer buf = plane.getBuffer();
+                            int rowStride = plane.getRowStride();
+                            int pixelStride = plane.getPixelStride();
+                            String path = "/dev/alr-frames/frame.rgba";
+                            int bytesWide = FRAME_W * 4;
+                            if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
+                                    && pixelStride == 4 && rowStride == bytesWide) {
+                                // Contiguous plane: stream the direct buffer to the file
+                                // without copying through a Java array.
+                                ByteBuffer direct = buf.duplicate();
+                                direct.position(0);
+                                direct.limit(bytesWide * FRAME_H);
+                                try (FileOutputStream rfo = new FileOutputStream(path + ".tmp");
+                                     java.nio.channels.FileChannel ch = rfo.getChannel()) {
+                                    while (direct.hasRemaining()) ch.write(direct);
+                                }
+                            } else {
+                                if (out == null) out = new byte[FRAME_W * FRAME_H * 4];
+                                int pos = 0;
+                                if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
+                                        && pixelStride == 4) {
+                                    for (int y = 0; y < FRAME_H; ++y) {
+                                        buf.position(y * rowStride);
+                                        buf.get(out, y * bytesWide, bytesWide);
+                                    }
+                                } else for (int y = 0; y < FRAME_H; y++) {
+                                    int row = (y * img.getHeight() / FRAME_H) * rowStride;
+                                    for (int x = 0; x < FRAME_W; x++) {
+                                        int i = row + (x * img.getWidth() / FRAME_W) * pixelStride;
+                                        out[pos++] = buf.get(i);
+                                        out[pos++] = buf.get(i + 1);
+                                        out[pos++] = buf.get(i + 2);
+                                        out[pos++] = (pixelStride > 3 && i + 3 < buf.limit()) ? buf.get(i + 3) : (byte) 0xff;
+                                    }
+                                }
+                                try (FileOutputStream rfo = new FileOutputStream(path + ".tmp")) {
+                                    rfo.write(out);
+                                }
                             }
-                        } else for (int y = 0; y < FRAME_H; y++) {
-                            int row = (y * img.getHeight() / FRAME_H) * rowStride;
-                            for (int x = 0; x < FRAME_W; x++) {
-                                int i = row + (x * img.getWidth() / FRAME_W) * pixelStride;
-                                out[pos++] = buf.get(i);
-                                out[pos++] = buf.get(i + 1);
-                                out[pos++] = buf.get(i + 2);
-                                out[pos++] = (pixelStride > 3 && i + 3 < buf.limit()) ? buf.get(i + 3) : (byte) 0xff;
-                            }
+                            android.system.Os.rename(path + ".tmp", path);
                         }
-                        String path = "/data/alr-framework/frame.rgba";
-                        try (FileOutputStream rfo = new FileOutputStream(path + ".tmp")) {
-                            rfo.write(out);
+                        if (trace) {
+                            try {
+                                if (traceOut == null)
+                                    traceOut = new FileOutputStream("/dev/alr-frames/frame.trace", false);
+                                long ts = System.nanoTime();
+                                byte[] tb = new byte[8];
+                                for (int k = 0; k < 8; k++) tb[k] = (byte)(ts >>> (56 - 8 * k));
+                                traceOut.write(tb);
+                            } catch (Throwable ignored) {}
                         }
-                        android.system.Os.rename(path + ".tmp", path);
                         ++count;
+                        if (statsEnabled && count % 10 == 0) {
+                            long now = android.os.SystemClock.elapsedRealtime();
+                            try (FileOutputStream stats = new FileOutputStream("/dev/alr-frames/frame.stats")) {
+                                stats.write((count + " " + now + "\n").getBytes("UTF-8"));
+                            } catch (Throwable ignored) {}
+                        }
                         if (count == 1 || count % 30 == 0) {
-                            Log.i(TAG, "rendered frame " + FRAME_W + "x" + FRAME_H + " view=NativeActivity(ImageReader) frames=" + count);
+                            Log.i(TAG, "rendered frame " + FRAME_W + "x" + FRAME_H + " view=NativeActivity(ImageReader) frames=" + count + " t=" + android.os.SystemClock.elapsedRealtime());
                         }
                     }
                 } catch (Throwable t) {

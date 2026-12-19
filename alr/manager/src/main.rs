@@ -3153,19 +3153,30 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         std::env::set_var("ALR_EXIT_SECONDS", format!("{}", (window_seconds as u64 + 14).max(18)));
     }
     // Drop any frame left over from a previous run so a native activity is not misreported.
+    let frame_host_dir = PathBuf::from("/dev/shm/alr-frames");
+    let _ = fs::create_dir_all(&frame_host_dir);
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
-    let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.rgba"));
-    let _ = fs::remove_file(sysroot.join("data/alr-framework/input.events"));
-    let native_window = open_window && activity == "android.app.NativeActivity";
+    let _ = fs::remove_file(frame_host_dir.join("frame.rgba"));
+    let _ = fs::remove_file(frame_host_dir.join("frame.rgba.tmp"));
+    let _ = fs::remove_file(frame_host_dir.join("frame.stats"));
+    let _ = fs::remove_file(frame_host_dir.join("frame.trace"));
+    let _ = fs::remove_file(frame_host_dir.join("window.closed"));
+    let _ = fs::remove_file(frame_host_dir.join("input.events"));
+    let native_activity = activity == "android.app.NativeActivity";
+    if native_activity {
+        // Native activities call onInputQueueCreated only when the runtime
+        // exposes an input stream. Keep the empty stream present headlessly too.
+        fs::write(frame_host_dir.join("input.events"), b"")
+            .map_err(|e| format!("initialize input stream: {e}"))?;
+    }
+    let native_window = open_window && native_activity;
     let mut window_report = None;
     if native_window {
-        let path = sysroot.join("data/alr-framework/frame.rgba");
+        let path = frame_host_dir.join("frame.rgba");
         let close = path.with_file_name("window.closed");
         if let Err(e) = fs::remove_file(&close) {
             if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("reset window state: {e}")); }
         }
-        fs::write(path.with_file_name("input.events"), b"")
-            .map_err(|e| format!("initialize input stream: {e}"))?;
         let (done, finished) = std::sync::mpsc::channel::<()>();
         let title = format!("ALR — {pkg}");
         let presenter = std::thread::spawn(move || {
@@ -3210,7 +3221,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         ));
     }
     let frame_png = sysroot.join("data/alr-framework/frame.png");
-    let frame_rgba = sysroot.join("data/alr-framework/frame.rgba");
+    let frame_rgba = frame_host_dir.join("frame.rgba");
     let frame_png_len = fs::metadata(&frame_png).map(|m| m.len()).unwrap_or(0);
     let rgba_len = fs::metadata(&frame_rgba).map(|m| m.len()).unwrap_or(0);
     let rendered = logs.lines().any(|l| l.contains(&format!("rendered frame {fw}x{fh}")));
@@ -3225,7 +3236,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         ));
     }
     if open_window && !native_window {
-        let raw = sysroot.join("data/alr-framework/frame.rgba");
+        let raw = frame_host_dir.join("frame.rgba");
         let rgba = fs::read(&raw).map_err(|e| format!("read rendered frame: {e}"))?;
         let ops = vec![window::DrawOp::Image { width: fw, height: fh, rgba }];
         match window::show_window(&window::WindowOptions {
