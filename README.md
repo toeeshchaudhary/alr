@@ -98,8 +98,19 @@ invalidation for GPU readback. Set `ALR_VK_NO_IMPORT=1` to force the fallback
 or `ALR_VK_PROFILE=1` for host timing and allocation logs. Rebuild both
 sides together whenever the bridge changes.
 
+Frame exchange uses a host tmpfs directory, `/dev/shm/alr-frames`, bind-mounted
+as `/dev/alr-frames` inside the guest. The manager presents guest frames
+directly as wl_shm buffers when the compositor supports `Xbgr8888`/`Abgr8888`
+and `wp_viewporter`, letting the compositor scale the image with no host pixel
+copy. The previous ARGB8888 shm scaling path remains the fallback; set
+`ALR_WINDOW_DIRECT=0` to force it. Set `ALR_FRAME_SINK=discard` to skip pixel export when measuring the render
+ceiling, `ALR_FRAME_STATS=1` for the small publication counter file, or
+`ALR_FRAME_TRACE=1` for per-frame guest timestamps in `frame.trace`.
+`ALR_DISPLAY_REFRESH` overrides the Android display refresh reported to apps
+(default 60 Hz).
+
 Measure frame publication on a running guest with
-`python3 scripts/alr-frame-rate.py "$HOME/.cache/alr/android16-arm64/sysroot/data/alr-framework" --seconds 10`.
+`python3 scripts/alr-frame-rate.py /dev/shm/alr-frames --seconds 10`.
 This counts completed frame files before Wayland presentation. It can include
 identical frames and excludes any subsequent compositor delays.
 

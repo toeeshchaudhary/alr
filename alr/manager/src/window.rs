@@ -910,7 +910,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     } else {
         None
     };
-    let direct_capable = stream.is_some() && direct_format.is_some() && viewport.is_some();
+    let direct_enabled = std::env::var("ALR_WINDOW_DIRECT").map(|v| v != "0").unwrap_or(true);
+    let direct_capable = direct_enabled && stream.is_some() && direct_format.is_some() && viewport.is_some();
     if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
         eprintln!("alr-window: direct={} format={:?} viewporter={}",
             direct_capable, direct_format, viewport.is_some());
