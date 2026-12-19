@@ -171,14 +171,17 @@ fn translation_backends_enabled() -> Vec<Backend> {
     }
     let mut v = Vec::new();
     let qemu_present = std::env::var("ALR_QEMU_AARCH64")
-        .map(|p| std::path::Path::new(&p).exists())
+        .map(|p| std::path::Path::new(&p).is_file())
         .unwrap_or(false)
+        || std::env::var_os("ALR_ANDROID_SYSROOT_ARM64")
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| std::path::Path::new(&p).join("qemu-aarch64-static").is_file())
         || {
             let home = std::env::var("HOME").unwrap_or_default();
             [
                 format!("{home}/.cache/alr/qemu/qemu-aarch64-static"),
                 format!("{home}/.cache/alr/qemu/usr/bin/qemu-aarch64-static"),
-                format!("{home}/.cache/alr/android16-arm64/qemu-aarch64-static"),
+                format!("{home}/.cache/alr/android16-arm64/sysroot/qemu-aarch64-static"),
             ]
             .iter()
             .any(|p| std::path::Path::new(p).exists())
