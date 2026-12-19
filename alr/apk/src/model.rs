@@ -454,7 +454,15 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
         .position(|i| i.split.is_none())
         .ok_or("no base APK found (every APK declares a split name)")?;
     let base = infos.remove(base_idx);
-    let splits = infos;
+    let mut splits = infos;
+    for split in &splits {
+        let name = split.split.as_deref().ok_or("multiple base APKs in package")?;
+        if name.split('.').any(str::is_empty)
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+            return Err(format!("invalid split name: {name}"));
+        }
+    }
+    splits.sort_by(|a, b| a.split.cmp(&b.split));
 
     let mut warnings = Vec::new();
     for s in &splits {
@@ -479,15 +487,9 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
             ));
         }
     }
-    {
-        let mut seen: Vec<&str> = Vec::new();
-        for s in &splits {
-            if let Some(name) = &s.split {
-                if seen.contains(&name.as_str()) {
-                    return Err(format!("duplicate split name: {name}"));
-                }
-                seen.push(name);
-            }
+    for pair in splits.windows(2) {
+        if pair[0].split == pair[1].split {
+            return Err(format!("duplicate split name: {}", pair[0].split.as_deref().unwrap()));
         }
     }
 
