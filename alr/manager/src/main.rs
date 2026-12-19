@@ -3209,41 +3209,29 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             activity, launched, failed
         ));
     }
-    let frame = sysroot.join("data/alr-framework/frame.png");
-    let frame_len = fs::metadata(&frame).map(|m| m.len()).unwrap_or(0);
-    let rendered = logs.lines().any(|l| l.contains("rendered frame 800x600"));
+    let frame_png = sysroot.join("data/alr-framework/frame.png");
+    let frame_rgba = sysroot.join("data/alr-framework/frame.rgba");
+    let frame_png_len = fs::metadata(&frame_png).map(|m| m.len()).unwrap_or(0);
+    let rgba_len = fs::metadata(&frame_rgba).map(|m| m.len()).unwrap_or(0);
+    let rendered = logs.lines().any(|l| l.contains(&format!("rendered frame {fw}x{fh}")));
+    let frame_ok = rendered && rgba_len == (fw * fh * 4) as u64;
+    let frame_display = if frame_png_len > 0 { frame_png.display().to_string() } else { frame_rgba.display().to_string() };
     // Java activities must render an offscreen DecorView frame; NativeActivity may hand off
-    // to its native loop (which can render via GL/EGL later) without drawing a Java view tree.
-    let require_frame = activity != "android.app.NativeActivity";
-    if require_frame && !(rendered && frame_len > 0) {
+    // to its native loop without drawing a Java view tree.
+    if !frame_ok && activity != "android.app.NativeActivity" {
         return Err(format!(
-            "activity {} reached performCreate but no offscreen frame was rendered (rendered={}, frame={} bytes)",
-            activity, rendered, frame_len
+            "activity {} reached performCreate but no frame was rendered (rendered={}, rgba={} bytes, png={} bytes)",
+            activity, rendered, rgba_len, frame_png_len
         ));
     }
-    let mut window_report: Option<window::WindowReport> = None;
-    if open_window {
+    if open_window && !native_window {
         let raw = sysroot.join("data/alr-framework/frame.rgba");
-        let ops = match fs::read(&raw) {
-            Ok(rgba) if rgba.len() == 800 * 600 * 4 => {
-                vec![window::DrawOp::Image { width: 800, height: 600, rgba }]
-            }
-            _ => {
-                // Native activity without a Java frame: show a status poster (general fallback).
-                vec![
-                    window::DrawOp::Fill(0xff15171c),
-                    window::DrawOp::Rect(0, 0, 800, 56, 0xff24272f),
-                    window::DrawOp::Text(format!("ALR · {pkg}"), 32, 78, 0xfff2f4f8),
-                    window::DrawOp::Text(activity.clone(), 32, 140, 0xffc9ced6),
-                    window::DrawOp::Text("native activity - see logd for output".into(), 32, 200, 0xff9aa3af),
-                    window::DrawOp::Text("GPU/EGL bridge next".into(), 32, 250, 0xff9aa3af),
-                ]
-            }
-        };
+        let rgba = fs::read(&raw).map_err(|e| format!("read rendered frame: {e}"))?;
+        let ops = vec![window::DrawOp::Image { width: fw, height: fh, rgba }];
         match window::show_window(&window::WindowOptions {
             title: format!("ALR — {pkg}"),
-            width: 800,
-            height: 600,
+            width: fw,
+            height: fh,
             seconds: window_seconds,
             draw_ops: ops,
         }) {
@@ -3252,7 +3240,6 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             Err(e) => eprintln!("alr: wayland window unavailable ({e}); continuing headless"),
         }
     }
-    let frame_ok = rendered && frame_len > 0;
     if json {
         let mut v = serde_json::json!({
             "mode": "framework-activity",
@@ -3260,16 +3247,22 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             "package": pkg,
             "activity": activity,
             "apk": apk,
+            "splits": names,
+            "host_network": host_network,
+            "audio_requested": audio,
             "perform_create": true,
             "frame_rendered": frame_ok,
             "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
             "exit": "ok",
         });
         if frame_ok {
-            v["frame_png"] = serde_json::json!(frame.display().to_string());
-            v["frame_bytes"] = serde_json::json!(frame_len);
-            v["frame_width"] = serde_json::json!(800);
-            v["frame_height"] = serde_json::json!(600);
+            if frame_png_len > 0 {
+                v["frame_png"] = serde_json::json!(frame_png.display().to_string());
+            }
+            v["frame_rgba"] = serde_json::json!(frame_rgba.display().to_string());
+            v["frame_bytes"] = serde_json::json!(rgba_len);
+            v["frame_width"] = serde_json::json!(fw);
+            v["frame_height"] = serde_json::json!(fh);
         }
         if let Some(rep) = &window_report {
             v["window"] = serde_json::to_value(rep).unwrap_or(serde_json::Value::Null);
@@ -3278,9 +3271,9 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     } else {
         println!("activity launched: {pkg}/{activity} (real ActivityThread + framework.jar, performCreate reached)");
         if frame_ok {
-            println!("rendered frame: {} (800x600 ARGB DecorView -> PNG, {} bytes)", frame.display(), frame_len);
+            println!("rendered frame: {} ({fw}x{fh} ARGB -> {} bytes)", frame_display, rgba_len);
         } else {
-            println!("no Java DecorView frame rendered (native/game activity)");
+            println!("no frame rendered (native/game activity starting)");
         }
         if let Some(rep) = &window_report {
             println!("wayland window: {} ({}x{} stride {}) configured={} frames_committed={} in {} ms",
