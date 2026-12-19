@@ -73,16 +73,41 @@ else
 fi
 mkdir -p "$OUT" "$BLIB"
 ln -sf "$S/apex/com.android.runtime/lib64/bionic/libc.so" "$BLIB/libc.so"
+elf_has_arch() { # file expected-readelf-arch
+  [ -f "$1" ] && readelf -h "$1" 2>/dev/null | grep -q "$2"
+}
+stage_atomic() { # src dest expected-arch
+  local src="$1" dest="$2" arch="$3" tmp
+  tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+  if ! cp -f "$src" "$tmp" || ! elf_has_arch "$tmp" "$arch"; then
+    echo "bootstrap-framework: invalid or non-$arch ELF: $src" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+EXPECT_ARCH="X86-64"
+[ "$ARM" = true ] && EXPECT_ARCH="AArch64"
 build_so() { # src out extra-ldflags...
   local src="$1" out="$2"; shift 2
-  if [ ! -f "$out" ] || [ "$src" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
+  if ! elf_has_arch "$out" "$EXPECT_ARCH" || [ "$0" -nt "$out" ] || [ "$src" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
+    local tmp
+    tmp="$(mktemp "${out}.tmp.XXXXXX")"
     if [ "$CC" = gcc ]; then
       gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector \
-        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$tmp"
     else
       "$CC" -shared -fPIC -O2 -fno-stack-protector \
-        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$out"
+        -L"$BLIB" -lc -Wl,--allow-shlib-undefined "$src" "$@" -o "$tmp"
     fi
+    if ! elf_has_arch "$tmp" "$EXPECT_ARCH"; then
+      echo "bootstrap-framework: $src built with wrong architecture (want $EXPECT_ARCH)" >&2
+      rm -f "$tmp"
+      return 1
+    fi
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$out"
   fi
 }
 build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
