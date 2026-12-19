@@ -314,15 +314,77 @@ public class MiniRuntime {
             -1L, userHandle, null, null, "mounted");
     }
 
-    public static void main(String[] args) {
+    static final String ALLOCATOR = "android.hardware.graphics.allocator.IAllocator/default";
+
+    // Android 16 ISurfaceComposer queries for the offscreen BufferQueue.
+    static Binder makeSurfaceComposer() {
+        return new Binder() {
+            final String descriptor = "android.gui.ISurfaceComposer";
+            { attachInterface(null, descriptor); }
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws RemoteException {
+                if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                if (code != 8 && code != 10 && code != 65) {
+                    Log.d(TAG, "unsupported composer transaction " + code);
+                    return super.onTransact(code, data, reply, flags);
+                }
+                data.enforceInterface(descriptor);
+                reply.writeNoException();
+                if (code == 8) { // getSupportedFrameTimestamps
+                    reply.writeInt(0);
+                } else if (code == 10) { // getDisplayStats
+                    long period = 1_000_000_000L / 60;
+                    long now = System.nanoTime();
+                    reply.writeInt(1);
+                    reply.writeInt(20);
+                    reply.writeLong(now - now % period + period);
+                    reply.writeLong(period);
+                } else { // getMaxAcquiredBufferCount
+                    reply.writeInt(4);
+                }
+                return true;
+            }
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 1 && "--graphics-service".equals(args[0])) {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Method add = sm.getMethod("addService", String.class, IBinder.class);
+            // Native clients wait for this service even on hosts without a hint HAL.
+            // Let Binder return UNKNOWN_TRANSACTION for unsupported hint operations.
+            Binder hints = new Binder();
+            hints.attachInterface(null, "android.os.IHintManager");
+            add.invoke(null, "performance_hint", hints);
+            add.invoke(null, "SurfaceFlingerAIDL", makeSurfaceComposer());
+            add.invoke(null, ALLOCATOR, makeAllocatorService());
+            Log.i(TAG, "graphics service ready");
+            new java.util.concurrent.CountDownLatch(1).await();
+            return;
+        }
         Log.i(TAG, "MiniRuntime start");
         final String pkg = System.getenv("ALR_APP_PKG");
         final String act = System.getenv("ALR_APP_ACTIVITY");
         final String apk = System.getenv("ALR_APP_APK");
         Log.i(TAG, "pkg=" + pkg + " act=" + act + " apk=" + apk);
+        long exitMs = 6000;
+        try {
+            String es = System.getenv("ALR_EXIT_SECONDS");
+            if (es != null && !es.isEmpty()) exitMs = Long.parseLong(es) * 1000L;
+        } catch (Throwable ignored) {}
+        final long exitMsFinal = exitMs;
         new Thread(() -> {
-            try { Thread.sleep(6000); } catch (InterruptedException e) {}
-            Log.i(TAG, "exit timer fired");
+            File closed = new File("/data/alr-framework/window.closed");
+            boolean interactive = new File("/data/alr-framework/input.events").isFile();
+            long deadline = android.os.SystemClock.elapsedRealtime() + exitMsFinal;
+            while (true) {
+                long left = deadline - android.os.SystemClock.elapsedRealtime();
+                if (left <= 0 || (interactive && closed.exists())) break;
+                try { Thread.sleep(interactive ? Math.min(left, 250L) : left); }
+                catch (InterruptedException e) { break; }
+            }
+            Log.i(TAG, "window closed or exit timer fired");
             System.exit(0);
         }, "alr-exit-timer").start();
         try {
