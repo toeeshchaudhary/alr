@@ -409,6 +409,15 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
         render_poster(buf, w, h, title);
         return;
     }
+    // A full-size image covers every pixel. Convert RGBA to Wayland BGRA
+    // without clearing the surface or performing two divisions per pixel.
+    if let [DrawOp::Image { width, height, rgba }] = ops {
+        if (*width, *height) == (w, h) && rgba.len() == buf.len() {
+            buf.copy_from_slice(rgba);
+            for pixel in buf.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            return;
+        }
+    }
     fill_rect(buf, stride, w, h, 0, 0, w, h, [0, 0, 0, 0xff]);
     for op in ops {
         match op {
