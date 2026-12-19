@@ -744,7 +744,7 @@ pub struct CgroupInfo {
 
 /// Create a per-run cgroup with memory/pids caps. Returns None when no delegated writable
 /// cgroup subtree is available. Caller writes the child's host PID to `cgroup.procs`.
-pub fn cgroup_prepare(name: &str) -> Option<CgroupInfo> {
+pub fn cgroup_prepare(name: &str, memory_mib: u64) -> Option<CgroupInfo> {
     for root in cgroup_candidates() {
         if !root.is_dir() {
             continue;
@@ -754,7 +754,7 @@ pub fn cgroup_prepare(name: &str) -> Option<CgroupInfo> {
         if std::fs::create_dir_all(&dir).is_err() {
             continue;
         }
-        let memory_max = 1024u64 * 1024 * 1024; // 1 GiB
+        let memory_max = memory_mib * 1024 * 1024;
         let pids_max = 512u64;
         let _ = std::fs::write(dir.join("memory.max"), format!("{memory_max}\n"));
         let _ = std::fs::write(dir.join("pids.max"), format!("{pids_max}\n"));

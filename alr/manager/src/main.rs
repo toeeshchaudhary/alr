@@ -1585,7 +1585,7 @@ fn spawn_isolated_worker(package: &str, json: bool, engine: &str) -> Result<(), 
 
     // Best-effort cgroup v2 caps (memory 1 GiB, pids 512) when the user has a delegated
     // cgroup subtree.
-    let cgroup = sys::cgroup_prepare(package);
+    let cgroup = sys::cgroup_prepare(package, 1024);
 
     // The worker must be PID 1 of its own PID namespace. unshare(CLONE_NEWPID) only
     // affects the *next* forked child, so the unshared process is a small `/bin/sh`
@@ -2608,7 +2608,12 @@ pub(crate) fn run_dalvik_uid(
     }
     let uid = uid_override.unwrap_or_else(|| sys::app_uid_for(key));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let cgroup = sys::cgroup_prepare(key);
+    let memory_mib = if key == "framework-probe" {
+        std::env::var("ALR_MEMORY_MIB").unwrap_or_else(|_| "1024".into())
+            .parse::<u64>().ok().filter(|m| (256..=8192).contains(m))
+            .ok_or("ALR_MEMORY_MIB must be between 256 and 8192")?
+    } else { 1024 };
+    let cgroup = sys::cgroup_prepare(key, memory_mib);
     let mut c = std::process::Command::new(&exe);
     c.arg("__sysroot-init")
         .arg(sysroot)
