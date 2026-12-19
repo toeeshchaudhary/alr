@@ -885,6 +885,15 @@ static u32 format_bpp(u32 ahwb_format) {
 extern void* malloc(usize);
 extern void free(void*);
 
+// The HAL's own command buffers only signal acquisition or copy an image
+// to a GPU-written readback buffer. They never consume guest CPU uploads.
+#ifdef GUEST
+extern int alr_internal_submit(void*, u32, const void*, u64);
+#define internal_submit alr_internal_submit
+#else
+#define internal_submit ((i32 (*)(void*, u32, const VkSubmitInfo*, VkFence))g_real_vkQueueSubmit)
+#endif
+
 // Every binary semaphore supplied to present must be consumed exactly once.
 static i32 submit_present(void* device, void* queue, VkCommandBuffer cb,
                           u32 count, const u64* semaphores) {
@@ -901,7 +910,7 @@ static i32 submit_present(void* device, void* queue, VkCommandBuffer cb,
     info.pCommandBuffers = &cb;
     i32 rc = ((i32 (*)(void*, u32, const VkFence*))g_real_vkResetFences)(device, 1, &g_fence);
     if (rc == VK_SUCCESS)
-        rc = ((i32 (*)(void*, u32, const VkSubmitInfo*, VkFence))g_real_vkQueueSubmit)(
+        rc = internal_submit(
             queue, 1, &info, g_fence);
     if (stages != local) free(stages);
     if (rc != VK_SUCCESS) return rc;
@@ -1192,7 +1201,7 @@ static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFen
     sinfo.pCommandBuffers = &cb;
     sinfo.signalSemaphoreCount = semaphore ? 1 : 0;
     sinfo.pSignalSemaphores = &semaphore;
-    i32 rc = ((i32 (*)(void*, u32, const VkSubmitInfo*, VkFence))g_real_vkQueueSubmit)(
+    i32 rc = internal_submit(
         g_queue0 ? g_queue0 : NULLPTR, 1, &sinfo, vkFence);
     if (rc != VK_SUCCESS) { log_str("[alr-vk] acquire submit rc="); log_int(rc); log_str("\n"); }
     unlock();
