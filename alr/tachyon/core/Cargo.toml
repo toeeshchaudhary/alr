@@ -1,0 +1,13 @@
+[package]
+name = "tachyon-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tachyon-a64 = { path = "../a64" }
+tachyon-sys = { path = "../sys" }
+
+[dev-dependencies]
+tachyon-difftest = { path = "../difftest" }
+
+[workspace]
