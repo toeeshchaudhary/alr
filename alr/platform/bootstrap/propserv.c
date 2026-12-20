@@ -106,6 +106,8 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.opengles.version", "196610");
     addz("ro.cpuvulkan.version", "4206592");
     addz("ro.hardware.gralloc", "ranchu");
+    // PropServ recreates the property area on every framework launch.
+    addz("debug.choreographer.vsync", "false");
     load_props("/system/build.prop");
     load_props("/vendor/build.prop");
     addz("sys.boot_completed", "1");

@@ -67,6 +67,9 @@ int JNI_OnLoad(JavaVM_* vm, void* reserved) {
     addz("ro.opengles.version", "196610");
     addz("ro.cpuvulkan.version", "4206592");
     addz("ro.hardware.gralloc", "ranchu");
+    // MiniRuntime has no SurfaceFlinger display event connection.
+    // Let Choreographer schedule callbacks on the Looper timer instead.
+    addz("debug.choreographer.vsync", "false");
     // everything from the image's build.prop files
     load_props("/system/build.prop");
     load_props("/vendor/build.prop");

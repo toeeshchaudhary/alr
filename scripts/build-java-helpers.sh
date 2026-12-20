@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile the ALR Java framework helper (MiniRuntime) to DEX/JAR using javac + d8/r8.
+# Package runtime helpers only. Google test doubles belong to the standalone probe.
 # Tools are cached under ~/.cache/alr/tools (r8.jar from Google Maven, android.jar from
 # the API 36 platform SDK zip). Output: $ALR_BOOTSTRAP_CACHE/miniruntime.jar.
 set -euo pipefail
@@ -14,16 +14,22 @@ if [ ! -f "$T/android36.jar" ]; then
   curl -fsSL -o "$T/platform-36.zip" "https://dl.google.com/android/repository/platform-36_r02.zip"
   unzip -p "$T/platform-36.zip" android-36/android.jar > "$T/android36.jar"
 fi
-SRC="$ROOT/alr/platform/bootstrap/java/alr/MiniRuntime.java"
+SRC_DIR="$ROOT/alr/platform/bootstrap/java"
 OUT="$B/miniruntime.jar"
-if [ -f "$OUT" ] && [ "$OUT" -nt "$SRC" ]; then
+mapfile -d '' -t SOURCES < <(find "$SRC_DIR/alr" -name '*.java' -print0 | sort -z)
+STAMP="$(sha256sum "$0" "${SOURCES[@]}" | sha256sum)"
+if [[ -f "$OUT" && -f "$OUT.inputs" && "$(<"$OUT.inputs")" == "$STAMP" ]]; then
   exit 0
 fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/classes"
-javac --release 17 -cp "$T/android36.jar" -d "$WORK/classes" "$SRC"
+javac --release 17 -cp "$T/android36.jar" -d "$WORK/classes" "${SOURCES[@]}"
+# D8 consumes archives; packing first keeps the command line bounded as the
+# provider grows.
+jar --create --file "$WORK/classes.jar" -C "$WORK/classes" .
 java -cp "$T/r8.jar" com.android.tools.r8.D8 --min-api 36 --output "$WORK/miniruntime.jar" \
-  "$WORK"/classes/alr/*.class >/dev/null
+  "$WORK/classes.jar" >/dev/null
 mv "$WORK/miniruntime.jar" "$OUT"
+printf '%s\n' "$STAMP" > "$OUT.inputs"
 echo "build-java-helpers: wrote $OUT"

@@ -91,7 +91,7 @@ EXPECT_ARCH="X86-64"
 [ "$ARM" = true ] && EXPECT_ARCH="AArch64"
 build_so() { # src out extra-ldflags...
   local src="$1" out="$2"; shift 2
-  if ! elf_has_arch "$out" "$EXPECT_ARCH" || [ "$0" -nt "$out" ] || [ "$src" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
+  if ! elf_has_arch "$out" "$EXPECT_ARCH" || [ "$0" -nt "$out" ] || [ "$src" -nt "$out" ] || [ "${src%.c}.map" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
     local tmp
     tmp="$(mktemp "${out}.tmp.XXXXXX")"
     if [ "$CC" = gcc ]; then
@@ -110,6 +110,8 @@ build_so() { # src out extra-ldflags...
     mv -f "$tmp" "$out"
   fi
 }
+build_so "$ROOT/alr/platform/bootstrap/priority.c" "$OUT/libalr_priority.so" \
+  -Wl,--version-script="$ROOT/alr/platform/bootstrap/priority.map"
 build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
 build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so
 build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$OUT/libselinux_shim.so" \

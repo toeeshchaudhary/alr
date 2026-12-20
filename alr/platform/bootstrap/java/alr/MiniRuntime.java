@@ -29,6 +29,17 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 public class MiniRuntime {
+    private static final float DISPLAY_REFRESH = displayRefresh();
+    private static float displayRefresh() {
+        String value = System.getenv("ALR_DISPLAY_REFRESH");
+        if (value != null) {
+            try {
+                float hz = Float.parseFloat(value);
+                if (hz >= 1 && hz <= 1000) return hz;
+            } catch (NumberFormatException ignored) {}
+        }
+        return 60.0f;
+    }
     private static final int FRAME_W = dimension("ALR_FRAME_WIDTH", 800);
     private static final int FRAME_H = dimension("ALR_FRAME_HEIGHT", 600);
 
@@ -41,6 +52,22 @@ public class MiniRuntime {
     }
 
     private static final String TAG = "ALRMini";
+
+    // The GMS-compatible provider is staged as a real APK. Package metadata
+    // and signing information come from PackageManager.getPackageArchiveInfo;
+    // The manager sets a per-launch path after authentication.
+    static final String GMS_PACKAGE = "com.google.android.gms";
+    static final String GMS_DIR = System.getenv("ALR_MICROG_DIR");
+    static final String MICROG_APK = GMS_DIR + "/microg.apk";
+    static final java.util.concurrent.CountDownLatch HOST_BOUND = new java.util.concurrent.CountDownLatch(1);
+    static final int GMS_UID = 10001; // dedicated service uid
+    static final String FRAMEWORK_PACKAGE = "android";
+    static final int FRAMEWORK_UID = 1000;
+    static final int HOSTED_UID = 0;
+
+    static boolean microgStaged() {
+        return GMS_DIR != null && GMS_DIR.startsWith("/data/alr-framework/gms-");
+    }
 
     static void setField(Object obj, String name, Object value) {
         Class<?> c = obj.getClass();
@@ -207,6 +234,8 @@ public class MiniRuntime {
         return c.getConstructor().newInstance();
     }
 
+    private static volatile Bundle hostedMetadata;
+
     static ApplicationInfo makeAppInfo(String pkg, String apk) {
         ApplicationInfo appInfo = new ApplicationInfo();
         appInfo.packageName = pkg;
@@ -229,7 +258,13 @@ public class MiniRuntime {
         appInfo.flags = 4; // FLAG_HAS_CODE
         setField(appInfo, "versionCode", 1);
         setField(appInfo, "versionName", "1.0");
-        if (pkg.equals(System.getenv("ALR_APP_PKG"))) applySplits(appInfo);
+        if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
+            Bundle metadata = hostedMetadata;
+            if (metadata != null) appInfo.metaData = new Bundle(metadata);
+            applySplits(appInfo);
+            appInfo.className = System.getenv("ALR_APPLICATION_CLASS");
+            appInfo.appComponentFactory = System.getenv("ALR_COMPONENT_FACTORY");
+        }
         new File(appInfo.dataDir).mkdirs();
         return appInfo;
     }
@@ -249,6 +284,172 @@ public class MiniRuntime {
         setField(appInfo, "splitNames", names);
         setField(appInfo, "splitSourceDirs", dirs);
         setField(appInfo, "splitPublicSourceDirs", dirs);
+    }
+
+    // Resolve the PackageManager and parsed microg archive lazily once a
+    // context exists. Only successful resolutions are cached: early boot with
+    // no context must retry rather than remember null and hide the staged APK.
+    private static volatile android.content.pm.PackageManager archivePackageManager;
+    private static volatile PackageInfo microgPackageInfo;
+
+    static android.content.pm.PackageManager packageManagerForArchive() {
+        android.content.pm.PackageManager pm = archivePackageManager;
+        if (pm != null) return pm;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) return null;
+            android.content.Context context = null;
+            try {
+                Object app = at.getMethod("currentApplication").invoke(null);
+                if (app instanceof android.content.Context) context = (android.content.Context) app;
+            } catch (Throwable ignored) {}
+            if (context == null) {
+                try {
+                    Object system = at.getMethod("getSystemContext").invoke(thread);
+                    if (system instanceof android.content.Context) {
+                        context = (android.content.Context) system;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (context == null) return null;
+            pm = context.getPackageManager();
+            if (pm != null) archivePackageManager = pm;
+            return pm;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Resolve GMS metadata and signatures from the staged microg.apk archive. */
+    static PackageInfo gmsPackageInfo() {
+        if (!microgStaged()) return null;
+        PackageInfo cached = microgPackageInfo;
+        if (cached != null) return cached;
+        synchronized (MiniRuntime.class) {
+            cached = microgPackageInfo;
+            if (cached != null) return cached;
+            android.content.pm.PackageManager pm = packageManagerForArchive();
+            if (pm == null) return null;
+            try {
+                int flags = android.content.pm.PackageManager.GET_SERVICES
+                        | android.content.pm.PackageManager.GET_META_DATA
+                        | android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                        | android.content.pm.PackageManager.GET_SIGNATURES;
+                PackageInfo parsed = pm.getPackageArchiveInfo(MICROG_APK, flags);
+                if (parsed == null) return null;
+                if (!GMS_PACKAGE.equals(parsed.packageName)) return null;
+                ApplicationInfo appInfo = parsed.applicationInfo;
+                if (appInfo == null) return null;
+                appInfo.uid = GMS_UID;
+                appInfo.flags |= ApplicationInfo.FLAG_INSTALLED;
+                appInfo.sourceDir = appInfo.publicSourceDir = MICROG_APK;
+                appInfo.dataDir = GMS_DIR + "/data";
+                appInfo.nativeLibraryDir = GMS_DIR + "/lib";
+                setField(appInfo,"credentialProtectedDataDir",appInfo.dataDir);
+                setField(appInfo,"deviceProtectedDataDir",appInfo.dataDir);
+                if (parsed.services != null) for (android.content.pm.ServiceInfo service : parsed.services)
+                    service.applicationInfo = appInfo;
+                microgPackageInfo = parsed;
+                return parsed;
+            } catch (Throwable t) {
+                Log.w(TAG, "microG archive metadata unavailable: " + t);
+                return null;
+            }
+        }
+    }
+
+    /** Framework package ("android"), which always exists on Android. */
+    static ApplicationInfo makeFrameworkAppInfo() {
+        ApplicationInfo appInfo = new ApplicationInfo();
+        appInfo.packageName = FRAMEWORK_PACKAGE;
+        appInfo.processName = FRAMEWORK_PACKAGE;
+        appInfo.sourceDir = "/system/framework/framework-res.apk";
+        appInfo.publicSourceDir = appInfo.sourceDir;
+        appInfo.dataDir = "/data";
+        appInfo.nativeLibraryDir = "/system/lib64";
+        setField(appInfo, "credentialProtectedDataDir", appInfo.dataDir);
+        setField(appInfo, "deviceProtectedDataDir", appInfo.dataDir);
+        appInfo.className = null;
+        appInfo.uid = FRAMEWORK_UID;
+        appInfo.targetSdkVersion = 36;
+        appInfo.minSdkVersion = 24;
+        appInfo.compileSdkVersion = 36;
+        appInfo.enabled = true;
+        appInfo.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_HAS_CODE;
+        setField(appInfo, "versionCode", 36);
+        setField(appInfo, "versionName", "16");
+        return appInfo;
+    }
+
+    static PackageInfo makeFrameworkPackageInfo() {
+        PackageInfo pi = new PackageInfo();
+        pi.packageName = FRAMEWORK_PACKAGE;
+        pi.versionCode = 36;
+        pi.versionName = "16";
+        pi.applicationInfo = makeFrameworkAppInfo();
+        pi.firstInstallTime = 0;
+        pi.lastUpdateTime = 0;
+        return pi;
+    }
+
+    /** Resolve only packages the runtime actually hosts; unknown names are absent. */
+    static PackageInfo packageInfoFor(String requested, String pkg, String apk) {
+        if (requested == null) return null;
+        if (pkg != null && requested.equals(pkg)) return makeHostedPackageInfo(pkg, apk);
+        if (FRAMEWORK_PACKAGE.equals(requested)) return makeFrameworkPackageInfo();
+        if (GMS_PACKAGE.equals(requested)) return gmsPackageInfo();
+        return null;
+    }
+
+    static ApplicationInfo applicationInfoFor(String requested, String pkg, String apk) {
+        if (requested == null) return null;
+        if (pkg != null && requested.equals(pkg)) return makeAppInfo(pkg, apk);
+        if (FRAMEWORK_PACKAGE.equals(requested)) return makeFrameworkAppInfo();
+        if (GMS_PACKAGE.equals(requested)) {
+            PackageInfo info = gmsPackageInfo();
+            return info == null ? null : info.applicationInfo;
+        }
+        return null;
+    }
+
+    static String[] packagesForUid(int uid, String pkg) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        if (uid == HOSTED_UID) {
+            if (pkg != null) names.add(pkg);
+        } else if (uid == GMS_UID) {
+            if (gmsPackageInfo() != null) names.add(GMS_PACKAGE);
+        } else if (uid == FRAMEWORK_UID) {
+            names.add(FRAMEWORK_PACKAGE);
+        }
+        return names.isEmpty() ? null : names.toArray(new String[0]);
+    }
+
+    /** PackageInfo for the hosted app, shared by getPackageInfo and getInstalledPackages. */
+    static PackageInfo makeHostedPackageInfo(String pkg, String apk) {
+        PackageInfo pi = new PackageInfo();
+        pi.packageName = pkg;
+        pi.versionCode = 1;
+        pi.versionName = "1.0";
+        pi.applicationInfo = makeAppInfo(pkg, apk);
+        pi.splitNames = alrSplitNames();
+        return pi;
+    }
+
+    /**
+     * Android 11+ returns ParceledListSlice from the package manager, older
+     * versions return a plain typed list. Target here is API 36, so the slice
+     * is written reflectively and a plain list is only a last resort.
+     */
+    static void writePackageList(Parcel reply, java.util.List<PackageInfo> packages) {
+        try {
+            Class<?> slice = Class.forName("android.content.pm.ParceledListSlice");
+            Object value = slice.getConstructor(java.util.List.class).newInstance(packages);
+            ((android.os.Parcelable) value).writeToParcel(reply, 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "ParceledListSlice unavailable, writing a plain package list", t);
+            reply.writeTypedList(packages);
+        }
     }
 
     // DeviceConfig registers observers even for immutable framework settings.
@@ -326,15 +527,27 @@ public class MiniRuntime {
         Class<?> modeCls = Class.forName("android.view.Display$Mode");
         Constructor<?> mc = modeCls.getDeclaredConstructor(int.class, int.class, int.class, float.class);
         mc.setAccessible(true);
-        float refresh = 60.0f;
-        try {
-            String rr = System.getenv("ALR_DISPLAY_REFRESH");
-            if (rr != null && !rr.isEmpty()) refresh = Float.parseFloat(rr);
-        } catch (Throwable ignored) {}
-        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, refresh);
-        Class<?> modeArrCls = java.lang.reflect.Array.newInstance(modeCls, 1).getClass();
-        Object arr = java.lang.reflect.Array.newInstance(modeCls, 1);
-        java.lang.reflect.Array.set(arr, 0, mode);
+        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, DISPLAY_REFRESH);
+        java.util.List<Object> modes = new java.util.ArrayList<>();
+        modes.add(mode);
+        // Opt-in experiment only: ALR_EXTRA_DISPLAY_MODES=90,120,240 appends
+        // modes (ids 2..) at the same size; unset/invalid/dup keeps one mode.
+        String extra = System.getenv("ALR_EXTRA_DISPLAY_MODES");
+        if (extra != null && !extra.isEmpty()) {
+            java.util.List<Float> seen = new java.util.ArrayList<>();
+            seen.add(DISPLAY_REFRESH);
+            for (String part : extra.split(",")) {
+                if (modes.size() > 16) break;
+                try {
+                    float hz = Float.parseFloat(part.trim());
+                    if (!(hz >= 1 && hz <= 1000) || seen.contains(hz)) continue;
+                    seen.add(hz);
+                    modes.add(mc.newInstance(modes.size() + 1, FRAME_W, FRAME_H, hz));
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        Object arr = java.lang.reflect.Array.newInstance(modeCls, modes.size());
+        for (int i = 0; i < modes.size(); i++) java.lang.reflect.Array.set(arr, i, modes.get(i));
         setField(info, "supportedModes", arr);
         setField(info, "modeId", 1);
         setField(info, "defaultModeId", 1);
@@ -378,7 +591,7 @@ public class MiniRuntime {
                 if (code == 8) { // getSupportedFrameTimestamps
                     reply.writeInt(0);
                 } else if (code == 10) { // getDisplayStats
-                    long period = 1_000_000_000L / 60;
+                    long period = Math.round(1_000_000_000.0 / DISPLAY_REFRESH);
                     long now = System.nanoTime();
                     reply.writeInt(1);
                     reply.writeInt(20);
@@ -405,6 +618,19 @@ public class MiniRuntime {
             add.invoke(null, ALLOCATOR, makeAllocatorService());
             Log.i(TAG, "graphics service ready");
             new java.util.concurrent.CountDownLatch(1).await();
+            return;
+        }
+        if (args.length == 1 && "--microg-service".equals(args[0])) {
+            if (!microgStaged()) throw new IllegalStateException("Missing GmsCore archive");
+            Method check = Class.forName("android.os.ServiceManager").getMethod("checkService",String.class);
+            long deadline = android.os.SystemClock.elapsedRealtime() + 30000;
+            while (check.invoke(null,"activity") == null || check.invoke(null,"package") == null) {
+                if (android.os.SystemClock.elapsedRealtime() >= deadline)
+                    throw new IllegalStateException("Timed out waiting for package and activity services");
+                Thread.sleep(50);
+            }
+            Class.forName("android.app.ActivityThread").getMethod("main",String[].class)
+                    .invoke(null,(Object)new String[0]);
             return;
         }
         Log.i(TAG, "MiniRuntime start");
@@ -438,12 +664,17 @@ public class MiniRuntime {
             final Binder settingsProvider = makeSettingsProvider(apk);
             final Object settingsHolder = makeProviderHolder(settingsProvider);
 
+            final ServiceBinding services = new ServiceBinding();
             final Binder activity = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
                     Log.i(TAG, "activity txn code=" + code);
+                    if (services.activityTransaction(code,data,reply)) return true;
                     if (code == ATTACH) {
+                        final boolean provider = services.providerCaller();
+                        if (!provider && Binder.getCallingPid() != android.os.Process.myPid())
+                            throw new SecurityException("Unexpected application process");
                         data.enforceInterface("android.app.IActivityManager");
                         final IBinder appThread = data.readStrongBinder();
                         final long startSeq = data.readLong();
@@ -451,7 +682,13 @@ public class MiniRuntime {
                         new Thread(() -> {
                             try {
                                 Thread.sleep(200);
-                                bindAndLaunch(appThread, pkg, act, apk);
+                                if (provider) {
+                                    if (!HOST_BOUND.await(15,java.util.concurrent.TimeUnit.SECONDS))
+                                        throw new IllegalStateException("Client application did not bind");
+                                    bindAndLaunch(appThread,GMS_PACKAGE,null,MICROG_APK,services);
+                                } else {
+                                    bindAndLaunch(appThread,pkg,act,apk,null);
+                                }
                             } catch (Throwable t) {
                                 Log.e(TAG, "bindAndLaunch failed", t);
                             }
@@ -486,32 +723,58 @@ public class MiniRuntime {
                 }
             };
 
+            // Resolve the installed-package transaction numbers from the running
+            // framework instead of hardcoding AOSP's ordering, which shifts
+            // between releases. Missing fields leave the old behaviour intact.
+            int installedTxn = -1;
+            int installedAsUserTxn = -1;
+            try {
+                installedTxn = (Integer) getStatic(
+                        Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getInstalledPackages");
+            } catch (Throwable ignored) {}
+            try {
+                installedAsUserTxn = (Integer) getStatic(
+                        Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getInstalledPackagesAsUser");
+            } catch (Throwable ignored) {}
+            final int installedPackagesTxn = installedTxn;
+            final int installedPackagesAsUserTxn = installedAsUserTxn;
+
             final Binder pkgSvc = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
                     Log.i(TAG, "package txn code=" + code);
                     data.enforceInterface("android.content.pm.IPackageManager");
+                    if (services.packageTransaction(code,data,reply)) return true;
                     if (code == 3) {
-                        data.readString();
+                        String requested = data.readString();
                         data.readLong();
                         data.readInt();
-                        PackageInfo pi = new PackageInfo();
-                        pi.packageName = pkg;
-                        pi.versionCode = 1;
-                        pi.versionName = "1.0";
-                        pi.applicationInfo = makeAppInfo(pkg, apk);
-                        pi.splitNames = alrSplitNames();
+                        PackageInfo pi = packageInfoFor(requested, pkg, apk);
                         reply.writeNoException();
                         reply.writeTypedObject(pi, 0);
                         return true;
                     }
                     if (code == 9) {
-                        data.readString();
+                        String requested = data.readString();
                         data.readLong();
                         data.readInt();
+                        ApplicationInfo info = applicationInfoFor(requested, pkg, apk);
                         reply.writeNoException();
-                        reply.writeTypedObject(makeAppInfo(pkg, apk), 0);
+                        reply.writeTypedObject(info, 0);
+                        return true;
+                    }
+                    if ((installedPackagesTxn >= 0 && code == installedPackagesTxn)
+                            || (installedPackagesAsUserTxn >= 0
+                                    && code == installedPackagesAsUserTxn)) {
+                        java.util.List<PackageInfo> packages = new java.util.ArrayList<>();
+                        packages.add(makeHostedPackageInfo(pkg, apk));
+                        PackageInfo gms = gmsPackageInfo();
+                        if (gms != null) packages.add(gms);
+                        reply.writeNoException();
+                        writePackageList(reply, packages);
                         return true;
                     }
                     if (code == 11) {
@@ -540,9 +803,11 @@ public class MiniRuntime {
                         return true;
                     }
                     if (code == 20) {
-                        data.readInt();
+                        int uid = data.readInt();
+                        // The staged GMS archive has its own dedicated service uid.
+                        String[] names = packagesForUid(uid, pkg);
                         reply.writeNoException();
-                        reply.writeStringArray(new String[] { pkg });
+                        reply.writeStringArray(names);
                         return true;
                     }
                     if (code == 105) {
@@ -668,6 +933,37 @@ public class MiniRuntime {
                     return super.onTransact(code, data, reply, flags);
                 }
             });
+            // No tracked operations can become active yet. Accept subscriptions
+            // without retaining remote callbacks. Never approve an operation.
+            Method opName = Class.forName("com.android.internal.app.IAppOpsService$Stub")
+                    .getMethod("getDefaultTransactionName", int.class);
+            add.invoke(null, "appops", new Binder() {
+                { attachInterface(null, "com.android.internal.app.IAppOpsService"); }
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
+                        return super.onTransact(code, data, reply, flags);
+                    data.enforceInterface("com.android.internal.app.IAppOpsService");
+                    String name;
+                    try {
+                        name = (String) opName.invoke(null, code);
+                    } catch (ReflectiveOperationException e) {
+                        return false;
+                    }
+                    if ("startWatchingActive".equals(name) || "stopWatchingActive".equals(name)) {
+                        Log.i(TAG, "appops " + name);
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    if ("isOperationActive".equals(name)) {
+                        reply.writeNoException();
+                        reply.writeBoolean(false);
+                        return true;
+                    }
+                    throw new SecurityException("Unsupported AppOps operation " + name);
+                }
+            });
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
                 "input", "input_method", "power", "overlay", "graphicsstats"
@@ -691,13 +987,25 @@ public class MiniRuntime {
         }
     }
 
-    static void bindAndLaunch(IBinder appThread, String pkg, String act, String apk) throws Exception {
+    static void bindAndLaunch(IBinder appThread, String pkg, String act, String apk, ServiceBinding services) throws Exception {
         Class<?> proxyCls = Class.forName("android.app.IApplicationThread$Stub$Proxy");
         Constructor<?> pc = proxyCls.getDeclaredConstructor(IBinder.class);
         pc.setAccessible(true);
         Object proxy = pc.newInstance(appThread);
 
-        ApplicationInfo appInfo = makeAppInfo(pkg, apk);
+        // Parse only after ActivityThread is attached. Package manager queries
+        // during archive parsing must not recursively parse the same APK.
+        if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
+            android.content.pm.PackageManager pm = packageManagerForArchive();
+            if (pm != null) {
+                PackageInfo parsed = pm.getPackageArchiveInfo(apk,
+                        android.content.pm.PackageManager.GET_META_DATA);
+                if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null)
+                    hostedMetadata = parsed.applicationInfo.metaData;
+            }
+        }
+        ApplicationInfo appInfo = applicationInfoFor(pkg, System.getenv("ALR_APP_PKG"), apk);
+        if (appInfo == null) throw new IllegalStateException("No ApplicationInfo for " + pkg);
         Configuration config = new Configuration();
         config.setToDefaults();
         config.densityDpi = 160;
@@ -717,7 +1025,7 @@ public class MiniRuntime {
             if (m.getName().equals("bindApplication")) { bind = m; break; }
         }
         if (bind == null) throw new RuntimeException("bindApplication method not found");
-        RandomAccessFile shm = new RandomAccessFile("/data/alr-framework/shmem.bin", "rw");
+        RandomAccessFile shm = new RandomAccessFile(services == null ? "/data/alr-framework/shmem.bin" : GMS_DIR + "/shmem.bin", "rw");
         shm.setLength(16384);
         FileDescriptor appMemFd = shm.getFD();
         Object[] bargs = new Object[] {
@@ -729,6 +1037,11 @@ public class MiniRuntime {
         Log.i(TAG, "calling bindApplication params=" + bind.getParameterCount());
         bind.invoke(proxy, bargs);
         Log.i(TAG, "bindApplication sent");
+        if (services != null) {
+            services.attached(proxy,compat,appThread);
+            return;
+        }
+        HOST_BOUND.countDown();
 
         ActivityInfo ai = new ActivityInfo();
         ai.name = act;
@@ -804,17 +1117,22 @@ public class MiniRuntime {
         Field f = atCls.getDeclaredField("mActivities");
         f.setAccessible(true);
         Object map = f.get(at);
+        Object first = null;
         if (map instanceof java.util.Map) {
             for (Object rec : ((java.util.Map<?, ?>) map).values()) {
                 try {
                     Field af = rec.getClass().getDeclaredField("activity");
                     af.setAccessible(true);
                     Object a = af.get(rec);
-                    if (a != null) return a;
+                    if (a == null) continue;
+                    // A launcher Java activity can briefly share the map with the
+                    // real NativeActivity; always prefer the native activity.
+                    if (a instanceof android.app.NativeActivity) return a;
+                    if (first == null) first = a;
                 } catch (Throwable ignored) {}
             }
         }
-        return null;
+        return first;
     }
 
     /** After the Activity has been launched, render it:
@@ -824,40 +1142,49 @@ public class MiniRuntime {
     static void scheduleRender() {
         new Thread(() -> {
             try {
-                Object activity = null;
-                for (int i = 0; i < 100 && activity == null; i++) {
+                Object nativeActivity = null;
+                boolean javaDecorPosted = false;
+                for (int i = 0; i < 100; i++) {
                     Thread.sleep(100);
-                    activity = findActivity();
+                    Object activity = findActivity();
+                    if (activity instanceof android.app.NativeActivity) {
+                        nativeActivity = activity;
+                        break;
+                    }
+                    if (activity != null && !javaDecorPosted) {
+                        // Paint the Java launcher decor as a startup fallback but
+                        // keep polling: the real NativeActivity replaces it.
+                        javaDecorPosted = true;
+                        final Object actObj = activity;
+                        android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+                        handler.post(() -> {
+                            try {
+                                renderJavaDecor((android.app.Activity) actObj);
+                            } catch (Throwable t) {
+                                Log.e(TAG, "render failed", t);
+                            }
+                        });
+                    }
                 }
-                if (activity == null) {
-                    Log.w(TAG, "render: no activity in ActivityThread.mActivities");
+                if (nativeActivity == null) {
+                    if (!javaDecorPosted) {
+                        Log.w(TAG, "render: no activity in ActivityThread.mActivities");
+                    }
                     return;
                 }
-                if (activity instanceof android.app.NativeActivity) {
-                    android.app.NativeActivity nativeActivity = (android.app.NativeActivity) activity;
-                    nativeActivity.runOnUiThread(() -> {
-                        try {
-                            // LaunchActivityItem alone stops at onCreate. Native event
-                            // loops need START and RESUME before they process redraws.
-                            android.app.Instrumentation instrumentation = new android.app.Instrumentation();
-                            instrumentation.callActivityOnStart(nativeActivity);
-                            instrumentation.callActivityOnResume(nativeActivity);
-                            startNativeSurface(nativeActivity);
-                        } catch (Throwable t) {
-                            Log.e(TAG, "native lifecycle failed", t);
-                        }
-                    });
-                } else {
-                    final Object actObj = activity;
-                    android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
-                    handler.post(() -> {
-                        try {
-                            renderJavaDecor((android.app.Activity) actObj);
-                        } catch (Throwable t) {
-                            Log.e(TAG, "render failed", t);
-                        }
-                    });
-                }
+                android.app.NativeActivity nativeActivityObj = (android.app.NativeActivity) nativeActivity;
+                nativeActivityObj.runOnUiThread(() -> {
+                    try {
+                        // LaunchActivityItem alone stops at onCreate. Native event
+                        // loops need START and RESUME before they process redraws.
+                        android.app.Instrumentation instrumentation = new android.app.Instrumentation();
+                        instrumentation.callActivityOnStart(nativeActivityObj);
+                        instrumentation.callActivityOnResume(nativeActivityObj);
+                        startNativeSurface(nativeActivityObj);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "native lifecycle failed", t);
+                    }
+                });
             } catch (Throwable t) {
                 Log.e(TAG, "render setup failed", t);
             }
@@ -935,6 +1262,25 @@ public class MiniRuntime {
             long touchStart = -1;
             boolean cleaned;
             boolean hadFocus;
+            android.os.FileObserver observer;
+            final java.util.concurrent.atomic.AtomicBoolean pending = new java.util.concurrent.atomic.AtomicBoolean();
+            final Runnable wake = () -> {
+                pending.set(false);
+                if (cleaned) return;
+                handler.removeCallbacks(this);
+                run();
+            };
+            void watch() {
+                if (!"1".equals(System.getenv("ALR_INPUT_INOTIFY"))) return;
+                try {
+                    observer = new android.os.FileObserver(path, android.os.FileObserver.MODIFY) {
+                        @Override public void onEvent(int event, String ignored) {
+                            if (pending.compareAndSet(false,true) && !handler.post(wake)) pending.set(false);
+                        }
+                    };
+                    observer.startWatching();
+                } catch (RuntimeException ex) { Log.w(TAG, "using input polling", ex); }
+            }
 
             int meta(int left, int right, int mask) {
                 return down.containsKey(left) || down.containsKey(right) ? mask : 0;
@@ -971,6 +1317,8 @@ public class MiniRuntime {
             void cleanup() {
                 if (cleaned) return;
                 cleaned = true;
+                if (observer != null) observer.stopWatching();
+                handler.removeCallbacks(wake);
                 handler.removeCallbacks(this);
                 releaseHeldKeys();
                 try { input.close(); }
@@ -1002,6 +1350,8 @@ public class MiniRuntime {
                         int a = input.readUnsignedShort();
                         int b = input.readUnsignedShort();
                         long now = android.os.SystemClock.uptimeMillis();
+                        if (System.getenv("ALR_INPUT_TRACE") != null)
+                            Log.i(TAG, "input record kind=" + kind + " action=" + action + " a=" + a + " b=" + b);
                         if (kind == 2) {
                             if (action == android.view.MotionEvent.ACTION_DOWN) touchStart = now;
                             if (touchStart < 0 || action > android.view.MotionEvent.ACTION_CANCEL) continue;
@@ -1055,6 +1405,7 @@ public class MiniRuntime {
         }
 
         InputPump pump = new InputPump();
+        pump.watch();
         if (!handler.post(pump)) {
             pump.cleanup();
             throw new IllegalStateException("failed to schedule input delivery");
@@ -1065,6 +1416,119 @@ public class MiniRuntime {
     // ImageReader native callbacks hold only a weak reference. Keep the
     // consumer alive for this single-activity runtime process.
     private static volatile ImageReader activeNativeReader;
+
+    /**
+     * Feature-gated pool of pre-created temporary frame files
+     * (ALR_FRAME_EXPORT_POOL=1).
+     *
+     * The host contract publishes by observing a rename onto frame.rgba and
+     * opening the new inode. Because the host gives Java no release signal,
+     * each publication must still use a fresh inode. A pool name is only
+     * recreated after its previous file was renamed away, so O_CREAT creates a
+     * new inode and previously published bytes stay untouched. The pool moves
+     * the open/ftruncate for the next frame off the publication thread while
+     * keeping the atomic rename, stride handling and inline fallback intact.
+     */
+    private static final class FrameFilePool {
+        private static final class Slot {
+            final String name;
+            final FileOutputStream out;
+            Slot(String name, FileOutputStream out) { this.name = name; this.out = out; }
+        }
+
+        private final java.util.concurrent.LinkedBlockingQueue<Slot> ready;
+        private final java.util.concurrent.LinkedBlockingQueue<String> spent;
+        private final String[] names;
+        private final int size;
+        private volatile boolean closed;
+
+        FrameFilePool(String path, int size, int slots) {
+            this.size = size;
+            this.names = new String[slots];
+            this.ready = new java.util.concurrent.LinkedBlockingQueue<>(slots);
+            this.spent = new java.util.concurrent.LinkedBlockingQueue<>(slots);
+            for (int i = 0; i < slots; ++i) {
+                names[i] = path + ".pool" + i;
+                spent.offer(names[i]);
+            }
+            Thread refill = new Thread(this::run, "alr-frame-pool");
+            refill.setDaemon(true);
+            refill.start();
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    closed = true;
+                    for (String name : names) {
+                        try { new File(name).delete(); }
+                        catch (Throwable ignored) {}
+                    }
+                }, "alr-frame-pool-cleanup"));
+            } catch (Throwable ignored) {}
+        }
+
+        private void run() {
+            int failures = 0;
+            while (!closed) {
+                String name;
+                try { name = spent.take(); }
+                catch (InterruptedException e) { return; }
+                FileOutputStream out = null;
+                try {
+                    out = new FileOutputStream(name);
+                    android.system.Os.ftruncate(out.getFD(), size);
+                    failures = 0;
+                    ready.put(new Slot(name, out));
+                } catch (InterruptedException e) {
+                    closeQuietly(out);
+                    return;
+                } catch (Throwable t) {
+                    closeQuietly(out);
+                    if (++failures >= 3) {
+                        Log.w(TAG, "frame pool disabled: " + t);
+                        closed = true;
+                        return;
+                    }
+                    if (!spent.offer(name)) { closed = true; return; }
+                    try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+                }
+            }
+        }
+
+        private static void closeQuietly(FileOutputStream out) {
+            if (out != null) try { out.close(); } catch (Throwable ignored) {}
+        }
+
+        /** Write a contiguous frame and atomically publish it. Returns false
+         *  when no slot is ready or the write failed, so the caller can use
+         *  the original inline path for this frame. */
+        boolean publish(ByteBuffer src, String target, int bytes) {
+            int start = src.position();
+            int end = start + bytes;
+            if (bytes <= 0 || src.limit() < end) return false;
+            Slot slot = ready.poll();
+            if (slot == null) return false;
+            try {
+                src.limit(end);
+                java.nio.channels.FileChannel ch = slot.out.getChannel();
+                ch.position(0);
+                while (src.position() < end && src.hasRemaining()) {
+                    if (ch.write(src) <= 0) break;
+                }
+                if (src.position() - start != bytes) {
+                    throw new java.io.IOException("short frame write");
+                }
+                ch.close();
+                android.system.Os.rename(slot.name, target);
+                return true;
+            } catch (Throwable t) {
+                return false;
+            } finally {
+                closeQuietly(slot.out);
+                // Name is reusable only once rename moved it away, or after the
+                // unpublished inode is truncated again by the refill thread.
+                spent.offer(slot.name);
+            }
+        }
+    }
 
     static void startNativeSurface(android.app.NativeActivity activity) throws Exception {
         // Wait until NativeActivity has stored its native handle (loadNativeCode done).
@@ -1103,12 +1567,18 @@ public class MiniRuntime {
         android.os.HandlerThread frames = new android.os.HandlerThread("alr-native-frames");
         frames.start();
         reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            final boolean discard = "discard".equals(System.getenv("ALR_FRAME_SINK"));
+            final String sink = System.getenv("ALR_FRAME_SINK");
+            final boolean discard = "discard".equals(sink) || "no-readback".equals(sink);
             final boolean trace = System.getenv("ALR_FRAME_TRACE") != null;
             final boolean statsEnabled = System.getenv("ALR_FRAME_STATS") != null;
+            final FrameFilePool pool = !discard
+                    && "1".equals(System.getenv("ALR_FRAME_EXPORT_POOL"))
+                    ? new FrameFilePool("/dev/alr-frames/frame.rgba", FRAME_W * FRAME_H * 4, 4)
+                    : null;
             FileOutputStream traceOut;
             int count;
             byte[] out = null;
+            final byte[] traceBuf = new byte[8];
             @Override public void onImageAvailable(ImageReader reader) {
                 Image img = null;
                 try {
@@ -1128,9 +1598,17 @@ public class MiniRuntime {
                                 ByteBuffer direct = buf.duplicate();
                                 direct.position(0);
                                 direct.limit(bytesWide * FRAME_H);
-                                try (FileOutputStream rfo = new FileOutputStream(path + ".tmp");
-                                     java.nio.channels.FileChannel ch = rfo.getChannel()) {
-                                    while (direct.hasRemaining()) ch.write(direct);
+                                boolean published = pool != null
+                                        && pool.publish(direct, path, bytesWide * FRAME_H);
+                                if (!published) {
+                                    ByteBuffer retry = buf.duplicate();
+                                    retry.position(0);
+                                    retry.limit(bytesWide * FRAME_H);
+                                    try (FileOutputStream rfo = new FileOutputStream(path + ".tmp");
+                                         java.nio.channels.FileChannel ch = rfo.getChannel()) {
+                                        while (retry.hasRemaining()) ch.write(retry);
+                                    }
+                                    android.system.Os.rename(path + ".tmp", path);
                                 }
                             } else {
                                 if (out == null) out = new byte[FRAME_W * FRAME_H * 4];
@@ -1154,17 +1632,16 @@ public class MiniRuntime {
                                 try (FileOutputStream rfo = new FileOutputStream(path + ".tmp")) {
                                     rfo.write(out);
                                 }
+                                android.system.Os.rename(path + ".tmp", path);
                             }
-                            android.system.Os.rename(path + ".tmp", path);
                         }
                         if (trace) {
                             try {
                                 if (traceOut == null)
                                     traceOut = new FileOutputStream("/dev/alr-frames/frame.trace", false);
                                 long ts = System.nanoTime();
-                                byte[] tb = new byte[8];
-                                for (int k = 0; k < 8; k++) tb[k] = (byte)(ts >>> (56 - 8 * k));
-                                traceOut.write(tb);
+                                for (int k = 0; k < 8; k++) traceBuf[k] = (byte)(ts >>> (56 - 8 * k));
+                                traceOut.write(traceBuf);
                             } catch (Throwable ignored) {}
                         }
                         ++count;

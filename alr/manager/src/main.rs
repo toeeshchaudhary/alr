@@ -8,6 +8,7 @@ mod bench;
 mod binder_ipc;
 mod gpu;
 mod gpu_bridge;
+mod microg;
 mod dns;
 mod sys;
 mod window;
@@ -2236,8 +2237,10 @@ fn ensure_linker_config(sysroot: &Path) -> Result<(), String> {
 /// the host Linux kernel; no instruction translation is involved.
 fn run_in_sysroot(sysroot: &Path, cmd: &[String]) -> Result<(), String> {
     if let Some(q) = qemu_for_sysroot(sysroot) {
-        let mut wrapped = Vec::with_capacity(cmd.len() + 1);
+        let extra = qemu_extra_args();
+        let mut wrapped = Vec::with_capacity(cmd.len() + 1 + extra.len());
         wrapped.push(q);
+        wrapped.extend(extra);
         wrapped.extend(cmd.iter().cloned());
         return run_in_sysroot_inner(sysroot, &wrapped);
     }
@@ -2334,6 +2337,17 @@ fn qemu_for_sysroot(sysroot: &Path) -> Option<String> {
     None
 }
 
+/// Split `ALR_QEMU_ARGS` into extra translator arguments. The value is
+/// whitespace-separated with no shell quoting; empty tokens are dropped.
+/// Unset or empty means no extra arguments, so the default command is unchanged.
+fn split_qemu_args(raw: &str) -> Vec<String> {
+    raw.split_whitespace().map(str::to_string).collect()
+}
+
+fn qemu_extra_args() -> Vec<String> {
+    split_qemu_args(&std::env::var("ALR_QEMU_ARGS").unwrap_or_default())
+}
+
 /// ARM64 sysroot path for cross-ISA (DBT) runs on an x86-64 host.
 fn arm64_sysroot() -> Option<PathBuf> {
     if let Ok(s) = std::env::var("ALR_ANDROID_SYSROOT_ARM64") {
@@ -2352,8 +2366,10 @@ fn arm64_sysroot() -> Option<PathBuf> {
 /// Like run_in_sysroot but captures the target's stdout/stderr.
 pub(crate) fn run_in_sysroot_output(sysroot: &Path, cmd: &[String]) -> Result<(String, String), String> {
     if let Some(q) = qemu_for_sysroot(sysroot) {
-        let mut wrapped = Vec::with_capacity(cmd.len() + 1);
+        let extra = qemu_extra_args();
+        let mut wrapped = Vec::with_capacity(cmd.len() + 1 + extra.len());
         wrapped.push(q);
+        wrapped.extend(extra);
         wrapped.extend(cmd.iter().cloned());
         return run_in_sysroot_output_inner(sysroot, &wrapped);
     }
@@ -2524,6 +2540,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                 }
             }
         }
+        // Keep runtime and probe JARs private to app_process. APKs supply their own libraries.
     } else {
         std::env::set_var("DEX2OATBOOTCLASSPATH", &boot);
         std::env::set_var(
@@ -2538,6 +2555,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    let qemu_extra = qemu_extra_args();
     let mut daemons: Vec<std::process::Child> = Vec::new();
     let mut run_result: Result<(), String> = Ok(());
     if daemons_flag {
@@ -2546,6 +2564,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             //    /dev/__properties__ and serves /dev/socket/property_service.
             let mut ps = if let Some(q) = qemu {
                 let mut c = std::process::Command::new(q);
+                c.args(&qemu_extra);
                 c.arg("/apex/com.android.art/bin/dalvikvm64");
                 c
             } else {
@@ -2576,6 +2595,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| "/data/alr-framework/libselinux_shim.so".into());
             let mut sm = if let Some(q) = qemu {
                 let mut c = std::process::Command::new(q);
+                c.args(&qemu_extra);
                 c.arg("/system/bin/linker64");
                 c
             } else {
@@ -2594,6 +2614,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             for _ in 0..100 {
                 let mut gp = if let Some(q) = qemu {
                     let mut c = std::process::Command::new(q);
+                    c.args(&qemu_extra);
                     c.arg("/system/bin/linker64");
                     c
                 } else {
@@ -2617,7 +2638,11 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             // Keep Java Binder callbacks on ART's Binder pool. Native app threads
             // can call a local Java Binder without having a JNIEnv.
             if rest.last().map(String::as_str) == Some("alr.MiniRuntime") {
-                let child = std::process::Command::new(&prog)
+                let mut gs = std::process::Command::new(&prog);
+                if qemu == Some(prog.as_str()) {
+                    gs.args(&qemu_extra);
+                }
+                let child = gs
                     .args(&rest)
                     .arg("--graphics-service")
                     .stdin(std::process::Stdio::null())
@@ -2625,9 +2650,22 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                     .spawn()
                     .map_err(|e| format!("spawn graphics service: {e}"))?;
                 daemons.push(child);
+                if std::env::var_os("ALR_MICROG_DIR").is_some() {
+                    let mut provider = std::process::Command::new(&prog);
+                    if qemu == Some(prog.as_str()) { provider.args(&qemu_extra); }
+                    let child = provider.args(&rest).arg("--microg-service")
+                        .env_remove("ALR_PRIVATE_DATA").env_remove("ALR_SPLIT_NAMES")
+                        .stdin(std::process::Stdio::null())
+                        .spawn().map_err(|e| format!("spawn microG: {e}"))?;
+                    std::env::set_var("ALR_MICROG_PID", child.id().to_string());
+                    daemons.push(child);
+                }
             }
             // 3) Target process.
             let mut c = std::process::Command::new(&prog);
+            if qemu == Some(prog.as_str()) {
+                c.args(&qemu_extra);
+            }
             c.args(&rest);
             if let Ok(p) = std::env::var("ALR_TARGET_PRELOAD") {
                 if !p.is_empty() {
@@ -2642,6 +2680,9 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
         })();
     } else {
         let mut c = std::process::Command::new(&prog);
+        if qemu == Some(prog.as_str()) {
+            c.args(&qemu_extra);
+        }
         c.args(&rest);
         run_result = c
             .status()
@@ -3004,6 +3045,64 @@ fn cmd_framework(args: &[String], json: bool) -> Result<(), String> {
     }
 }
 
+// The framework lock serializes a sysroot. Key by its identity so aliases
+// share the lock and independent sysroots never exchange pixels or input.
+fn frame_directory(root: &Path, sysroot: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let id = sysroot.metadata().map_err(|e| format!("sysroot identity: {e}"))?;
+    let uid = unsafe { libc::geteuid() };
+    let dir = root.join(format!("alr-frames-{uid}-{}-{}", id.dev(), id.ino()));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create frame directory: {e}")),
+    }
+    let meta = dir.symlink_metadata().map_err(|e| format!("frame directory: {e}"))?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(format!("unsafe frame directory {}", dir.display()));
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+#[test]
+fn qemu_args_split_on_whitespace_without_shell_quoting() {
+    assert_eq!(split_qemu_args(""), Vec::<String>::new());
+    assert_eq!(split_qemu_args(" \t\n  "), Vec::<String>::new());
+    assert_eq!(split_qemu_args("-cpu max"), vec!["-cpu".to_string(), "max".to_string()]);
+    assert_eq!(
+        split_qemu_args("  -tb-size\t512M \n -d  in_asm "),
+        vec!["-tb-size", "512M", "-d", "in_asm"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    );
+    // No shell quoting: quote characters are literal and stay attached.
+    assert_eq!(
+        split_qemu_args("-cpu 'max'"),
+        vec!["-cpu".to_string(), "'max'".to_string()]
+    );
+}
+
+#[test]
+fn frame_directories_are_private_and_follow_sysroot_identity() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("alr-frame-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    let a = frame_directory(&root, &root).unwrap();
+    let b = frame_directory(&root, &other).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(frame_directory(&root, &root.join(".")).unwrap(), a);
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(frame_directory(&root, &root).is_err());
+    fs::remove_dir(&a).unwrap();
+    symlink(&b, &a).unwrap();
+    assert!(frame_directory(&root, &root).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// `alr framework activity <apk> [--activity <class>]`: boot real ActivityThread via
 /// MiniRuntime and launch the APK's launcher Activity with real framework.jar.
 fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed: Option<&AppRecord>) -> Result<(), String> {
@@ -3073,6 +3172,14 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             .map(|c| c.name.clone())
             .ok_or("no MAIN/LAUNCHER activity in manifest; pass --activity <class>")?,
     };
+    let sink = std::env::var("ALR_FRAME_SINK").unwrap_or_else(|_| "file".into());
+    let benchmark = matches!(sink.as_str(), "discard" | "no-readback");
+    if benchmark && (open_window || activity != "android.app.NativeActivity") {
+        return Err(format!("ALR_FRAME_SINK={sink} requires a headless NativeActivity (--no-window)"));
+    }
+    if sink == "no-readback" && std::env::var("ALR_HOST_VULKAN").as_deref() != Ok("1") {
+        return Err("no-readback requires ALR_HOST_VULKAN=1".into());
+    }
     let activity_meta = set.all_apks().flat_map(|apk| &apk.components)
         .find(|c| c.kind == "activity" && c.name == activity)
         .map(|c| c.meta_data.clone())
@@ -3121,12 +3228,37 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     fs::copy(apk, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
     // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
     let abi = if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" };
+    std::env::remove_var("ALR_MICROG_DIR");
+    std::env::remove_var("ALR_MICROG_PID");
+    if std::env::var("ALR_BEST_EFFORT_PRIORITY").as_deref() == Ok("1")
+        && std::env::var_os("ALR_TARGET_PRELOAD").is_none()
+    {
+        fs::copy(bootstrap_arch_dir(sysroot).join("libalr_priority.so"), fwdir.join("libalr_priority.so"))
+            .map_err(|e| format!("stage priority helper: {e}"))?;
+        std::env::set_var("ALR_TARGET_PRELOAD", "/data/alr-framework/libalr_priority.so");
+    }
+    let provider = microg::stage(&fwdir, &pkg, abi)?;
+    if let Some(stage) = &provider {
+        std::env::set_var("ALR_MICROG_DIR", stage.guest_path());
+    }
+    std::env::remove_var("ALR_MICROG_APK");
+    std::env::remove_var("ALR_MICROG_SHA256");
     let libdir = sysroot.join("data/alr-app").join(&pkg).join("lib");
     let _ = fs::remove_dir_all(&libdir);
     fs::create_dir_all(&libdir).map_err(|e| format!("mkdir {}: {e}", libdir.display()))?;
     let prefix = format!("lib/{abi}/");
     for part in set.all_apks() {
         let zip = alr_apk::zip::Zip::open(Path::new(&part.path))?;
+        if part.path == *apk {
+            let manifest = alr_apk::axml::parse(&zip.read("AndroidManifest.xml")?)?;
+            for (attr, key) in [("name", "ALR_APPLICATION_CLASS"), ("appComponentFactory", "ALR_COMPONENT_FACTORY")] {
+                std::env::remove_var(key);
+                if let Some(name) = manifest.find_child("application").and_then(|a| a.attr_str(attr))
+                    .filter(|v| !v.is_empty() && !v.contains('\0') && !v.starts_with('@')) {
+                    std::env::set_var(key, alr_apk::model::normalize_component_name(&pkg, &name));
+                }
+            }
+        }
         for e in &zip.entries {
             if let Some(name) = e.name.strip_prefix(&prefix) {
                 if !name.ends_with(".so") || name.contains('/') { continue; }
@@ -3153,15 +3285,17 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         std::env::set_var("ALR_EXIT_SECONDS", format!("{}", (window_seconds as u64 + 14).max(18)));
     }
     // Drop any frame left over from a previous run so a native activity is not misreported.
-    let frame_host_dir = PathBuf::from("/dev/shm/alr-frames");
-    let _ = fs::create_dir_all(&frame_host_dir);
+    let frame_host_dir = frame_directory(Path::new("/dev/shm"), sysroot)?;
+    std::env::set_var("ALR_INTERNAL_FRAME_DIR", &frame_host_dir);
+    eprintln!("alr: frame directory {}", frame_host_dir.display());
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
-    let _ = fs::remove_file(frame_host_dir.join("frame.rgba"));
-    let _ = fs::remove_file(frame_host_dir.join("frame.rgba.tmp"));
-    let _ = fs::remove_file(frame_host_dir.join("frame.stats"));
-    let _ = fs::remove_file(frame_host_dir.join("frame.trace"));
-    let _ = fs::remove_file(frame_host_dir.join("window.closed"));
-    let _ = fs::remove_file(frame_host_dir.join("input.events"));
+    for name in ["frame.rgba", "frame.rgba.tmp", "frame.stats", "frame.trace", "window.closed", "input.events"] {
+        if let Err(e) = fs::remove_file(frame_host_dir.join(name)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("reset {name}: {e}"));
+            }
+        }
+    }
     let native_activity = activity == "android.app.NativeActivity";
     if native_activity {
         // Native activities call onInputQueueCreated only when the runtime
@@ -3178,6 +3312,8 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("reset window state: {e}")); }
         }
         let (done, finished) = std::sync::mpsc::channel::<()>();
+        let strict_shutdown = std::env::var_os("ALR_SHUTDOWN_STRICT").is_some();
+        let strict_close = strict_shutdown;
         let title = format!("ALR — {pkg}");
         let presenter = std::thread::spawn(move || {
             // Wait for the first atomic publication, or stop if the guest exits.
@@ -3192,16 +3328,22 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
                 title, width: fw, height: fh, seconds: window_seconds, draw_ops: vec![],
             }, Some(&path), Some(&finished)).map(Some);
             // Also stop the guest if Wayland fails before the first presentation.
-            if let Err(e) = fs::File::create_new(close) {
-                eprintln!("alr: signaling window close: {e}");
+            if let Err(e) = fs::File::create_new(&close) {
+                if !strict_close || e.kind() != std::io::ErrorKind::AlreadyExists {
+                    eprintln!("alr: signaling window close: {e}");
+                }
             }
             result
         });
         let result = framework_probe_locked(sysroot, false, host_network, audio);
+        // Opt-in: an explicit stop makes the presenter's wait loop and present()
+        // take the same ordered exit path as a window close, even after a prior
+        // disconnect has already left the channel in the Disconnected state.
+        if strict_shutdown { let _ = done.send(()); }
         drop(done);
         match presenter.join().map_err(|_| "Wayland presenter panicked")? {
             Ok(report) => window_report = report,
-            Err(e) => eprintln!("alr: Wayland presentation failed: {e}"),
+            Err(e) => return Err(format!("Wayland presentation failed: {e}")),
         }
         result?;
     } else {
@@ -3262,7 +3404,9 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             "host_network": host_network,
             "audio_requested": audio,
             "perform_create": true,
-            "frame_rendered": frame_ok,
+            "frame_rendered": frame_ok || (benchmark && rendered),
+            "frame_sink": sink,
+            "frame_directory": frame_host_dir,
             "log_tail": logs.lines().rev().take(40).collect::<Vec<_>>(),
             "exit": "ok",
         });
@@ -3284,11 +3428,28 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         if frame_ok {
             println!("rendered frame: {} ({fw}x{fh} ARGB -> {} bytes)", frame_display, rgba_len);
         } else {
-            println!("no frame rendered (native/game activity starting)");
+            if benchmark && rendered {
+                println!("headless frames received ({sink}, no pixel export)");
+            } else {
+                println!("no frame rendered (native/game activity starting)");
+            }
         }
         if let Some(rep) = &window_report {
             println!("wayland window: {} ({}x{} stride {}) configured={} frames_committed={} in {} ms",
                 rep.title, rep.width, rep.height, rep.stride, rep.configured, rep.frames_committed, rep.duration_ms);
+            if let Some(shown) = rep.frames_presented {
+                println!("Wayland presented={shown} discarded={} fps={}",
+                    rep.frames_discarded.unwrap_or(0),
+                    rep.presented_fps.map(|v| format!("{v:.2}")).unwrap_or_else(|| "unavailable".into()));
+                if let (Some(p50), Some(p95), Some(p99)) =
+                    (rep.presented_p50_ms, rep.presented_p95_ms, rep.presented_p99_ms) {
+                    println!("Wayland intervals p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms samples={} over20ms={} over33ms={} pending={}",
+                        rep.presented_interval_samples.unwrap_or(0),
+                        rep.presented_hitches_over_20ms.unwrap_or(0),
+                        rep.presented_hitches_over_33ms.unwrap_or(0),
+                        rep.presented_pending_feedback.unwrap_or(0));
+                }
+            }
         }
         Ok(())
     }
@@ -3551,10 +3712,10 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
     let _ = std::thread::sleep(std::time::Duration::from_millis(150));
     let logs = reader.join().unwrap_or_default();
     let _ = fs::remove_file(&sockpath);
+    let _ = fs::write(sysroot.join("data/fw-logs.txt"), logs.join("\n"));
     let (stdout, stderr, iso) = res.map_err(|e| {
         format!("app_process64 probe failed: {e}; logd tail: {}", logs.join(" | "))
     })?;
-    let _ = fs::write(sysroot.join("data/fw-logs.txt"), logs.join("\n"));
     let custom = custom_jar.is_some();
     let probe_lines: Vec<&String> = logs
         .iter()
