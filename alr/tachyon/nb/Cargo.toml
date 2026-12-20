@@ -1,0 +1,14 @@
+[package]
+name = "tachyon-nb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "tachyon"
+crate-type = ["cdylib"]
+
+[dependencies]
+tachyon-bridge = { path = "../bridge" }
+tachyon-core = { path = "../core" }
+
+[workspace]
