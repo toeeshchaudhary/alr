@@ -765,11 +765,23 @@ static int g_engine_ready;
 static void* g_queue0;
 static int g_engine_failed;
 
+#include "copy_cache.h"
+static int g_copy_cache_on = -1;
+static int copy_cache_enabled(void) {
+    if (g_copy_cache_on < 0) {
+        extern char* getenv(const char*);
+        const char* v = getenv("ALR_VK_CACHE_COPY_CB");
+        g_copy_cache_on = v && str_eq(v, "1");
+        if (g_copy_cache_on) log_str("[alr-vk] cached copy command buffer enabled\n");
+    }
+    return g_copy_cache_on;
+}
 static void engine_reset(void) {
     g_pool = 0; g_cb_copy = 0; g_cb_signal = 0; g_fence = 0;
     g_stage = 0; g_stage_mem = 0; g_stage_size = 0; g_stage_ptr = NULLPTR;
     g_engine_ready = 0; g_queue0 = NULLPTR; g_engine_failed = 0;
     g_memprops_valid = 0;
+    copy_cache_invalidate();
 }
 
 static int engine_init(void* device) {
@@ -796,13 +808,14 @@ static int engine_init(void* device) {
     aci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     aci.commandPool = g_pool;
     aci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    aci.commandBufferCount = 2;
-    VkCommandBuffer cbs[2] = {0, 0};
+    aci.commandBufferCount = copy_cache_enabled() ? 2 + COPY_SLOTS : 2;
+    VkCommandBuffer cbs[2 + COPY_SLOTS] = {0};
     rc = ((i32 (*)(void*, const VkCommandBufferAllocateInfo*, VkCommandBuffer*))g_real_vkAllocateCommandBuffers)(
         device, &aci, cbs);
     if (rc != VK_SUCCESS) { g_engine_failed = 1; return 0; }
     g_cb_copy = cbs[0];
     g_cb_signal = cbs[1];
+    for (unsigned i=0; i<COPY_SLOTS; i++) g_copies[i].cb = cbs[2+i];
 
     VkFenceCreateInfo fci = {0};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -830,6 +843,7 @@ static int engine_ensure_stage(void* device, u64 need) {
         !g_real_vkDestroyBuffer || !g_real_vkFreeMemory) return 0;
 
     if (g_stage) {
+        copy_cache_invalidate();
         ((void (*)(void*, u64, const void*))g_real_vkDestroyBuffer)(device, g_stage, NULLPTR);
         ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, g_stage_mem, NULLPTR);
         g_stage = 0; g_stage_mem = 0; g_stage_size = 0; g_stage_ptr = NULLPTR;
@@ -888,6 +902,7 @@ extern void free(void*);
 // The HAL's own command buffers only signal acquisition or copy an image
 // to a GPU-written readback buffer. They never consume guest CPU uploads.
 #ifdef GUEST
+extern int alr_present_wait(void*, u64);
 extern int alr_internal_submit(void*, u32, const void*, u64);
 #define internal_submit alr_internal_submit
 #else
@@ -914,8 +929,12 @@ static i32 submit_present(void* device, void* queue, VkCommandBuffer cb,
             queue, 1, &info, g_fence);
     if (stages != local) free(stages);
     if (rc != VK_SUCCESS) return rc;
+#ifdef GUEST
+    return alr_present_wait(device, g_fence);
+#else
     return ((i32 (*)(void*, u32, const VkFence*, u32, u64))g_real_vkWaitForFences)(
         device, 1, &g_fence, 1, ~0UL);
+#endif
 }
 
 static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
@@ -928,7 +947,16 @@ static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
     if (!desc.width || !desc.height) { log_str("[alr-vk] describe zero\n"); return 0; }
     u32 bpp = format_bpp(desc.format);
     u64 need = (u64)desc.width * (u64)desc.height * (u64)bpp;
-    if (!engine_ensure_stage(device, need)) { log_str("[alr-vk] stage create failed\n"); return 0; }
+    // Benchmark only. Keep Android image recycling and wait for the real
+    // rendering submission, but do not transfer the pixels to the CPU.
+    static int skip_readback = -1;  // protected by the release lock
+    if (skip_readback < 0) {
+        extern char* getenv(const char*);
+        const char* sink = getenv("ALR_FRAME_SINK");
+        skip_readback = sink && str_eq(sink, "no-readback");
+        if (skip_readback) log_str("[alr-vk] benchmark: skipping GPU readback\n");
+    }
+    if (!skip_readback && !engine_ensure_stage(device, need)) { log_str("[alr-vk] stage create failed\n"); return 0; }
 
     ensure_real(&g_real_vkBeginCommandBuffer, "vkBeginCommandBuffer");
     ensure_real(&g_real_vkEndCommandBuffer, "vkEndCommandBuffer");
@@ -939,67 +967,99 @@ static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
     ensure_real(&g_real_vkResetFences, "vkResetFences");
     ensure_real(&g_real_vkWaitForFences, "vkWaitForFences");
     ensure_real(&g_real_vkInvalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges");
-    if (!g_real_vkBeginCommandBuffer || !g_real_vkEndCommandBuffer || !g_real_vkCmdPipelineBarrier ||
+    if (!g_real_vkResetCommandBuffer || !g_real_vkBeginCommandBuffer || !g_real_vkEndCommandBuffer || !g_real_vkCmdPipelineBarrier ||
         !g_real_vkCmdCopyImageToBuffer || !g_real_vkQueueSubmit || !g_real_vkWaitForFences ||
         !g_real_vkResetFences || !g_real_vkInvalidateMappedMemoryRanges) return 0;
 
-    VkCommandBuffer cb = g_cb_copy;
-    ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
-    VkCommandBufferBeginInfo bi = {0};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    i32 rc = ((i32 (*)(VkCommandBuffer, const VkCommandBufferBeginInfo*))g_real_vkBeginCommandBuffer)(cb, &bi);
-    if (rc != VK_SUCCESS) return 0;
+    int use_cache = copy_cache_enabled() && !skip_readback;
+    struct copy_cb_key key;
+    key.device = device;
+    key.image = si->image;
+    key.memory = si->memory;
+    key.ahb = si->ahb;
+    key.stage = g_stage;
+    key.stage_mem = g_stage_mem;
+    key.width = desc.width;
+    key.height = desc.height;
+    key.format = desc.format;
+    key.old_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    key.mid_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    key.new_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    struct copy_slot* slot = use_cache ? copy_cache_select(&key) : NULLPTR;
+    VkCommandBuffer cb = slot ? slot->cb : g_cb_copy;
+    i32 rc;
+    if (!slot || !slot->valid) {
+        rc = ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
+        if (rc != VK_SUCCESS) return 0;
+        VkCommandBufferBeginInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = use_cache ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        rc = ((i32 (*)(VkCommandBuffer, const VkCommandBufferBeginInfo*))g_real_vkBeginCommandBuffer)(cb, &bi);
+        if (rc != VK_SUCCESS) { copy_cache_invalidate(); return 0; }
 
-    VkImageMemoryBarrier b1 = {0};
-    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    b1.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b1.image = si->image;
-    b1.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    b1.subresourceRange.baseMipLevel = 0;
-    b1.subresourceRange.levelCount = 1;
-    b1.subresourceRange.baseArrayLayer = 0;
-    b1.subresourceRange.layerCount = 1;
-    ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
-               const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
-        cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULLPTR, 0,
-        NULLPTR, 1, &b1);
+        if (skip_readback) {
+            rc = ((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
+            if (rc != VK_SUCCESS) return 0;
+            if (submit_present(device, queue, cb, waitCount, waitSemaphores) != VK_SUCCESS) return 0;
+            return 1;
+        }
 
-    VkBufferImageCopy region = {0};
-    region.bufferOffset = 0;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset.x = 0; region.imageOffset.y = 0; region.imageOffset.z = 0;
-    region.imageExtent.width = desc.width;
-    region.imageExtent.height = desc.height;
-    region.imageExtent.depth = 1;
-    ((void (*)(VkCommandBuffer, VkImage, u32, VkBuffer, u32, const VkBufferImageCopy*))
-         g_real_vkCmdCopyImageToBuffer)(cb, si->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                        g_stage, 1, &region);
+        VkImageMemoryBarrier b1 = {0};
+        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = si->image;
+        b1.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b1.subresourceRange.baseMipLevel = 0;
+        b1.subresourceRange.levelCount = 1;
+        b1.subresourceRange.baseArrayLayer = 0;
+        b1.subresourceRange.layerCount = 1;
+        ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
+                   const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
+            cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULLPTR, 0,
+            NULLPTR, 1, &b1);
 
-    VkImageMemoryBarrier b2 = b1;
-    b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    b2.dstAccessMask = 0;
-    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
-               const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
-        cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULLPTR, 0,
-        NULLPTR, 1, &b2);
+        VkBufferImageCopy region = {0};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0;
+        region.imageSubresource.baseArrayLayer = 0;
+        region.imageSubresource.layerCount = 1;
+        region.imageOffset.x = 0; region.imageOffset.y = 0; region.imageOffset.z = 0;
+        region.imageExtent.width = desc.width;
+        region.imageExtent.height = desc.height;
+        region.imageExtent.depth = 1;
+        ((void (*)(VkCommandBuffer, VkImage, u32, VkBuffer, u32, const VkBufferImageCopy*))
+             g_real_vkCmdCopyImageToBuffer)(cb, si->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            g_stage, 1, &region);
 
-    rc = ((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
-    if (rc != VK_SUCCESS) return 0;
+        VkImageMemoryBarrier b2 = b1;
+        b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b2.dstAccessMask = 0;
+        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
+                   const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
+            cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULLPTR, 0,
+            NULLPTR, 1, &b2);
 
-    if (submit_present(device, queue, cb, waitCount, waitSemaphores) != VK_SUCCESS) return 0;
+        rc = ((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
+        if (rc != VK_SUCCESS) { copy_cache_invalidate(); return 0; }
+
+    }
+
+    if (submit_present(device, queue, cb, waitCount, waitSemaphores) != VK_SUCCESS) {
+        copy_cache_invalidate();
+        return 0;
+    }
+
+    if (slot) slot->valid = 1;
 
     /* Make host writes visible (no-op for coherent memory). */
     VkMappedMemoryRange mr = {0};
@@ -1013,6 +1073,7 @@ static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
     void* dst = NULLPTR;
     int lrc = AHardwareBuffer_lock(si->ahb, AHWB_USAGE_CPU_WRITE_OFTEN, -1, NULLPTR, &dst);
     if (lrc != 0 || !dst) {
+        copy_cache_invalidate();
         log_str("[alr-vk] ahb lock rc="); log_int(lrc); log_str(" usage="); log_int((i64)desc.usage);
         log_str(" w="); log_int(desc.width); log_str(" h="); log_int(desc.height);
         log_str(" stride="); log_int(desc.stride); log_str(" fmt="); log_int(desc.format); log_str("\n");
@@ -1068,6 +1129,7 @@ static i32 wrap_vkCreateImage(void* device, const VkImageCreateInfo* pInfo,
     }
     si->memory = mem;
     si->ahb = first_nb->ahb;
+    copy_cache_forget(*pImage);
     if (si->ahb) AHardwareBuffer_acquire(si->ahb);
     log_str("[alr-vk] createImage native img="); log_hex(*pImage);
     log_str(" mem="); log_hex(mem); log_str(" ahb="); log_hex((u64)first_nb->ahb);
@@ -1082,6 +1144,7 @@ static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocat
     if (!g_real_vkDestroyImage) g_real_vkDestroyImage = real_dev("vkDestroyImage");
     PFN_DI real = (PFN_DI)g_real_vkDestroyImage;
     lock();
+    copy_cache_forget(image);
     struct swap_img* si = img_find(image);
     if (si) {
         u64 mem = si->memory;
@@ -1129,6 +1192,7 @@ static i32 wrap_vkBindImageMemory2(void* device, u32 count,
         result = real(device, 1, &bi);
         restore_pnext(st, nst);
         if (result == VK_SUCCESS) {
+            copy_cache_forget(bi.image);
             struct swap_img* si = img_alloc_slot(bi.image);
             if (si) {
                 si->memory = mem;
@@ -1187,6 +1251,27 @@ static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFen
         !g_real_vkResetCommandBuffer || !g_real_vkQueueSubmit) {
         unlock(); return VK_SUCCESS;
     }
+#ifdef GUEST
+    // A signal-only submit has no command buffers. Preserve queue order and
+    // both outputs without three synchronous guest command-recording RPCs.
+    // Keep the existing path available for comparison on other drivers.
+    static int signal_only = -1;  // protected by lock()
+    if (signal_only < 0) {
+        extern char* getenv(const char*);
+        const char* value = getenv("ALR_VK_SIGNAL_ONLY");
+        signal_only = value && str_eq(value, "1");
+        if (signal_only) log_str("[alr-vk] signal-only acquire enabled\n");
+    }
+    if (signal_only && g_queue0) {
+        VkSubmitInfo signal = {0};
+        signal.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        signal.signalSemaphoreCount = semaphore ? 1 : 0;
+        signal.pSignalSemaphores = semaphore ? &semaphore : NULLPTR;
+        i32 rc = internal_submit(g_queue0, 1, &signal, vkFence);
+        unlock();
+        return rc;
+    }
+#endif
     VkCommandBuffer cb = g_cb_signal;
     ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
     VkCommandBufferBeginInfo bi = {0};
@@ -1231,6 +1316,8 @@ static i32 wrap_vkQueueSignalReleaseImageANDROID(void* queue, u32 waitCount,
             ensure_real(&g_real_vkResetFences, "vkResetFences");
             ensure_real(&g_real_vkWaitForFences, "vkWaitForFences");
             VkCommandBuffer cb = g_cb_copy;
+            /* This path overwrites g_cb_copy with an empty one-shot buffer. */
+            copy_cache_invalidate();
             ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
             VkCommandBufferBeginInfo bi = {0};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;

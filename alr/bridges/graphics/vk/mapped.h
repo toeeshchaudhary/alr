@@ -99,6 +99,8 @@ static void save_map(size_t id,size_t off,size_t size,void **ptr) {
     memcpy(m->shadow,m->shared,size);
     if (active) active->prev=m;
     active=m;
+    /* This memfd holds only the mapped slice starting at file offset 0. */
+    header.map_offset=0;
     *ptr=(void*)size;
 }
 static void flush_bytes(Map *m,size_t off,size_t size) {

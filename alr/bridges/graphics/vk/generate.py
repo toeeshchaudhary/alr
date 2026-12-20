@@ -123,9 +123,32 @@ for i,c in enumerate(sorted(core),1):
     if c in ('vkUnmapMemory','vkFreeMemory'):print('forget((uint64_t)memory);')
     if c.startswith('vkCreate') or c=='vkAllocateCommandBuffers': print('fresh_dispatch=1;')
     deferred = c.startswith('vkCmd') and ret == 'void'
-    print(f'visit_{c}(a); '+('record();' if deferred else 'transact();'))
+    # No result or guest output, and no asynchronous update-after-bind
+    # semantics. Keep memory, device and instance teardown synchronous.
+    release = c in {'vkDestroyBuffer', 'vkDestroyBufferView', 'vkDestroyImageView',
+                    'vkDestroyFramebuffer', 'vkDestroySampler', 'vkFreeCommandBuffers'}
+    # ALR_VK_COALESCE=1: elide replies for additional void, output-free
+    # commands whose return value is not consumed. Ordered by the pending
+    # stream; host still logs/logs-failure and checks packet shape.
+    # Descriptor updates can affect pending work under update-after-bind.
+    coalesce = (ret == 'void' and not deferred and not release and
+                c.startswith('vkDestroy') and c not in ('vkDestroyDevice', 'vkDestroyInstance'))
+    if release: assert ret == 'void'
+    if coalesce: assert ret == 'void'
+    if deferred: action = 'record()'
+    elif release: action = 'release_packet()'
+    elif coalesce: action = 'if(coalesce)release_packet();else transact()'
+    else: action = 'transact()'
+    print(f'visit_{c}(a); {action};')
     if c=='vkMapMemory':print('if(!header.result) *ppData=mirror((uint64_t)memory,(uint64_t)*ppData);')
     print('return finish();}' if ret!='void' else 'finish();}')
+    if c=='vkWaitForFences':
+        # Tag only the HAL's blocking presentation wait. The packet layout
+        # and driver call are identical to a one-fence application wait.
+        print('int alr_present_wait(void *device,uint64_t fence){')
+        print(f'args_vkWaitForFences *a=begin({i},sizeof(*a));')
+        print('VkFence f=(VkFence)fence; *a=(args_vkWaitForFences){device,1,&f,1,~0UL};')
+        print('header.internal_submit=2; visit_vkWaitForFences(a); transact();return finish();}')
     if c=='vkQueueSubmit':
         # Only the HAL's private acquire and readback commands can bypass
         # host-write visibility checks. Keep application submissions unchanged.
@@ -172,6 +195,11 @@ for i,c in enumerate(sorted(core),1):
     if c in ('vkEnumerateDeviceExtensionProperties','vkEnumerateInstanceExtensionProperties'):
         print('if(a->pProperties && header.result>=0) filter(a->pPropertyCount,a->pProperties);')
     print('}\n#endif')
+print('#ifdef GUEST')
+print('static const char *const opcode_names[]={0,')
+for c in sorted(core): print(f'"{c}",')
+print('};')
+print('#endif')
 print('#ifdef GUEST\nstatic const struct {const char *name;void*fn;} entries[]={')
 for c in sorted(cmds):
     target=cmds[c].get('alias',c)

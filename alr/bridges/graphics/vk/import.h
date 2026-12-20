@@ -13,7 +13,7 @@ static unsigned char can_import[LIMIT];
 static struct {
     VkPhysicalDevice phys;
     VkDevice device;
-    unsigned real, extra, visible;
+    unsigned real, extra, visible, disabled;
     size_t align;
     PFN_vkGetMemoryHostPointerPropertiesEXT query;
 } direct;
@@ -46,7 +46,7 @@ static int has_import(VkPhysicalDevice phys) {
     return 0;
 }
 static void memory_types(VkPhysicalDevice phys,VkPhysicalDeviceMemoryProperties *p) {
-    if (p->memoryTypeCount>=VK_MAX_MEMORY_TYPES) return;
+    if (direct.disabled || p->memoryTypeCount>=VK_MAX_MEMORY_TYPES) return;
     if (!direct.phys && has_import(phys)) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(phys,&props);
@@ -82,7 +82,7 @@ static VkResult create_device(VkPhysicalDevice phys,const VkDeviceCreateInfo *in
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(phys,&mem);
     memory_types(phys,&mem);
-    if(direct.phys!=phys || direct.device || info->enabledExtensionCount>=128)
+    if(direct.phys!=phys || direct.device || direct.disabled || info->enabledExtensionCount>=128)
         return vkCreateDevice(phys,info,cb,dev);
     const char *names[129];
     VkDeviceCreateInfo ci=*info;
@@ -90,10 +90,11 @@ static VkResult create_device(VkPhysicalDevice phys,const VkDeviceCreateInfo *in
     names[ci.enabledExtensionCount++]=VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     ci.ppEnabledExtensionNames=names;
     VkResult rc=vkCreateDevice(phys,&ci,cb,dev);
-    if(rc!=VK_SUCCESS)return vkCreateDevice(phys,info,cb,dev);
-    direct.device=*dev;
+    if(rc!=VK_SUCCESS){ direct.disabled=1; return vkCreateDevice(phys,info,cb,dev); }
     direct.query=(PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(
         *dev,"vkGetMemoryHostPointerPropertiesEXT");
+    if(!direct.query){ direct.disabled=1; return rc; }
+    direct.device=*dev;
     return rc;
 }
 static int importable_buffer(VkDevice device,const VkBufferCreateInfo *info) {
@@ -126,10 +127,12 @@ static void buffer_types(VkMemoryRequirements *req,unsigned id) {
 }
 static VkResult allocate_memory(VkDevice dev,const VkMemoryAllocateInfo *info,
                                 const VkAllocationCallbacks *cb,VkDeviceMemory *out) {
-    if(!direct.query || direct.device!=dev || info->memoryTypeIndex!=direct.extra)
+    if(info->memoryTypeIndex!=direct.extra)
         return vkAllocateMemory(dev,info,cb,out);
     VkMemoryAllocateInfo ci=*info;
     ci.memoryTypeIndex=direct.real;
+    if(!direct.query || direct.device!=dev)
+        return vkAllocateMemory(dev,&ci,cb,out);
     size_t size=info->allocationSize;
     if (!info->pNext && size && size<=(1UL<<31) &&
         make_import(&pending_import,(size+direct.align-1)&~(direct.align-1))) {

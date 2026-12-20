@@ -19,6 +19,7 @@ extern void *calloc(size_t,size_t),*malloc(size_t),*memcpy(void*,const void*,siz
 extern void free(void*),abort(void);
 extern int strcmp(const char*,const char*);
 extern size_t strlen(const char*);
+extern int clock_gettime(int,void*);
 extern int __android_log_print(int,const char*,const char*,...);
 
 #else
@@ -48,7 +49,13 @@ static struct Header {
     int64_t result;
     uint64_t internal_submit,copy_back,map_offset;
 } header;
+// The high bit in the reply advertises support. Older helpers echo 0/1.
+// Requests use copy_back=2 only after negotiation for ordered void releases.
+#define CAP_RELEASE_BATCH (1ULL << 63)
+#define NO_REPLY 2
 static int fd=-1;
+static int batch_io;
+static int coalesce;
 static size_t used,depth,limit;
 static uint8_t *arena;
 typedef struct {uint64_t *p; size_t count; unsigned kind,dispatch;} Objects;
@@ -63,9 +70,38 @@ static void fail(void) {
     exit(2);
 #endif
 }
+#ifdef GUEST
+/* Opt-in reply spin: after writing a request the helper is usually fast
+ * (a few microseconds). A few nonblocking recv attempts can pick the reply up
+ * without blocking and waking the vCPU thread again. ALR_VK_SPIN=N sets the
+ * number of attempts (0 = off, the default). */
+static int spin_tries;
+static int spin_parse(void) {
+    extern char *getenv(const char*);
+    const char *v = getenv("ALR_VK_SPIN");
+    int n = 0;
+    if (v) for (; *v; v++) {
+        if (*v<'0' || *v>'9') return 0;
+        n=n*10+(*v-'0');
+        if (n>256) return 0;
+    }
+    return n;
+}
+#endif
 static void transfer(void *p,size_t n,int write_op) {
     while(n){
-        long r=write_op?send(fd,p,n,0x4000):recv(fd,p,n,0);
+        long r=0;
+#ifdef GUEST
+        if(!write_op && spin_tries){
+            for(int i=0;i<spin_tries;i++){
+                r=recv(fd,p,n,0x40);
+                if(r>0)break;
+                if(r==0)fail();
+            }
+        }
+        if(r<=0)
+#endif
+            r=write_op?send(fd,p,n,0x4000):recv(fd,p,n,0);
         if(r<=0) {
 #ifndef GUEST
             if(!r && p==&header) exit(0);
@@ -75,6 +111,70 @@ static void transfer(void *p,size_t n,int write_op) {
         p=(uint8_t*)p+r; n-=r;
     }
 }
+#ifndef GUEST
+// Guest command batches are a byte stream. Read ahead on the host only:
+// in the other direction vkMapMemory carries ancillary data after its reply.
+// Match the guest queue size so one full queued drain is normally one recv.
+#define BATCH_SIZE (256u*1024)
+static uint8_t batch[BATCH_SIZE];
+static size_t cursor,available;
+static uint64_t reads,replies,received;
+static void receive_request(void *dst,size_t len) {
+    if(!batch_io) {
+        ++reads;
+        received+=len;
+        transfer(dst,len,0);
+        return;
+    }
+    while(len) {
+        if(cursor==available) {
+            // For a large remaining request, read straight into its final
+            // destination instead of refilling and copying through the batch.
+            // This still handles partial reads via transfer() and never reads
+            // past len, so the next header remains ordered on the stream.
+            if(len>=sizeof(batch)) {
+                ++reads;
+                received+=len;
+                transfer(dst,len,0);
+                return;
+            }
+            long r=recv(fd,batch,sizeof(batch),0);
+            if(!r && dst==&header)exit(0);
+            if(r<=0)fail();
+            cursor=0;
+            available=r;
+            ++reads;
+            received+=available;
+        }
+        size_t n=available-cursor;
+        if(n>len)n=len;
+        memcpy(dst,batch+cursor,n);
+        cursor+=n;
+        dst=(uint8_t*)dst+n;
+        len-=n;
+    }
+}
+static void reply(void) {
+    ++replies;
+    if(!batch_io || !header.copy_back) {
+        transfer(&header,sizeof(header),1);
+        if(header.copy_back)transfer(arena,limit,1);
+        return;
+    }
+    // One wakeup for both header and output data. Handle partial writes.
+    struct iovec vec[2]={{&header,sizeof(header)},{arena,limit}};
+    struct msghdr msg={.msg_iov=vec,.msg_iovlen=2};
+    long sent=sendmsg(fd,&msg,MSG_NOSIGNAL);
+    if(sent<=0)fail();
+    size_t n=(size_t)sent;
+    if(n<sizeof(header)) {
+        transfer((uint8_t*)&header+n,sizeof(header)-n,1);
+        n=sizeof(header);
+    }
+    n-=sizeof(header);
+    if(n<limit)transfer(arena+n,limit-n,1);
+}
+#endif
 static void *take(size_t count,size_t size){
     used=(used+7)&~7UL;
     if(used>limit || !size || count>(limit-used)/size)fail();
@@ -87,15 +187,41 @@ static Box boxes[LIMIT];
 static struct {void *to,*from;size_t count,size,skip;} copies[MAX_RANGES];
 static unsigned ncopy;
 static unsigned long mutex[5];
+static _Atomic int guest_profile;
+static uint64_t guest_now(void){
+    struct { long tv_sec,tv_nsec; } t;
+    if(clock_gettime(1,&t))return 0;
+    return (uint64_t)t.tv_sec*1000000000UL+(uint64_t)t.tv_nsec;
+}
+static void guest_profile_init(void);
+static void guest_lock_wait(unsigned op,uint64_t start);
+static void guest_note_reply(unsigned op,uint64_t start);
+#define GUEST_OP_MAX 512
+static uint64_t guest_marshal_ns[GUEST_OP_MAX],guest_call_start;
+#include "packets.h"
 static void *begin(unsigned op,size_t size){
+    uint64_t lock_start=guest_profile?guest_now():0;
     pthread_mutex_lock(mutex);
+    if(guest_profile && lock_start)guest_lock_wait(op,lock_start);
+    guest_call_start=guest_profile?guest_now():0;
     if(fd<0){
         struct {uint16_t family;char path[108];} addr={1,ALR_VK_SOCKET};
         fd=socket(1,1|0x80000,0);
         if(fd<0||connect(fd,&addr,sizeof(addr)))fail();
-        arena=malloc(CAP);
-        if(!arena) fail();
+        // Reserve an aligned prefix for the reply header. Receive output calls
+        // in one operation without consuming the fd tag following vkMapMemory.
+        extern char *getenv(const char*);
+        coalesce=getenv("ALR_VK_COALESCE")!=0;
+        batch_io=coalesce || getenv("ALR_VK_BATCH_IO") || getenv("ALR_VK_BATCH_RELEASES");
+        guest_profile=getenv("ALR_VK_GUEST_PROFILE")!=0;
+        spin_tries=spin_parse();
+        if(guest_profile)guest_profile_init();
+        const char *pack=getenv("ALR_VK_DIRECT_PACK");
+        direct_pack=pack && !strcmp(pack,"1");
+        pending=malloc(QUEUE_BYTES+sizeof(header)+CAP);
+        if(!pending) fail();
     }
+    arena=packet_arena();
     header=(struct Header){.command=op};
     ncopy=nobj=used=depth=0;limit=CAP;
     return take(1,size);
@@ -107,40 +233,33 @@ static int64_t finish(void){
     pthread_mutex_unlock(mutex);
     return result;
 }
-// vkCmd* records commands without outputs. Preserve order across guest
-// threads under the same lock and drain before every synchronous operation.
-static uint8_t pending[256*1024];
-static size_t pending_size;
-static void drain(void){
-    if(pending_size)transfer(pending,pending_size,1);
-    pending_size=0;
-}
-static void enqueue_packet(void){
-    header.length=used;
-    size_t bytes=sizeof(header)+used;
-    if(bytes+pending_size>sizeof(pending))drain();
-    if(bytes>sizeof(pending)){
-        transfer(&header,sizeof(header),1);
-        transfer(arena,used,1);
-    } else {
-        memcpy(pending+pending_size,&header,sizeof(header));
-        memcpy(pending+pending_size+sizeof(header),arena,used);
-        pending_size+=bytes;
-    }
-}
 static void record(void){
     if(ncopy || nobj)fail();
+    if(guest_profile && guest_call_start){
+        uint64_t now=guest_now();
+        if(now>=guest_call_start && header.command<GUEST_OP_MAX)guest_marshal_ns[header.command]+=now-guest_call_start;
+    }
     enqueue_packet();
 }
+static int batch_releases;
 static void transact(void){
+    uint64_t rpc_start=guest_profile?guest_now():0;
+    if(guest_profile && rpc_start && guest_call_start && header.command<GUEST_OP_MAX)
+        guest_marshal_ns[header.command]+=rpc_start-guest_call_start;
     // Piggyback the synchronous request on any queued command records.
     // Status-only operations never need the argument arena returned.
     header.copy_back=ncopy!=0;
     enqueue_packet();
     drain();
-    transfer(&header,sizeof(header),0);
+    if(batch_io && ncopy) {
+        uint8_t *response=arena-sizeof(header);
+        transfer(response,sizeof(header)+used,0);
+        memcpy(&header,response,sizeof(header));
+    } else transfer(&header,sizeof(header),0);
     if(header.length!=used || header.copy_back!=(ncopy!=0))fail();
-    if(ncopy)transfer(arena,used,0);
+    if(!batch_io && ncopy)transfer(arena,used,0);
+    batch_releases=(header.internal_submit & CAP_RELEASE_BATCH)!=0;
+    if(guest_profile)guest_note_reply(header.command,rpc_start);
     if(header.result<0)return;
     for(size_t i=0;i<nobj;i++){
         Objects o=outputs[i];
@@ -161,6 +280,11 @@ static void transact(void){
             memcpy((uint8_t*)c.to+offset,(uint8_t*)c.from+offset,c.size-c.skip);
         }
     }
+}
+static void release_packet(void) {
+    if(!batch_releases) { transact(); return; }
+    header.copy_back=NO_REPLY;
+    record();
 }
 static uint32_t next_type(void **p){return *(uint32_t*)*p;}
 static void chain(void**,int);
@@ -316,6 +440,61 @@ static void filter(uint32_t *count,VkExtensionProperties *ext){
 #endif
 #include "generated.h"
 #ifdef GUEST
+#define NOPS (sizeof(opcode_names)/sizeof(opcode_names[0]))
+#else
+#define NOPS (sizeof(entries)/sizeof(entries[0]))
+#endif
+#ifdef GUEST
+// Optional, aggregated guest timings. Reply counts cover synchronous
+// operations only; lock wait is the time blocked acquiring the guest mutex.
+#define GUEST_REPORT_NS 2000000000UL
+static uint64_t guest_report_start;
+static uint64_t guest_rpc_ns[NOPS],guest_lock_ns[NOPS],guest_replies[NOPS];
+static void guest_report(uint64_t now){
+    uint64_t wait=0,lock=0,replies=0,marshal=0;
+    for(size_t i=1;i<NOPS;i++){
+        wait+=guest_rpc_ns[i];
+        lock+=guest_lock_ns[i];
+        marshal+=guest_marshal_ns[i];
+        replies+=guest_replies[i];
+    }
+    __android_log_print(4,"ALR-VK",
+        "guest %.1f ms, %lu sync replies, %.2f ms rpc wait, %.2f ms lock wait, %.2f ms marshal",
+        (double)(now-guest_report_start)/1e6,(unsigned long)replies,
+        (double)wait/1e6,(double)lock/1e6,(double)marshal/1e6);
+    for(unsigned k=0;k<8;k++){
+        size_t top=0;
+        uint64_t best=0;
+        for(size_t i=1;i<NOPS;i++){
+            uint64_t cost=guest_rpc_ns[i]+guest_lock_ns[i]+guest_marshal_ns[i];
+            if(cost>best){best=cost;top=i;}
+        }
+        if(!top)break;
+        __android_log_print(4,"ALR-VK",
+            "  %s replies=%lu rpc=%.2fms lock=%.2fms marshal=%.2fms",opcode_names[top],
+            (unsigned long)guest_replies[top],
+            (double)guest_rpc_ns[top]/1e6,(double)guest_lock_ns[top]/1e6,
+            (double)guest_marshal_ns[top]/1e6);
+        guest_rpc_ns[top]=guest_lock_ns[top]=guest_marshal_ns[top]=guest_replies[top]=0;
+    }
+    for(size_t i=1;i<NOPS;i++)
+        guest_rpc_ns[i]=guest_lock_ns[i]=guest_marshal_ns[i]=guest_replies[i]=0;
+    guest_report_start=now;
+}
+static void guest_profile_init(void){guest_report_start=guest_now();}
+static void guest_lock_wait(unsigned op,uint64_t start){
+    if(op>=NOPS)return;
+    uint64_t end=guest_now();
+    if(end>=start)guest_lock_ns[op]+=end-start;
+}
+static void guest_note_reply(unsigned op,uint64_t start){
+    if(op>=NOPS)return;
+    uint64_t end=guest_now();
+    if(start && end>=start)guest_rpc_ns[op]+=end-start;
+    ++guest_replies[op];
+    if(end>=guest_report_start && end-guest_report_start>=GUEST_REPORT_NS)
+        guest_report(end);
+}
 int vk_icdNegotiateLoaderICDInterfaceVersion(unsigned *v){*v=5;return 0;}
 void *vk_icdGetInstanceProcAddr(void *instance,const char *name){
     if(!strcmp(name,"vkGetDeviceProcAddr")||!strcmp(name,"vkGetInstanceProcAddr"))
@@ -327,8 +506,15 @@ void *vk_icdGetInstanceProcAddr(void *instance,const char *name){
 #else
 // Optional, aggregated host timings. The gap between requests includes
 // guest computation and transport time, not just idle CPU time.
-#define NOPS (sizeof(entries)/sizeof(entries[0]))
 static uint64_t costs[NOPS], calls[NOPS];
+// Separate host wall and thread CPU time. A blocking driver call can also
+// spend time off CPU for reasons unrelated to GPU execution.
+static struct { uint64_t count, wall, cpu, peak; } waits[2];
+static uint64_t thread_ns(void) {
+    struct timespec t;
+    if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t))return 0;
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
 static uint64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
@@ -345,7 +531,13 @@ static void report(uint64_t elapsed) {
         fprintf(stderr," %s=%lu/%.2fms",entries[top].name,calls[top],costs[top]/1e6);
         costs[top]=0;
     }
-    fputc('\n',stderr);
+    fprintf(stderr," reads=%lu replies=%lu bytes=%lu\n",reads,replies,received);
+    for(int i=0;i<2;i++)if(waits[i].count)
+        fprintf(stderr,"alr-fence: end_ns=%lu source=%s count=%lu wall_ms=%.3f cpu_ms=%.3f peak_ms=%.3f\n",
+            now_ns(),i?"present":"other",waits[i].count,waits[i].wall/1e6,
+            waits[i].cpu/1e6,waits[i].peak/1e6);
+    memset(waits,0,sizeof(waits));
+    reads=replies=received=0;
     memset(costs,0,sizeof(costs));
     memset(calls,0,sizeof(calls));
 }
@@ -366,32 +558,50 @@ int main(int argc,char **argv){
     if(!arena)fail();
     unsigned submits=0;
     int profile=getenv("ALR_VK_PROFILE")!=NULL;
+    coalesce=getenv("ALR_VK_COALESCE")!=NULL;
+    int batch_releases=coalesce || getenv("ALR_VK_BATCH_RELEASES")!=NULL;
+    batch_io=batch_releases || getenv("ALR_VK_BATCH_IO");
     uint64_t start=profile?now_ns():0;
     for(;;){
-        transfer(&header,sizeof(header),0);
+        receive_request(&header,sizeof(header));
         if(!header.command||header.command>=sizeof(entries)/sizeof(entries[0])||header.length>CAP)fail();
         retire_count=retire_kind=pool_id=0;
         nobj=depth=used=0;limit=header.length;header.result=0;
-        transfer(arena,limit,0);
+        receive_request(arena,limit);
         current=entries[header.command].name;
         if(tracing)fprintf(stderr,"alr-vk: %s (%zu)\n",current,limit);
+        int waiting=profile && !strcmp(current,"vkWaitForFences");
+        uint64_t cpu=waiting?thread_ns():0;
         uint64_t before=profile?now_ns():0;
         entries[header.command].run();
         if(profile) {
             calls[header.command]++;
-            costs[header.command]+=now_ns()-before;
-            if(header.internal_submit && now_ns()-start >= 2000000000UL) {
+            uint64_t elapsed=now_ns()-before;
+            costs[header.command]+=elapsed;
+            if(waiting){
+                unsigned i=header.internal_submit==2;
+                uint64_t end_cpu=thread_ns();
+                waits[i].count++;
+                waits[i].wall+=elapsed;
+                if(cpu && end_cpu>=cpu)waits[i].cpu+=end_cpu-cpu;
+                if(elapsed>waits[i].peak)waits[i].peak=elapsed;
+            }
+            if(header.internal_submit==1 && now_ns()-start >= 2000000000UL) {
                 uint64_t end=now_ns();
                 report(end-start);
                 start=end;
             }
         }
         if(!strncmp(current,"vkCmd",5))continue;
+        if(header.copy_back==NO_REPLY) {
+            if(!batch_releases || map_fd>=0 || nobj)fail();
+            continue;
+        }
+        if(batch_releases)header.internal_submit|=CAP_RELEASE_BATCH;
         if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld\n",current,header.result);
         if(!strcmp(current,"vkQueueSubmit")&&!header.result&&++submits%100==1)
             fprintf(stderr,"alr-vk: %u queue submissions\n",submits);
-        transfer(&header,sizeof(header),1);
-        if(header.copy_back)transfer(arena,limit,1);
+        reply();
         if(map_fd>=0)send_map_fd();
     }
 }
