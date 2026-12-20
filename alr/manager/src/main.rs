@@ -2344,8 +2344,29 @@ fn split_qemu_args(raw: &str) -> Vec<String> {
     raw.split_whitespace().map(str::to_string).collect()
 }
 
+/// Default guest CPU model for the QEMU DBT backend. QEMU's `max` model turns on
+/// BTI/PAC, which makes every indirect branch in ART's interpreter a helper call;
+/// measured 2-3x slower on integer/ART loops than Cortex-A76 (plan/runs/arm-models-dec20,
+/// plan/runs/qemu-fences). A76 is ARMv8.2 with LSE, dotprod, fp16 and crypto, which covers
+/// what Android apps probe for. `ALR_QEMU_CPU=max` (or any model name) overrides it, and a
+/// `-cpu` inside `ALR_QEMU_ARGS` wins over both.
+const DEFAULT_QEMU_CPU: &str = "cortex-a76";
+
+fn qemu_args_with_cpu(raw: &str, cpu_env: Option<&str>) -> Vec<String> {
+    let mut args = split_qemu_args(raw);
+    let has_cpu = args.iter().any(|a| a == "-cpu" || a.starts_with("-cpu="));
+    if !has_cpu {
+        let cpu = cpu_env.map(str::trim).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_QEMU_CPU);
+        args.splice(0..0, ["-cpu".to_string(), cpu.to_string()]);
+    }
+    args
+}
+
 fn qemu_extra_args() -> Vec<String> {
-    split_qemu_args(&std::env::var("ALR_QEMU_ARGS").unwrap_or_default())
+    qemu_args_with_cpu(
+        &std::env::var("ALR_QEMU_ARGS").unwrap_or_default(),
+        std::env::var("ALR_QEMU_CPU").ok().as_deref(),
+    )
 }
 
 /// ARM64 sysroot path for cross-ISA (DBT) runs on an x86-64 host.
@@ -4283,4 +4304,13 @@ fn main() {
         eprintln!("alr: error: {e}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn qemu_cpu_defaults_to_a76_and_respects_overrides() {
+    assert_eq!(qemu_args_with_cpu("", None), vec!["-cpu", "cortex-a76"]);
+    assert_eq!(qemu_args_with_cpu("", Some("max")), vec!["-cpu", "max"]);
+    assert_eq!(qemu_args_with_cpu("-tb-size 512M", None), vec!["-cpu", "cortex-a76", "-tb-size", "512M"]);
+    assert_eq!(qemu_args_with_cpu("-cpu cortex-a72", Some("max")), vec!["-cpu", "cortex-a72"]);
+    assert_eq!(qemu_args_with_cpu("", Some("  ")), vec!["-cpu", "cortex-a76"]);
 }
