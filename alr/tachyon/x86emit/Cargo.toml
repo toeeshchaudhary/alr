@@ -1,0 +1,9 @@
+[package]
+name = "tachyon-x86emit"
+version = "0.1.0"
+edition = "2021"
+
+
+[dependencies]
+
+[workspace]
