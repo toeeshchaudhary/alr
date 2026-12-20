@@ -16,6 +16,8 @@ pub struct Component {
     pub name: String,
     pub exported: bool,
     pub launcher: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_activity: Option<String>,
     pub actions: Vec<String>,
     pub categories: Vec<String>,
     /// `<meta-data android:name=... android:value=...>` children (e.g. NativeActivity lib_name).
@@ -55,15 +57,24 @@ pub struct ApkInfo {
     pub warnings: Vec<String>,
 }
 
+fn resolve_launcher<'a>(components: impl Iterator<Item = &'a Component> + Clone) -> Option<&'a Component> {
+    components.clone().filter(|c| c.launcher).find_map(|c| match c.kind.as_str() {
+        "activity" => Some(c),
+        "activity-alias" => {
+            let target = c.target_activity.as_ref()?;
+            components.clone().find(|a| a.kind == "activity" && &a.name == target)
+        }
+        _ => None,
+    })
+}
+
 impl ApkInfo {
     pub fn label_or_package(&self) -> String {
         self.label.clone().unwrap_or_else(|| self.package.clone())
     }
 
     pub fn launcher_activity(&self) -> Option<&Component> {
-        self.components
-            .iter()
-            .find(|c| c.kind == "activity" && c.launcher)
+        resolve_launcher(self.components.iter())
             .or_else(|| self.components.iter().find(|c| c.kind == "activity"))
     }
 
@@ -115,8 +126,7 @@ impl PackageSet {
     }
 
     pub fn launcher_activity(&self) -> Option<Component> {
-        self.all_apks().flat_map(|apk| &apk.components)
-            .find(|c| c.kind == "activity" && c.launcher)
+        resolve_launcher(self.all_apks().flat_map(|apk| &apk.components))
             .or_else(|| self.base.launcher_activity()).cloned()
     }
 
@@ -127,7 +137,7 @@ impl PackageSet {
         v
     }
 
-    pub fn all_apks(&self) -> impl Iterator<Item = &ApkInfo> {
+    pub fn all_apks(&self) -> impl Iterator<Item = &ApkInfo> + Clone {
         std::iter::once(&self.base).chain(self.splits.iter())
     }
 
@@ -213,9 +223,9 @@ pub fn is_valid_package_name(pkg: &str) -> bool {
     true
 }
 
-fn normalize_component_name(package: &str, name: &str) -> String {
+pub fn normalize_component_name(package: &str, name: &str) -> String {
     if let Some(rest) = name.strip_prefix('.') {
-        format!("{package}{rest}")
+        format!("{package}.{rest}")
     } else if !name.contains('.') {
         format!("{package}.{name}")
     } else {
@@ -325,7 +335,11 @@ fn parse_manifest(
                     meta_data.push((k, v));
                 }
             }
+            let target_activity = if kind == "activity-alias" {
+                comp.attr_str("targetActivity").map(|n| normalize_component_name(&package, &n))
+            } else { None };
             components.push(Component {
+                target_activity,
                 kind,
                 name,
                 exported,
@@ -456,6 +470,12 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
     let base = infos.remove(base_idx);
     let mut splits = infos;
     for split in &splits {
+        if split.package != base.package {
+            return Err(format!(
+                "split {} belongs to package {} but base is {}",
+                split.path, split.package, base.package
+            ));
+        }
         let name = split.split.as_deref().ok_or("multiple base APKs in package")?;
         if name.split('.').any(str::is_empty)
             || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
@@ -466,12 +486,6 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
 
     let mut warnings = Vec::new();
     for s in &splits {
-        if s.package != base.package {
-            return Err(format!(
-                "split {} belongs to package {} but base is {}",
-                s.path, s.package, base.package
-            ));
-        }
         if s.version_code != base.version_code {
             return Err(format!(
                 "split {} has versionCode {} but base has {}",
@@ -573,6 +587,29 @@ impl Backend {
 #[cfg(test)]
 mod pkg_tests {
     use super::*;
+
+    #[test]
+    fn qualifies_relative_android_classes() {
+        for name in [".Main", "Main", "org.example.Main"] {
+            assert_eq!(normalize_component_name("org.example", name), "org.example.Main");
+        }
+        assert_eq!(normalize_component_name("org.example", "android.app.Application"), "android.app.Application");
+    }
+
+    #[test]
+    fn launcher_alias_resolves_to_declared_activity() {
+        let activity = |name: &str| Component {
+            kind: "activity".into(), name: name.into(), exported: false, launcher: false,
+            target_activity: None, actions: vec![], categories: vec![], meta_data: vec![],
+        };
+        let mut alias = activity("app.Icon");
+        alias.kind = "activity-alias".into();
+        alias.launcher = true;
+        alias.target_activity = Some("app.Home".into());
+        let entries = [activity("app.Other"), activity("app.Home"), alias];
+        assert_eq!(resolve_launcher(entries.iter()).unwrap().name, "app.Home");
+        assert!(resolve_launcher(entries[2..].iter()).is_none());
+    }
 
     #[test]
     fn validates_package_names() {
