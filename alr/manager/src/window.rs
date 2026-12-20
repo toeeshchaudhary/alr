@@ -28,6 +28,10 @@ use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::{self, WpPresentation},
+    wp_presentation_feedback::{self, WpPresentationFeedback},
+};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
@@ -60,6 +64,25 @@ pub struct WindowReport {
     pub stride: i32,
     pub configured: bool,
     pub frames_committed: u32,
+    pub frames_presented: Option<u64>,
+    pub frames_discarded: Option<u64>,
+    pub presented_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_interval_samples: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_p95_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_p99_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_max_interval_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_hitches_over_20ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_hitches_over_33ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_pending_feedback: Option<u64>,
     pub duration_ms: u64,
     pub mode: String,
     pub compositor: bool,
@@ -95,6 +118,166 @@ struct State {
     last_key: Option<u32>,
     pending_size: Option<(i32, i32)>,
     shm_formats: Vec<u32>,
+    presentation: Option<WpPresentation>,
+    timing: PresentationTiming,
+    presentation_clock: Option<u32>,
+    presentation_trace: Option<File>,
+    trace_error: Option<String>,
+}
+
+/// Upper bound on retained presented-interval samples so stats stay O(1) memory.
+const MAX_INTERVAL_SAMPLES: usize = 4096;
+const HITCH_20_MS_NS: u64 = 20_000_000;
+const HITCH_33_MS_NS: u64 = 33_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct IntervalStats {
+    samples: u64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_interval_ms: f64,
+    hitches_over_20ms: u64,
+    hitches_over_33ms: u64,
+}
+
+#[derive(Default)]
+struct PresentationTiming {
+    first: Option<u64>,
+    last: u64,
+    timed: u64,
+    shown: u64,
+    discarded: u64,
+    pending: u64,
+    intervals: std::collections::VecDeque<u64>,
+    hitches_over_20ms: u64,
+    hitches_over_33ms: u64,
+    max_interval_ns: u64,
+}
+
+impl PresentationTiming {
+    /// Called once for every wp_presentation_feedback request. The matching
+    /// Presented or Discarded event settles it.
+    fn feedback_created(&mut self) {
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    fn discarded_feedback(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        self.discarded = self.discarded.saturating_add(1);
+    }
+
+    fn presented(&mut self, ns: u64) {
+        self.pending = self.pending.saturating_sub(1);
+        self.shown = self.shown.saturating_add(1);
+        // A zero timestamp means the compositor had no usable clock value;
+        // count the presentation but do not let it poison intervals or FPS.
+        if ns == 0 {
+            return;
+        }
+        match self.first {
+            None => {
+                self.first = Some(ns);
+                self.last = ns;
+                self.timed = 1;
+            }
+            Some(_) => {
+                // Ignore duplicate or out-of-order timestamps: they must not
+                // produce a zero, negative or huge interval after wrapping.
+                if ns > self.last {
+                    let delta = ns - self.last;
+                    self.record_interval(delta);
+                    self.last = ns;
+                    self.timed = self.timed.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn record_interval(&mut self, delta_ns: u64) {
+        if delta_ns == 0 {
+            return;
+        }
+        if self.intervals.len() >= MAX_INTERVAL_SAMPLES {
+            self.intervals.pop_front();
+        }
+        self.intervals.push_back(delta_ns);
+        if delta_ns > HITCH_20_MS_NS {
+            self.hitches_over_20ms = self.hitches_over_20ms.saturating_add(1);
+        }
+        if delta_ns > HITCH_33_MS_NS {
+            self.hitches_over_33ms = self.hitches_over_33ms.saturating_add(1);
+        }
+        self.max_interval_ns = self.max_interval_ns.max(delta_ns);
+    }
+
+    fn fps(&self) -> Option<f64> {
+        let elapsed = self.last.checked_sub(self.first?)?;
+        (elapsed > 0 && self.timed > 1)
+            .then(|| (self.timed - 1) as f64 * 1e9 / elapsed as f64)
+    }
+
+    /// Nearest-rank percentiles over retained intervals. Returns `None` until
+    /// at least one valid forward interval exists.
+    fn interval_stats(&self) -> Option<IntervalStats> {
+        if self.intervals.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = self.intervals.iter().copied().collect();
+        sorted.sort_unstable();
+        let percentile_ms = |pct: usize| -> f64 {
+            let n = sorted.len();
+            let rank = (n * pct + 99) / 100; // ceil(n * pct / 100)
+            let idx = rank.saturating_sub(1).min(n - 1);
+            sorted[idx] as f64 / 1_000_000.0
+        };
+        Some(IntervalStats {
+            samples: sorted.len() as u64,
+            p50_ms: percentile_ms(50),
+            p95_ms: percentile_ms(95),
+            p99_ms: percentile_ms(99),
+            max_interval_ms: self.max_interval_ns as f64 / 1_000_000.0,
+            hitches_over_20ms: self.hitches_over_20ms,
+            hitches_over_33ms: self.hitches_over_33ms,
+        })
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for State {
+    fn event(state: &mut Self, _: &WpPresentation, event: wp_presentation::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, ()> for State {
+    fn event(state: &mut Self, _: &WpPresentationFeedback, event: wp_presentation_feedback::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, .. } => {
+                let secs = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
+                let ns = secs
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(tv_nsec as u64);
+                state.timing.presented(ns);
+                // Python time.monotonic() is CLOCK_MONOTONIC on Linux. Never
+                // combine phase boundaries with a different compositor clock.
+                if let Some(trace) = state.presentation_trace.as_mut() {
+                    if state.presentation_clock != Some(libc::CLOCK_MONOTONIC as u32) {
+                        state.trace_error = Some("presentation clock is not monotonic".into());
+                    } else if ns != 0 {
+                        if let Err(e) = trace.write_all(&ns.to_be_bytes()) {
+                            state.trace_error = Some(format!("presentation trace: {e}"));
+                        }
+                    }
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => state.timing.discarded_feedback(),
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -768,12 +951,25 @@ fn watch_frame_file(path: &std::path::Path) -> Option<(i32, Vec<u8>)> {
     Some((fd, name))
 }
 
-fn drain_frame_events(fd: i32, expected: &[u8]) -> bool {
+/// Drain pending inotify events. Returns `(frame_ready, watch_alive)`; when the
+/// watch is gone (`IN_IGNORED` or a read error other than
+/// `EAGAIN`) the caller must fall back to polling the frame file.
+fn drain_frame_events(fd: i32, expected: &[u8]) -> (bool, bool) {
     let mut ready = false;
+    let mut alive = true;
     let mut buf = [0u8; 4096];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock
+                && err.kind() != std::io::ErrorKind::Interrupted
+            {
+                alive = false;
+            }
+            break;
+        }
+        if n == 0 {
             break;
         }
         let n = n as usize;
@@ -781,6 +977,12 @@ fn drain_frame_events(fd: i32, expected: &[u8]) -> bool {
         while off + 16 <= n {
             let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
             let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            if mask & libc::IN_IGNORED != 0 {
+                alive = false;
+            }
+            if mask & libc::IN_Q_OVERFLOW != 0 {
+                ready = true;
+            }
             let end = (off + 16 + len).min(n);
             let name_bytes = &buf[off + 16..end];
             let evname = name_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -790,7 +992,27 @@ fn drain_frame_events(fd: i32, expected: &[u8]) -> bool {
             off += 16 + len;
         }
     }
-    ready
+    (ready, alive)
+}
+
+fn wayland_disconnected(events: libc::c_short) -> bool {
+    events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
+// Keep only the latest publication while waiting for feedback. Resume after
+// 50 ms even if the compositor stops delivering presentation events.
+fn pace_ready(pending: u64, elapsed: Duration) -> bool {
+    pending == 0 || elapsed >= Duration::from_millis(50)
+}
+
+/// Metadata stamp used to poll the frame file when inotify is unavailable or lost.
+fn frame_file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    frame_stamp(&std::fs::metadata(path).ok()?)
+}
+
+fn frame_stamp(meta: &std::fs::Metadata) -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.ino(), meta.modified().ok()?))
 }
 
 /// Upper bound on pooled buffers held for reuse between frames.
@@ -828,6 +1050,14 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         state.compositor = Some(compositor);
         state.shm = Some(shm);
         state.wm_base = Some(wm_base);
+        if let Some(path) = std::env::var_os("ALR_PRESENT_TRACE") {
+            state.presentation_trace = Some(File::create_new(path)
+                .map_err(|e| format!("create presentation trace: {e}"))?);
+        }
+        if state.presentation_trace.is_some() || std::env::var_os("ALR_PRESENT_STATS").is_some()
+            || std::env::var("ALR_WINDOW_PACE").as_deref() == Ok("1") {
+            state.presentation = globals.bind::<WpPresentation, _, _>(&qh, 1..=1, ()).ok();
+        }
         state.viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
         if let Some(path) = stream {
             state.image_size = (opts.width, opts.height);
@@ -922,21 +1152,30 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut frame_watch = stream.and_then(watch_frame_file);
     let mut image_ready = stream.is_some();
     let mut have_image = false;
-    let mut current = if direct_capable {
+    let mut direct_active = direct_capable;
+    let mut poll_stamp: Option<(u64, std::time::SystemTime)> = None;
+    let mut current = if direct_active {
         None
     } else {
         Some(acquire_frame(&shm, &qh, &mut free, w, h, None)?)
     };
     let mut shown_size: Option<(i32, i32)> = None;
+    let paced = std::env::var("ALR_WINDOW_PACE").as_deref() == Ok("1");
+    let mut last_commit = Instant::now();
     let mut frames = 0u32;
+    let mut teardown_error: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
     while Instant::now() < deadline && !state.close_requested {
         if let Some(done) = guest_done {
             if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) { break; }
         }
+        if let Some(err) = state.trace_error.take() {
+            teardown_error = Some(err);
+            break;
+        }
         let mut dirty = false;
-        if direct_capable {
-            // Reap buffers the compositor has released.
+        // Reap buffers the compositor has released.
+        {
             let mut i = 0;
             while i < file_slots.len() {
                 if !file_slots[i].busy.load(Ordering::Acquire) {
@@ -947,13 +1186,25 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        if image_ready && !direct_capable {
+        // Without an inotify watch (unavailable or lost), poll the frame file.
+        if frame_watch.is_none() && !image_ready {
+            if let Some(path) = stream {
+                let stamp = frame_file_stamp(path);
+                if stamp.is_some() && stamp != poll_stamp {
+                    image_ready = true;
+                }
+            }
+        }
+        if image_ready && !direct_active {
             image_ready = false;
             if let Some(path) = stream {
                 if let Ok(mut source) = File::open(path) {
                     if source.read_exact(&mut read_buf).is_ok() {
                         have_image = true;
                         dirty = true;
+                        if frame_watch.is_none() {
+                            poll_stamp = source.metadata().ok().as_ref().and_then(frame_stamp);
+                        }
                     }
                 }
             }
@@ -964,7 +1215,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 (w, h) = size;
                 state.surface_size = size;
                 resize_configured = Some([w, h]);
-                if direct_capable {
+                if direct_active {
                     if let Some(vp) = &viewport {
                         vp.set_destination(w, h);
                     }
@@ -974,7 +1225,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        if direct_capable && image_ready && state.configured && file_slots.len() < 6 {
+        if direct_active && image_ready && state.configured && file_slots.len() < 6
+            && (!paced || pace_ready(state.timing.pending, last_commit.elapsed())) {
             if let (Some(path), Some(format)) = (stream, direct_format) {
                 let mut opened = None;
                 if let Ok(file) = File::options().read(true).write(true).open(path) {
@@ -1004,21 +1256,36 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                     }
                 }
                 if let Some(slot) = opened {
+                    if frame_watch.is_none() {
+                        poll_stamp = slot.file.metadata().ok().as_ref().and_then(frame_stamp);
+                    }
                     if let Some(vp) = &viewport {
                         vp.set_destination(w, h);
                     }
                     surface.attach(Some(&slot.buffer), 0, 0);
                     surface.damage(0, 0, w, h);
+                    if let Some(p) = &state.presentation {
+                        p.feedback(&surface, &qh, ());
+                        state.timing.feedback_created();
+                    }
                     surface.commit();
                     frames += 1;
+                    if paced { last_commit = Instant::now(); }
                     file_slots.push(slot);
                     image_ready = false;
                 } else {
-                    image_ready = false;
+                    // Direct buffer setup failed: fall back to the read/render path.
+                    image_ready = true;
+                    direct_active = false;
+                    if let Some(vp) = &viewport {
+                        vp.set_destination(-1, -1);
+                    }
+                    // Retry this publication through the CPU path before committing.
+                    continue;
                 }
             }
         }
-        if !direct_capable {
+        if !direct_active {
             if dirty {
                 if let Some(old) = current.take() {
                     recycle(&mut free, old, MAX_FREE_BUFFERS);
@@ -1032,19 +1299,27 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                     slot.busy.store(true, Ordering::Release);
                     surface.attach(Some(&slot.buffer), 0, 0);
                     surface.damage(0, 0, w, h);
+                    if let Some(p) = &state.presentation {
+                        p.feedback(&surface, &qh, ());
+                        state.timing.feedback_created();
+                    }
                     surface.commit();
                     frames += 1;
                     shown_size = Some((w, h));
                 }
             }
         }
-        event_queue.flush().map_err(|e| format!("flush: {e}"))?;
+        if let Err(e) = event_queue.flush() {
+            teardown_error = Some(format!("Wayland flush failed: {e}"));
+            break;
+        }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let timeout_ms = remaining.as_millis().min(20).max(1) as i32;
+        let max_wait = if stream.is_some() && frame_watch.is_none() { 4 } else { 20 };
+        let timeout_ms = remaining.as_millis().clamp(1, max_wait) as i32;
         let mut guard = event_queue.prepare_read();
         let wayland_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd()).unwrap_or(-1);
         let inotify_fd = frame_watch.as_ref().map(|(fd, _)| *fd).unwrap_or(-1);
@@ -1054,16 +1329,41 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 libc::pollfd { fd: inotify_fd, events: libc::POLLIN, revents: 0 },
             ];
             let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
-            if n > 0 {
-                if wayland_fd >= 0 && (fds[0].revents & libc::POLLIN) != 0 {
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    teardown_error = Some(format!("Wayland poll failed: {err}"));
+                    break;
+                }
+            } else if n > 0 {
+                if wayland_disconnected(fds[0].revents) {
+                    teardown_error = Some("Wayland connection lost".into());
+                    break;
+                }
+                if fds[0].revents & libc::POLLIN != 0 {
                     if let Some(g) = guard.take() {
-                        let _ = g.read();
+                        use wayland_client::backend::WaylandError;
+                        match g.read() {
+                            Ok(_) => {}
+                            Err(WaylandError::Io(e)) if matches!(e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                            Err(e) => {
+                                teardown_error = Some(format!("Wayland read failed: {e}"));
+                                break;
+                            }
+                        }
                     }
                 }
-                if inotify_fd >= 0 && (fds[1].revents & libc::POLLIN) != 0 {
+                if inotify_fd >= 0 && fds[1].revents != 0 {
                     if let Some((_, name)) = frame_watch.as_ref() {
-                        if drain_frame_events(inotify_fd, name) {
+                        let (ready, alive) = drain_frame_events(inotify_fd, name);
+                        if ready {
                             image_ready = true;
+                        }
+                        if !alive || (fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                            if let Some((fd, _)) = frame_watch.take() {
+                                unsafe { libc::close(fd); }
+                            }
                         }
                     }
                 }
@@ -1071,7 +1371,10 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         } else {
             std::thread::sleep(Duration::from_millis(timeout_ms as u64));
         }
-        event_queue.dispatch_pending(&mut state).map_err(|e| format!("dispatch: {e}"))?;
+        if let Err(e) = event_queue.dispatch_pending(&mut state) {
+            teardown_error = Some(format!("Wayland dispatch failed: {e}"));
+            break;
+        }
     }
 
     if let Some((fd, _)) = frame_watch.take() {
@@ -1110,9 +1413,29 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     for slot in file_slots.drain(..) {
         destroy_file_slot(slot);
     }
-    let _ = event_queue.roundtrip(&mut state);
-    let _ = event_queue.flush();
+    // Clean up local resources first, then flush the destroys. If the loop
+    // already failed, avoid waiting on another roundtrip against a dead socket;
+    // otherwise a teardown disconnect is also a presenter failure.
+    let teardown_result = if teardown_error.is_none() {
+        event_queue
+            .roundtrip(&mut state)
+            .map_err(|e| format!("Wayland teardown roundtrip failed: {e}"))
+            .and_then(|_| {
+                event_queue
+                    .flush()
+                    .map_err(|e| format!("Wayland teardown flush failed: {e}"))
+            })
+    } else {
+        let _ = event_queue.flush();
+        Ok(())
+    };
+    if let Some(e) = teardown_error {
+        return Err(e);
+    }
+    teardown_result?;
 
+    let interval_stats = state.timing.interval_stats();
+    let stats_present = state.presentation.is_some();
     Ok(WindowReport {
         ok: configured && frames > 0,
         display,
@@ -1122,8 +1445,21 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         stride,
         configured,
         frames_committed: frames,
+        frames_presented: state.presentation.as_ref().map(|_| state.timing.shown),
+        frames_discarded: state.presentation.as_ref().map(|_| state.timing.discarded),
+        presented_fps: state.timing.fps(),
+        presented_interval_samples: stats_present
+            .then(|| interval_stats.as_ref().map_or(0, |s| s.samples)),
+        presented_p50_ms: interval_stats.as_ref().map(|s| s.p50_ms),
+        presented_p95_ms: interval_stats.as_ref().map(|s| s.p95_ms),
+        presented_p99_ms: interval_stats.as_ref().map(|s| s.p99_ms),
+        presented_max_interval_ms: interval_stats.as_ref().map(|s| s.max_interval_ms),
+        presented_hitches_over_20ms: stats_present.then(|| interval_stats.as_ref().map_or(0, |s| s.hitches_over_20ms)),
+        presented_hitches_over_33ms: stats_present.then(|| interval_stats.as_ref().map_or(0, |s| s.hitches_over_33ms)),
+        presented_pending_feedback: stats_present.then(|| state.timing.pending),
         duration_ms: t0.elapsed().as_millis() as u64,
-        mode: "xdg-shell toplevel with wl_shm ARGB8888 buffer (rendered locally)".into(),
+        mode: if direct_active { "xdg-shell toplevel with direct wl_shm and viewporter" }
+            else { "xdg-shell toplevel with wl_shm ARGB8888 buffer (rendered locally)" }.into(),
         compositor: state.compositor.is_some(),
         shm: state.shm.is_some(),
         xdg_wm_base: state.wm_base.is_some(),
@@ -1134,4 +1470,207 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         resize_configured,
         draw_ops: opts.draw_ops.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_counts_intervals_without_discarded_frames() {
+        let mut t = PresentationTiming::default();
+        assert_eq!(t.fps(), None);
+        t.presented(20_000_000);
+        t.discarded += 1;
+        assert_eq!(t.fps(), None);
+        t.presented(40_000_000);
+        assert_eq!(t.fps(), Some(50.0));
+    }
+
+    #[test]
+    fn presented_intervals_report_percentiles_and_hitches() {
+        let mut t = PresentationTiming::default();
+        t.feedback_created();
+        let mut ts = 1_000_000_000u64;
+        t.presented(ts);
+        let intervals_ms = [10, 10, 10, 10, 10, 10, 10, 10, 10, 15, 20, 30, 40];
+        for ms in intervals_ms {
+            ts += ms * 1_000_000;
+            t.feedback_created();
+            t.presented(ts);
+        }
+        let s = t.interval_stats().expect("intervals recorded");
+        assert_eq!(s.samples, intervals_ms.len() as u64);
+        assert_eq!(s.p50_ms, 10.0);
+        assert_eq!(s.p95_ms, 40.0);
+        assert_eq!(s.p99_ms, 40.0);
+        assert_eq!(s.max_interval_ms, 40.0);
+        assert_eq!(s.hitches_over_20ms, 2, "30 ms and 40 ms intervals");
+        assert_eq!(s.hitches_over_33ms, 1, "only 40 ms exceeds 33 ms");
+        assert_eq!(t.pending, 0);
+        assert_eq!(t.discarded, 0);
+        assert_eq!(t.shown, intervals_ms.len() as u64 + 1);
+    }
+
+    #[test]
+    fn interval_samples_are_bounded() {
+        let mut t = PresentationTiming::default();
+        let mut ts = 0u64;
+        let total = MAX_INTERVAL_SAMPLES as u64 + 100;
+        for _ in 0..=total {
+            ts += 16_000_000;
+            t.presented(ts);
+        }
+        assert_eq!(t.intervals.len(), MAX_INTERVAL_SAMPLES);
+        assert_eq!(t.interval_stats().unwrap().samples, MAX_INTERVAL_SAMPLES as u64);
+        assert_eq!(t.shown, total + 1);
+        assert_eq!(t.timed, total + 1);
+    }
+
+    #[test]
+    fn zero_and_out_of_order_timestamps_are_ignored_safely() {
+        let mut t = PresentationTiming::default();
+        t.feedback_created();
+        t.presented(0);
+        assert_eq!(t.shown, 1);
+        assert_eq!(t.timed, 0);
+        assert_eq!(t.first, None);
+        assert_eq!(t.pending, 0);
+        assert!(t.interval_stats().is_none());
+
+        t.presented(2_000_000_000);
+        t.presented(0);
+        t.presented(1_000_000_000); // out of order earlier than last
+        t.presented(2_000_000_000); // duplicate
+        assert!(t.intervals.is_empty(), "no bogus zero or negative intervals");
+        assert_eq!(t.first, Some(2_000_000_000));
+        assert_eq!(t.last, 2_000_000_000);
+        assert_eq!(t.timed, 1);
+
+        t.presented(2_016_000_000);
+        let s = t.interval_stats().expect("valid forward interval");
+        assert_eq!(s.samples, 1);
+        assert_eq!(s.p50_ms, 16.0);
+        assert_eq!(s.p95_ms, 16.0);
+        assert_eq!(s.p99_ms, 16.0);
+        assert_eq!(t.timed, 2);
+        assert_eq!(t.fps(), Some(62.5));
+    }
+
+    #[test]
+    fn pending_and_discarded_feedback_are_tracked() {
+        let mut t = PresentationTiming::default();
+        t.feedback_created();
+        t.feedback_created();
+        assert_eq!(t.pending, 2);
+        t.discarded_feedback();
+        assert_eq!(t.discarded, 1);
+        assert_eq!(t.pending, 1);
+        t.presented(5_000_000);
+        assert_eq!(t.pending, 0);
+        assert_eq!(t.discarded, 1);
+        assert!(t.intervals.is_empty());
+        // Extra events without a pending request must not underflow.
+        t.discarded_feedback();
+        t.presented(6_000_000);
+        assert_eq!(t.pending, 0);
+        assert_eq!(t.discarded, 2);
+        assert_eq!(t.shown, 2);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "alr-window-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn inotify_watch_reports_renamed_frame() {
+        let dir = temp_dir("watch");
+        let frame = dir.join("frame.rgba");
+        let Some((fd, name)) = watch_frame_file(&frame) else {
+            // inotify unavailable: caller falls back to polling.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let tmp = dir.join("frame.tmp");
+        std::fs::write(&tmp, b"abcd").unwrap();
+        std::fs::rename(&tmp, &frame).unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            let (r, alive) = drain_frame_events(fd, &name);
+            assert!(alive);
+            if r {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::close(fd); }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ready, "expected IN_MOVED_TO for frame.rgba");
+    }
+
+    #[test]
+    fn drain_reports_dead_watch_on_ignored_and_bad_fd() {
+        // Synthetic inotify_event with IN_IGNORED through a pipe.
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) }, 0);
+        let mut ev = [0u8; 16];
+        ev[0..4].copy_from_slice(&1u32.to_ne_bytes()); // wd
+        ev[4..8].copy_from_slice(&libc::IN_IGNORED.to_ne_bytes());
+        let written = unsafe { libc::write(fds[1], ev.as_ptr() as *const libc::c_void, ev.len()) };
+        assert_eq!(written, 16);
+        let (ready, alive) = drain_frame_events(fds[0], b"frame");
+        assert!(!ready);
+        assert!(!alive, "IN_IGNORED must mark the watch lost");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let (ready, alive) = drain_frame_events(-1, b"frame");
+        assert!(!ready);
+        assert!(!alive, "read error other than EAGAIN must mark the watch lost");
+    }
+
+    #[test]
+    fn wayland_poll_and_pacing() {
+        assert!(!wayland_disconnected(libc::POLLIN));
+        for flag in [libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
+            assert!(wayland_disconnected(flag | libc::POLLIN));
+        }
+        assert!(pace_ready(0, Duration::ZERO));
+        assert!(!pace_ready(1, Duration::from_millis(20)));
+        assert!(pace_ready(1, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn watch_unavailable_when_dir_missing() {
+        let dir = temp_dir("missing");
+        let frame = dir.join("frame.rgba");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(watch_frame_file(&frame).is_none());
+    }
+
+    #[test]
+    fn frame_stamp_changes_after_rewrite() {
+        let dir = temp_dir("stamp");
+        let frame = dir.join("frame.rgba");
+        assert!(frame_file_stamp(&frame).is_none());
+        std::fs::write(&frame, b"abcd").unwrap();
+        let first = frame_file_stamp(&frame).expect("stamp after write");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&frame, b"efgh").unwrap();
+        let second = frame_file_stamp(&frame).expect("stamp after rewrite");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first.0, second.0);
+        assert_ne!(first, second, "rewrite must change mtime stamp");
+    }
 }

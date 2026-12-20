@@ -546,17 +546,17 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
             return Err(format!("mount tmpfs /tmp: {}", last_err()));
         }
     }
-    // Share a dedicated directory on the host's /dev/shm with the guest so
-    // high-bandwidth frame exchange does not touch the root filesystem.
-    let shm_src = PathBuf::from("/dev/shm/alr-frames");
-    let _ = std::fs::create_dir_all(&shm_src);
+    // Only framework activities have a presenter or frame sink.
+    let Some(shm_src) = std::env::var_os("ALR_INTERNAL_FRAME_DIR") else { return Ok(()) };
+    std::env::remove_var("ALR_INTERNAL_FRAME_DIR");
+    let shm_src = PathBuf::from(shm_src);
     let shm_dst = sysroot.join("dev/alr-frames");
-    let _ = std::fs::create_dir_all(&shm_dst);
+    std::fs::create_dir_all(&shm_dst).map_err(|e| format!("frame mount directory: {e}"))?;
     let csrc = CString::new(shm_src.to_string_lossy().as_bytes()).unwrap();
     let cdst = CString::new(shm_dst.to_string_lossy().as_bytes()).unwrap();
     unsafe {
         if mount(csrc.as_ptr(), cdst.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0 {
-            return Err(format!("bind /dev/shm/alr-frames: {}", last_err()));
+            return Err(format!("bind frame directory: {}", last_err()));
         }
     }
     Ok(())

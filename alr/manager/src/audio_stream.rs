@@ -12,8 +12,20 @@ const POLL: Duration = Duration::from_millis(20);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const QUEUE: usize = 8;
 
+/// Opt-in graceful drain budget. The bounded queue holds up to
+/// QUEUE * 64 KiB = 512 KiB, which at 48 kHz / s16 / 2 ch (192 KiB/s) needs
+/// ~2.7 s to drain. The 2 s default can force-kill pw-cat on Quit.
+fn drain_timeout() -> Duration {
+    std::env::var("ALR_AUDIO_DRAIN_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DRAIN_TIMEOUT)
+}
+
 pub struct Output {
     path: PathBuf,
+    waker: UnixDatagram,
     stop: mpsc::Sender<()>,
     cancel: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -24,14 +36,17 @@ impl Output {
         let path = dir.join("alr-audio");
         let _ = std::fs::remove_file(&path);
         let socket = UnixDatagram::bind(&path).map_err(|e| format!("bind audio: {e}"))?;
-        socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+        // Block in recv when idle; Drop wakes the worker with an empty datagram.
+        let waker = UnixDatagram::unbound().map_err(|e| format!("waker audio: {e}"))?;
+        waker.connect(&path).map_err(|e| format!("connect audio: {e}"))?;
+        waker.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (stop, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let worker = thread::spawn(move || {
             if let Err(e) = play(socket, rx, flag) { eprintln!("alr: audio: {e}"); }
         });
-        Ok(Self { path, stop, cancel, worker: Some(worker) })
+        Ok(Self { path, waker, stop, cancel, worker: Some(worker) })
     }
 }
 
@@ -39,8 +54,9 @@ impl Drop for Output {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         let _ = self.stop.send(());
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.waker.send(&[]);
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -105,7 +121,7 @@ impl Player {
     /// Queues bytes without ever blocking on the pipe; bounded by cancel/timeout.
     fn feed(&mut self, bytes: &[u8], cancel: &AtomicBool) -> Result<bool, String> {
         let mut pending = bytes.to_vec();
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        let deadline = Instant::now() + drain_timeout();
         loop {
             if cancel.load(Ordering::Relaxed) { return Ok(false); }
             if let Some(msg) = self.error.lock().unwrap().clone() { return Err(msg); }
@@ -129,7 +145,7 @@ impl Player {
     /// Closes stdin so the child sees EOF, then waits (bounded) for exit.
     fn finish(mut self) -> Result<(), String> {
         drop(self.tx.take());
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        let deadline = Instant::now() + drain_timeout();
         let status = loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -186,5 +202,46 @@ impl Drop for Player {
         }
         let _ = self.child.wait();
         self.join_writer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("alr-audio-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn drop_wakes_idle_blocking_consumer() {
+        let dir = test_dir("idle");
+        let out = Output::start(&dir).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        drop(out);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!dir.join("alr-audio").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zero_length_wake_is_ignored() {
+        let dir = test_dir("wake");
+        let out = Output::start(&dir).unwrap();
+        let sender = UnixDatagram::unbound().unwrap();
+        sender.connect(dir.join("alr-audio")).unwrap();
+        sender.send(&[]).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        drop(out);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
