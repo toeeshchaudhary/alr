@@ -1,4 +1,4 @@
-TEST max 
+TEST max
 timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
 warmup_ms=189.855 warmup_ns=189855388 warmup_checksum=d0506c07411a2f00
 rep=1 kernel_ms=608.505 kernel_ns=608505205 rep_checksum=59c120a59a22af35
@@ -7,7 +7,7 @@ rep=3 kernel_ms=600.847 kernel_ns=600846776 rep_checksum=59c120a59a22af35
 median_ms=600.847 min_ms=576.012 max_ms=608.505 checksum_match=true
 checksum=59c120a59a22af35
 alr art: dalvikvm64 finished ok in 4410 ms (real ART from Android 16 system image)
-TEST cortex-a76 
+TEST cortex-a76
 timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
 warmup_ms=63.655 warmup_ns=63655368 warmup_checksum=d0506c07411a2f00
 rep=1 kernel_ms=196.842 kernel_ns=196842262 rep_checksum=59c120a59a22af35

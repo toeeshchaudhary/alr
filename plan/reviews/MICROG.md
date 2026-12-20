@@ -133,9 +133,9 @@ services. The full modified file is `MiniRuntime.java.new`; the diff:
 --- a/MiniRuntime.java
 +++ b/MiniRuntime.java
 @@ -53,6 +53,18 @@
- 
+
      private static final String TAG = "ALRMini";
- 
+
 +    // The GMS-compatible provider has no APK of its own; these values make
 +    // getPackageInfo("com.google.android.gms") plausible for apps that gate
 +    // features on Play services being installed. ALR_MICROG=0 restores the
@@ -154,7 +154,7 @@ services. The full modified file is `MiniRuntime.java.new`; the diff:
 @@ -262,6 +274,92 @@
          setField(appInfo, "splitPublicSourceDirs", dirs);
      }
- 
+
 +    /**
 +     * ApplicationInfo for the in-process GMS-compatible provider.
 +     *
@@ -247,7 +247,7 @@ services. The full modified file is `MiniRuntime.java.new`; the diff:
 @@ -509,6 +607,24 @@
                  }
              };
- 
+
 +            // Resolve the installed-package transaction numbers from the running
 +            // framework instead of hardcoding AOSP's ordering, which shifts
 +            // between releases. Missing fields leave the old behaviour intact.

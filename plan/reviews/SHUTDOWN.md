@@ -84,7 +84,7 @@ All three patches apply cleanly with `patch -p0` (verified by dry run). Defaults
 @@ -127,6 +127,13 @@
  const HITCH_20_MS_NS: u64 = 20_000_000;
  const HITCH_33_MS_NS: u64 = 33_000_000;
- 
+
 +/// Opt-in strict teardown. With this set, a Wayland flush/dispatch error after
 +/// the connection is up runs the normal close/signal/drop sequence instead of
 +/// returning early with live buffers, an open inotify fd and held input events.
@@ -115,7 +115,7 @@ All three patches apply cleanly with `patch -p0` (verified by dry run). Defaults
 +            }
 +            return Err(format!("flush: {e}"));
 +        }
- 
+
          let remaining = deadline.saturating_duration_since(Instant::now());
          if remaining.is_zero() {
 @@ -1307,7 +1321,13 @@
@@ -131,7 +131,7 @@ All three patches apply cleanly with `patch -p0` (verified by dry run). Defaults
 +            return Err(format!("dispatch: {e}"));
 +        }
      }
- 
+
      if let Some((fd, _)) = frame_watch.take() {
 @@ -1348,6 +1368,9 @@
      }
@@ -140,7 +140,7 @@ All three patches apply cleanly with `patch -p0` (verified by dry run). Defaults
 +    if let Some(e) = teardown_error {
 +        return Err(e);
 +    }
- 
+
      let interval_stats = state.timing.interval_stats();
      let stats_present = state.presentation.is_some();
 ```
@@ -189,7 +189,7 @@ All three patches apply cleanly with `patch -p0` (verified by dry run). Defaults
 @@ -12,6 +12,17 @@
  const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
  const QUEUE: usize = 8;
- 
+
 +/// Opt-in graceful drain budget. The bounded queue holds up to
 +/// QUEUE * 64 KiB = 512 KiB, which at 48 kHz / s16 / 2 ch (192 KiB/s) needs
 +/// ~2.7 s to drain. The 2 s default can force-kill pw-cat on Quit.

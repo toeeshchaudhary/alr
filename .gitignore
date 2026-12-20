@@ -17,3 +17,9 @@ compile_commands.json
 dist/
 /docs/
 /platform/
+
+# local reference checkouts (e.g. wsa-next reference)
+/temp/
+
+# Generated from the Java CPU benchmark fixture
+/scripts/dbtbench/out/

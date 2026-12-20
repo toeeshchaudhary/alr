@@ -98,19 +98,44 @@ invalidation for GPU readback. Set `ALR_VK_NO_IMPORT=1` to force the fallback
 or `ALR_VK_PROFILE=1` for host timing and allocation logs. Rebuild both
 sides together whenever the bridge changes.
 
-Frame exchange uses a host tmpfs directory, `/dev/shm/alr-frames`, bind-mounted
+Two opt-in transport experiments are available. `ALR_VK_BATCH_IO=1` reads
+multiple requests together and coalesces replies. `ALR_VK_BATCH_RELEASES=1`
+also queues selected void resource releases in order before the next
+synchronous operation. Leave both unset for the baseline. Neither has
+demonstrated a repeatable throughput gain in the 1080p gameplay sample.
+
+Each locked sysroot has a private frame directory under `/dev/shm`. ALR prints
+the path on stderr and returns `frame_directory` in activity JSON. It is mounted
 as `/dev/alr-frames` inside the guest. The manager presents guest frames
 directly as wl_shm buffers when the compositor supports `Xbgr8888`/`Abgr8888`
 and `wp_viewporter`, letting the compositor scale the image with no host pixel
 copy. The previous ARGB8888 shm scaling path remains the fallback; set
-`ALR_WINDOW_DIRECT=0` to force it. Set `ALR_FRAME_SINK=discard` to skip pixel export when measuring the render
-ceiling, `ALR_FRAME_STATS=1` for the small publication counter file, or
-`ALR_FRAME_TRACE=1` for per-frame guest timestamps in `frame.trace`.
-`ALR_DISPLAY_REFRESH` overrides the Android display refresh reported to apps
-(default 60 Hz).
+`ALR_WINDOW_DIRECT=0` to force it. Set `ALR_PRESENT_STATS=1` to request Wayland
+presentation feedback. Supported compositors report presented and discarded
+frames, pending feedback, FPS and hitch counts. The p50, p95 and p99 intervals
+cover the last 4,096 valid presentation intervals. Pending feedback at shutdown
+can leave fewer results than commits. `ALR_DISPLAY_REFRESH` sets both the
+Android display mode and display stats period (default 60 Hz).
 
-Measure frame publication on a running guest with
-`python3 scripts/alr-frame-rate.py /dev/shm/alr-frames --seconds 10`.
+For guest Vulkan timing, set `ALR_VK_GUEST_PROFILE=1` and look for
+`ALR-VK` in the Android logs. To test input wakeups or background frame
+file preparation independently, set `ALR_INPUT_INOTIFY=1` or
+`ALR_FRAME_EXPORT_POOL=1`. Both are experimental and disabled by default.
+See [the performance handoff](plan/NEXT.md) for tools and test procedures.
+
+For a headless NativeActivity benchmark, use `--no-window`. The default
+exports pixels. `ALR_FRAME_SINK=discard` skips Java export after GPU readback.
+`ALR_FRAME_SINK=no-readback` also skips the Vulkan transfer to CPU memory
+on the rebuilt host bridge. This mode preserves the semaphore wait and
+completion fence and intentionally produces no usable pixels. Verify
+`benchmark: skipping GPU readback` in the current run's Vulkan shim log.
+Set `ALR_FRAME_STATS=1` for a counter or `ALR_FRAME_TRACE=1` for timestamps
+of ImageReader callbacks with acquired frames. Analyze a completed trace
+before the next launch on that sysroot with
+`python3 scripts/alr-frame-trace.py "$FRAME_DIR/frame.trace" --warmup-seconds 10`.
+
+Set `FRAME_DIR` to the printed directory. Measure live publication with
+`python3 scripts/alr-frame-rate.py "$FRAME_DIR" --seconds 10`.
 This counts completed frame files before Wayland presentation. It can include
 identical frames and excludes any subsequent compositor delays.
 

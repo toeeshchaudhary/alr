@@ -4,4 +4,4 @@ Evidence/risk: ALR has no AOSP rebuild pipeline/SF/SystemUI/DisplayModeDirector;
 
 Test: run same scene with ALR_DISPLAY_REFRESH=60/240/1000 and compare stage timestamps (guest publish, getDisplayStats, host file read, Wayland frame/presentation feedback) to see interval quantization. Run dexcompat against sysroot for target APKs.
 
-Remaining: no builds/tests run; validate descriptor-template patch need against ALR Vulkan bridge; prototype dexcompat adaptation and bundle-install parser. 
+Remaining: no builds/tests run; validate descriptor-template patch need against ALR Vulkan bridge; prototype dexcompat adaptation and bundle-install parser.

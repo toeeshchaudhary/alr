@@ -81,7 +81,7 @@ no longer fits (resize).
 @@ -496,6 +497,45 @@
      if (s) { s->used = 0; s->image = 0; s->memory = 0; s->ahb = NULLPTR; }
  }
- 
+
 +/* ------------------------------------------------- opt-in async readback
 + * ALR_VK_READBACK_ASYNC=1 selects a double-buffered staging slot pipeline
 + * for wrap_vkQueueSignalReleaseImageANDROID. When unset or 0 the original
@@ -138,7 +138,7 @@ no longer fits (resize).
                                                     u32 swapchainUsage, u64* consumer, u64* producer);
 @@ -766,6 +811,7 @@
  static int g_engine_failed;
- 
+
  static void engine_reset(void) {
 +    slot_reset_all();
      g_pool = 0; g_cb_copy = 0; g_cb_signal = 0; g_fence = 0;
@@ -147,7 +147,7 @@ no longer fits (resize).
 @@ -816,8 +862,11 @@
      return 1;
  }
- 
+
 -static int engine_ensure_stage(void* device, u64 need) {
 -    if (g_stage && g_stage_size >= need) return 1;
 +/* Create one staging buffer (VkBuffer + device memory + mapped pointer) for
@@ -161,14 +161,14 @@ no longer fits (resize).
 @@ -829,11 +878,6 @@
          !g_real_vkAllocateMemory || !g_real_vkBindBufferMemory || !g_real_vkMapMemory ||
          !g_real_vkDestroyBuffer || !g_real_vkFreeMemory) return 0;
- 
+
 -    if (g_stage) {
 -        ((void (*)(void*, u64, const void*))g_real_vkDestroyBuffer)(device, g_stage, NULLPTR);
 -        ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, g_stage_mem, NULLPTR);
 -        g_stage = 0; g_stage_mem = 0; g_stage_size = 0; g_stage_ptr = NULLPTR;
 -    }
      if (need < 4096) need = 4096;
- 
+
      VkBufferCreateInfo bci = {0};
 @@ -842,12 +886,12 @@
      bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -177,7 +177,7 @@ no longer fits (resize).
 -        device, &bci, NULLPTR, &g_stage);
 +        device, &bci, NULLPTR, pb);
      if (rc != VK_SUCCESS) return 0;
- 
+
      VkMemoryRequirements req = {0, 0, 0, 0};
      ((void (*)(void*, VkBuffer, VkMemoryRequirements*))g_real_vkGetBufferMemoryRequirements)(
 -        device, g_stage, &req);
@@ -206,7 +206,7 @@ no longer fits (resize).
 +    *psize = req.size;
      return 1;
  }
- 
+
 +/* Destroy a staging buffer and its device memory. */
 +static void stage_release(void* device, VkBuffer b, VkDeviceMemory m) {
 +    ensure_real(&g_real_vkDestroyBuffer, "vkDestroyBuffer");
@@ -243,7 +243,7 @@ no longer fits (resize).
 @@ -918,6 +992,287 @@
          device, 1, &g_fence, 1, ~0UL);
  }
- 
+
 +/* ------------------------------------------------- per-slot copy engine
 + * Opt-in (ALR_VK_READBACK_ASYNC=1) path: double-buffered staging slots
 + * with per-slot command buffers, per-slot fences and a small state machine.
@@ -675,4 +675,3 @@ no longer fits (resize).
 +    if (pFence) *pFence = -1;
      return VK_SUCCESS;
  }
- 
