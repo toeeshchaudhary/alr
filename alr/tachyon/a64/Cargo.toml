@@ -1,0 +1,9 @@
+[package]
+name = "tachyon-a64"
+version = "0.1.0"
+edition = "2021"
+
+
+[dependencies]
+
+[workspace]
