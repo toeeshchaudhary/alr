@@ -1,0 +1,11 @@
+Files: bridge.c, generate.py (copies); report/RPC2.md (full report), report/REPORT.md.
+
+Evidence (source/perf log): pending buffer already coalesces queued records into one socket write (`bridge.c:190-220`); vkCmd* void is already no-reply (`bridge.c:536`, `generate.py:121`). PERF 2s hot list: vkCreateBuffer 3218 (VkResult+output, reply required), vkCmdPipelineBarrier 5003 (already deferred), vkBeginCommandBuffer 3096 (VkResult, output-free but API result consumed), vkResetCommandPool 1062 (VkResult), vkCreatePipelineLayout 19 (VkResult+output). So listed round-trip offenders are mostly not safely no-reply-eligible.
+
+Change (opt-in, ALR_VK_COALESCE=1): reuses existing NO_REPLY+CAP_RELEASE_BATCH; generate.py marks additional void/output-free destroy*/vkUpdateDescriptorSets as no-reply when coalesce is set; bridge.c enables negotiation/batch_io for ALR_VK_COALESCE. release_packet() falls back to transact() if not negotiated.
+
+Risk: only void calls elided; no new wire format; host still rejects NO_REPLY with map_fd/outputs/unnegotiated (`bridge.c:538`). No reply means no host-side negative-result log on that path; void API has no return.
+
+Test (lead): regenerate generated.h from generate.py; build guest+host; run with ALR_VK_COALESCE=1 vs off on same menu/world trace; confirm identical visuals and compare ALR_VK_PROFILE call/reply counts.
+
+Remaining: cannot remove replies for VkResult hot spots without result-batching protocol; descriptor/command-buffer churn needs deeper API-side reuse/pooling work.

@@ -1,0 +1,5 @@
+Files: report/PACING2.md and report/REPORT.md (full report); MiniRuntime.java patched opt-in only; window.rs inspected only.
+Evidence: Source inspection only; no build/run claimed. Verified: static ALR_DISPLAY_REFRESH default 60 (pre-patch MiniRuntime.java:32-42), single Display.Mode (:340-346), synthetic getDisplayStats period/nextVsync (:387-392), max buffers 4. Drift: window.rs now reports presented p50/p95/p99/discards (:141-241,:1366-1374); PACING.md omits export pool/discard sink and input FileObserver.
+Risk: ALR_EXTRA_DISPLAY_MODES adds modes only when set; defaults unchanged. An app may select the highest mode—intended experiment; never default-enable.
+How to test: Lead builds; unset smoke test, then ALR_DISPLAY_REFRESH=60 vs 240, =60+ALR_EXTRA_DISPLAY_MODES=240, plus sink/direct/input env A/Bs with ALR_FRAME_TRACE and ALR_PRESENT_STATS; compare publish vs presented intervals/discards.
+Remaining: dynamic wl_output refresh, wl_surface.frame gating, drop counters, matched native baseline.

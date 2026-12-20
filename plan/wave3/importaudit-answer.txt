@@ -1,0 +1,7 @@
+Patched mapped.h (header.map_offset=0 in fallback save_map) and import.h (direct.disabled; stale synthetic memory type maps to real). Full report: report/REPORT.md; audit: report/IMPORT.md.
+
+Evidence: mapped.h 32-39,82-104; import.h 21-155; vulkan_alr.c only coherent staging buffer (851-852,1019-1026). Verified coherent eligibility, seals, bounds, cleanup; ALR_VK_NO_IMPORT=1 reaches identical fallback. Found fallback stale map_offset (SIGBUS) and post-create_device-failure synthetic-type leak. RISK: hardcoded 4096 alignment assumption; no real host flush/invalidate in copies; coherent fallback can read stale GPU bytes; pending_import handoff/free outside copies; dirty.h and dirty_diff_test.c absent, so oracle/missed-write coverage UNKNOWN.
+
+How to test: map imported nonzero offset then fallback read/write; force query/device failures; non-coherent CPU<->GPU and coherent GPU-write reads; fd/map accounting; supply dirty files for negative tests.
+
+Remaining: wrapper-level visibility and real flush/invalidate, alignment check, omitted-wrapper cleanup, dirty.h/dirty_diff_test.c audit. No tests run; no perf claims; defaults unchanged.

@@ -1,0 +1,80 @@
+{
+  "name": "baseline",
+  "env": {
+    "ALR_DISPLAY_REFRESH": "240",
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_HOST_VULKAN": "1",
+    "ALR_MEMORY_MIB": "3072",
+    "ALR_QEMU_ARGS": "-cpu cortex-a76",
+    "ALR_VK_DIRECT_PACK": "0",
+    "ALR_VK_PROFILE": "1"
+  },
+  "exit": 0,
+  "scene": "1920x1080 @ 1",
+  "loaded": "  22.515 info  level   level loaded; PlayerLoaded sent",
+  "window": [
+    "wayland window: ALR \u2014 com.torchclient.game (1600x900 stride 6400) configured=true frames_committed=3422 in 77002 ms",
+    "Wayland presented=3422 discarded=0 fps=44.44",
+    "Wayland intervals p50=20.83ms p95=33.34ms p99=54.86ms samples=3421 over20ms=2519 over33ms=201 pending=0"
+  ],
+  "still": {
+    "duration_ns": 11964912839,
+    "duration_seconds": 11.964912839,
+    "end_monotonic": 4145.101076648,
+    "fps": 43.87829707281664,
+    "fps_median": 46.56531012915634,
+    "fps_p95": 31.351973756684888,
+    "fps_p99": 19.957439989977487,
+    "frame_ms_p50": 21.475214,
+    "frame_ms_p95": 31.898275400000006,
+    "frame_ms_p99": 50.11092127999999,
+    "phase": "still",
+    "presented": {
+      "duration_ns": 11958824000,
+      "duration_seconds": 11.958824,
+      "fps": 43.82503321533684,
+      "fps_median": 47.98464491362764,
+      "fps_p95": 30.353319641921907,
+      "fps_p99": 20.005985814317796,
+      "frame_ms_p50": 20.84,
+      "frame_ms_p95": 32.956800000000015,
+      "frame_ms_p99": 49.98504,
+      "samples": 526
+    },
+    "samples": 526,
+    "start_monotonic": 4133.098803942,
+    "trace_end_offset": 13192,
+    "trace_start_offset": 8984,
+    "trailing_incomplete_bytes": 0
+  },
+  "motion": {
+    "duration_ns": 11979653667,
+    "duration_seconds": 11.979653667,
+    "end_monotonic": 4157.101998201,
+    "fps": 47.66414922101771,
+    "fps_median": 48.252164266386885,
+    "fps_p95": 42.928687634501706,
+    "fps_p99": 39.52678042163184,
+    "frame_ms_p50": 20.724459,
+    "frame_ms_p95": 23.294451,
+    "frame_ms_p99": 25.300215899999984,
+    "phase": "motion",
+    "presented": {
+      "duration_ns": 11979614000,
+      "duration_seconds": 11.979614,
+      "fps": 47.66505569105832,
+      "fps_median": 47.99616030717542,
+      "fps_p95": 39.98960271928467,
+      "fps_p99": 39.8779763970839,
+      "frame_ms_p50": 20.835,
+      "frame_ms_p95": 25.006500000000003,
+      "frame_ms_p99": 25.0765,
+      "samples": 572
+    },
+    "samples": 572,
+    "start_monotonic": 4145.101592627,
+    "trace_end_offset": 17768,
+    "trace_start_offset": 13192,
+    "trailing_incomplete_bytes": 0
+  }
+}

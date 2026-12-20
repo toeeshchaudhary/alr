@@ -1,0 +1,33 @@
+{
+  "name": "game72",
+  "env": {
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_QEMU_ARGS": "-cpu cortex-a72"
+  },
+  "exit": 0,
+  "scene": "1920x1080 @ 1",
+  "loaded": "  23.289 info  level   level loaded; PlayerLoaded sent",
+  "window": [
+    "wayland window: ALR \u2014 com.torchclient.game (1600x900 stride 6400) configured=true frames_committed=3879 in 84002 ms",
+    "Wayland presented=3691 discarded=188 fps=43.93",
+    "Wayland intervals p50=20.83ms p95=25.05ms p99=50.00ms samples=3690 over20ms=2600 over33ms=114 pending=0"
+  ],
+  "still": {
+    "samples": 526,
+    "duration_s": 12.130020377,
+    "fps": 43.281048479973215,
+    "frame_ms_p50": 22.349045,
+    "frame_ms_p95": 28.398591200000002,
+    "frame_ms_p99": 36.937156919999985,
+    "elapsed_s": 12.160795290999886
+  },
+  "motion": {
+    "samples": 568,
+    "duration_s": 11.920656216,
+    "fps": 47.56449558867138,
+    "frame_ms_p50": 20.885321,
+    "frame_ms_p95": 23.1507364,
+    "frame_ms_p99": 25.43556404,
+    "elapsed_s": 11.938124418999905
+  }
+}

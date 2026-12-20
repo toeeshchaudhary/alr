@@ -1,0 +1,9 @@
+Files: main.rs only. Added split_qemu_args/qemu_extra_args (2339-2348); applied ALR_QEMU_ARGS after the qemu binary in run_in_sysroot (2239-2242), run_in_sysroot_output (2368-2371), and cmd_sysroot_exec daemons/target (2556, 2565, 2596, 2615, 2639-2643, 2654-2656, 2671-2673). Added a cfg(test) splitter test (3055-3073).
+
+Evidence: source inspection only; no build or test was run. Unset/empty yields an empty vector, so no argv entries are added and default behavior is unchanged.
+
+Risk: -cpu changes guest-visible features (HWCAP/hwcap2, /proc/cpuinfo, ART CPU detection), risking SIGILL or different code paths; -tb-size only changes TCG cache size and memory. Stray non-option tokens become the guest program.
+
+Test: same world/settings, alternating repeated 60 s runs for default, -tb-size 512M, -cpu max, -cpu cortex-a72, and -cpu max -tb-size 512M; record FPS, p95/p99 and startup, and capture guest HWCAP per arm.
+
+Remaining: matched native baseline, second Vulkan app, long soak, and a decision on defaults.

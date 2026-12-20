@@ -1,0 +1,9 @@
+Files: java/com/google/android/gms/** (GMS-compatible classes), build-java-helpers.sh (repo scripts/; compiles the whole bootstrap Java tree into miniruntime.jar), MiniRuntime.java.new plus MiniRuntime.patch (PackageManager reports com.google.android.gms 240000000 unless ALR_MICROG=0), fixture/GmsProbe.java, report/MICROG.md.
+
+Evidence (local only): all sources compile with javac --release 17 against android36.jar; the updated build script produced a 50 KB miniruntime.jar with classes.dex through D8; GmsProbe printed PASS on a desktop JVM with SDK stubs. No ART, Activity or APK run was done.
+
+Risk: apps pinning Google's signature, using internal zz*/binder classes, androidx overloads, Play Store or real OAuth will fail. Auth is synthetic; location is real only when LocationManager has a provider.
+
+How to test: rebuild, d8 GmsProbe with the provider, run via alr art (or ALR_FRAMEWORK_JAR/ALR_FRAMEWORK_MAIN), and launch a GMS-checking APK with ALR_MICROG unset and =0. If classes are invisible to the app loader, append mini.jar to BOOTCLASSPATH as described.
+
+Remaining: confirm classloader and package-manager transaction assumptions on device, then expand the surface from real APK triage.

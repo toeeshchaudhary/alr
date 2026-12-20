@@ -1,0 +1,6 @@
+Files: added `benchdriver.py` (stdlib-only, executable) + `report/REPORT.md`. Uses `alr-frame-trace.py`-compatible math (big-endian u64 ns deltas, linear percentile) as pure functions with `--test`.
+Evidence: `python3 -m py_compile benchdriver.py` and `python3 benchdriver.py --test` passed (9 tests). No live ALR/template run executed here (none provided); no runtime performance claim.
+Behavior: copies template->OUT/registry (fails if OUT exists), sets required ALR_* env (`ALR_PRESENT_STATS=1` only with `--window`), launches `alr run <pkg> --engine framework --seconds N`, logs to OUT/run.log, reaps/terminates, parses frame dir, waits for >=240 trace records, drives fixed taps+swipes via `>BBHH` input.events, waits for `PlayerLoaded sent`, records 12s still + 12s motion trace slices, samples /proc CPU for qemu-aarch64/alr-vk-host threads to OUT/metrics.json, copies latest.log, prints JSON summary.
+Risk: assumes `>BBHH` input layout and log/frame-dir conventions; fixed-timeout deterministic waits.
+Test: `python3 benchdriver.py --template REG --alr BIN --out DIR [--window|--no-window] [--set K=V]`.
+Remaining: lead run on real host/registry, confirm input/layout, repeat per PERFORMANCE.md.

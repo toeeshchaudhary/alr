@@ -1,0 +1,7 @@
+Files: report/SHUTDOWN.md (full findings), report/REPORT.md, three verified .diff files. No source copies were modified.
+
+Evidence (source only): Prior-disconnect panic — window.rs:1270/1310 return via `?` on a Wayland flush/dispatch error, skipping teardown at 1313-1349 (open inotify fd, leaked mmaps, held keys, stale buffers); next relaunch meets compositor-owned buffers and late wl_buffer.release via the busy Arc (326-339,884,900); panic label at main.rs:3250; main.rs:3243 create_new fails AlreadyExists after a prior close. Destroyed-mutex after Quit — audio_stream.rs:12-13,54,103,136-146: 8x64KiB queue (524288 B) at 192 KiB/s needs 2.73s but DRAIN_TIMEOUT=2s, so Quit force-kills pw-cat (143) before EOF drain; Player::drop kills before join_writer (189-193) while the shared Arc<Mutex> (104-106,116,162,178) is live; Java System.exit (MiniRuntime.java:438) races the pool hook (1137-1143).
+
+Fix (all opt-in, defaults unchanged): ALR_WINDOW_STRICT_SHUTDOWN routes errors through cleanup; ALR_SHUTDOWN_STRICT sends explicit stop and makes window.closed idempotent; ALR_AUDIO_DRAIN_MS extends graceful drain. Order: signal → guest exit → audio join → presenter join → slot/file teardown.
+
+Risk: low; only longer Quit drain when opted in. Test: release build, RUST_BACKTRACE=1, soak/resize/focus/disconnect/quit/relaunch, audio on/off, pool 0/1; distinguish causes per SHUTDOWN.md. No build or test ran. Remaining: busy-buffer lifetimes (899,1097,1340-1348), kill-before-join, Java exit race; native baseline still needed.

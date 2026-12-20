@@ -1,0 +1,92 @@
+{
+  "env": {
+    "ALR_DISPLAY_REFRESH": "240",
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_HOST_VULKAN": "1",
+    "ALR_MEMORY_MIB": "3072",
+    "ALR_QEMU_ARGS": "-cpu cortex-a76",
+    "ALR_VK_PROFILE": "1"
+  },
+  "still": {
+    "start_monotonic": 5101.852474847,
+    "end_monotonic": 5113.865156386,
+    "fps": 47.07354265440579,
+    "presented": {
+      "duration_ns": 11979444000,
+      "duration_seconds": 11.979444,
+      "fps": 47.03362843389056,
+      "fps_median": 47.99385678633135,
+      "fps_p95": 39.984246215145035,
+      "fps_p99": 34.588107664408575,
+      "frame_ms_p50": 20.836,
+      "frame_ms_p95": 25.00985,
+      "frame_ms_p99": 28.91251,
+      "samples": 565
+    },
+    "waits": {
+      "other": {
+        "count": 469,
+        "wall_ms": 95.35799999999999,
+        "cpu_ms": 4.155,
+        "peak_ms": 1.225,
+        "intervals": 5,
+        "calls": 215805,
+        "replies": 129817,
+        "mean_ms": 0.20332196162046906,
+        "mean_cpu_ms": 0.008859275053304905
+      },
+      "present": {
+        "count": 468,
+        "wall_ms": 887.895,
+        "cpu_ms": 5.519,
+        "peak_ms": 3.253,
+        "intervals": 5,
+        "calls": 215805,
+        "replies": 129817,
+        "mean_ms": 1.8972115384615384,
+        "mean_cpu_ms": 0.011792735042735043
+      }
+    }
+  },
+  "motion": {
+    "start_monotonic": 5113.865655044,
+    "end_monotonic": 5125.866131444,
+    "fps": 46.58848499708162,
+    "presented": {
+      "duration_ns": 11975243000,
+      "duration_seconds": 11.975243,
+      "fps": 46.58148404841828,
+      "fps_median": 47.99155348658636,
+      "fps_p95": 39.97233917388472,
+      "fps_p99": 39.8933093957626,
+      "frame_ms_p50": 20.837,
+      "frame_ms_p95": 25.0173,
+      "frame_ms_p99": 25.06686,
+      "samples": 559
+    },
+    "waits": {
+      "other": {
+        "count": 467,
+        "wall_ms": 110.11500000000001,
+        "cpu_ms": 4.124,
+        "peak_ms": 1.256,
+        "intervals": 5,
+        "calls": 234170,
+        "replies": 142031,
+        "mean_ms": 0.23579229122055675,
+        "mean_cpu_ms": 0.00883083511777302
+      },
+      "present": {
+        "count": 468,
+        "wall_ms": 916.42,
+        "cpu_ms": 5.423000000000001,
+        "peak_ms": 3.806,
+        "intervals": 5,
+        "calls": 234170,
+        "replies": 142031,
+        "mean_ms": 1.958162393162393,
+        "mean_cpu_ms": 0.01158760683760684
+      }
+    }
+  }
+}

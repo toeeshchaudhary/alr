@@ -1,0 +1,118 @@
+alr-vk: 4948.4 ms, 3165 calls, 185.5 ms in handlers, 759 token slots vkAllocateMemory=10/100.90ms vkCreateDevice=1/33.49ms vkEnumerateInstanceExtensionProperties=12/27.03ms vkFreeMemory=1/10.25ms vkBindImageMemory=57/2.15ms vkCreatePipelineLayout=8/1.83ms reads=6330 replies=2452 bytes=2469544
+alr-vk: 2001.4 ms, 16232 calls, 102.1 ms in handlers, 937 token slots vkWaitForFences=87/58.65ms vkAllocateMemory=2/9.52ms vkCreatePipelineLayout=20/5.30ms vkBeginCommandBuffer=1095/4.76ms vkQueueSubmit=175/3.05ms vkCreateComputePipelines=23/2.65ms reads=32464 replies=11057 bytes=2255112
+alr-fence: end_ns=5268465815712 source=other count=44 wall_ms=10.941 cpu_ms=0.384 peak_ms=1.237
+alr-fence: end_ns=5268465817486 source=present count=43 wall_ms=47.705 cpu_ms=0.397 peak_ms=2.049
+alr-vk: 2008.2 ms, 43954 calls, 218.4 ms in handlers, 937 token slots vkWaitForFences=241/161.91ms vkQueueSubmit=481/10.87ms vkBeginCommandBuffer=3001/9.80ms vkCmdPipelineBarrier=5045/5.59ms vkResetCommandPool=1080/3.75ms vkCreateBuffer=3245/3.61ms reads=87908 replies=29544 bytes=5350392
+alr-fence: end_ns=5270474051968 source=other count=120 wall_ms=33.423 cpu_ms=1.036 peak_ms=0.989
+alr-fence: end_ns=5270474054233 source=present count=121 wall_ms=128.491 cpu_ms=1.257 peak_ms=2.093
+alr-vk: 2003.3 ms, 43933 calls, 236.9 ms in handlers, 937 token slots vkWaitForFences=240/181.29ms vkQueueSubmit=480/9.84ms vkBeginCommandBuffer=3000/9.80ms vkCmdPipelineBarrier=5042/5.50ms vkCreateBuffer=3242/3.75ms vkResetCommandPool=1080/3.73ms reads=87866 replies=29528 bytes=5347520
+alr-fence: end_ns=5272477328813 source=other count=120 wall_ms=49.895 cpu_ms=1.047 peak_ms=1.213
+alr-fence: end_ns=5272477331017 source=present count=120 wall_ms=131.390 cpu_ms=1.220 peak_ms=2.287
+alr-vk: 2021.1 ms, 28514 calls, 132.2 ms in handlers, 937 token slots vkWaitForFences=155/93.68ms vkQueueSubmit=311/7.12ms vkBeginCommandBuffer=1949/6.56ms vkCmdPipelineBarrier=3271/4.00ms vkCreateBuffer=2101/2.72ms vkResetCommandPool=702/2.32ms reads=57028 replies=19164 bytes=3470904
+alr-fence: end_ns=5274498401333 source=other count=78 wall_ms=16.976 cpu_ms=0.679 peak_ms=1.271
+alr-fence: end_ns=5274498403417 source=present count=77 wall_ms=76.701 cpu_ms=0.758 peak_ms=2.306
+alr-vk: 2000.2 ms, 40626 calls, 193.3 ms in handlers, 937 token slots vkWaitForFences=222/135.75ms vkBeginCommandBuffer=2775/9.60ms vkQueueSubmit=444/9.58ms vkCmdPipelineBarrier=4662/6.51ms vkCreateBuffer=2997/4.31ms vkResetCommandPool=999/3.62ms reads=81252 replies=27306 bytes=4945272
+alr-fence: end_ns=5276498562307 source=other count=111 wall_ms=23.472 cpu_ms=1.066 peak_ms=1.039
+alr-fence: end_ns=5276498564531 source=present count=111 wall_ms=112.279 cpu_ms=1.060 peak_ms=2.188
+alr-vk: 2003.1 ms, 38580 calls, 203.1 ms in handlers, 937 token slots vkWaitForFences=223/145.13ms vkQueueSubmit=445/9.78ms vkBeginCommandBuffer=2776/9.66ms vkCmdPipelineBarrier=4349/6.28ms vkCreateBuffer=2790/4.30ms vkResetCommandPool=1008/3.74ms reads=77160 replies=26204 bytes=4673856
+alr-fence: end_ns=5278501625672 source=other count=111 wall_ms=20.754 cpu_ms=1.025 peak_ms=1.168
+alr-fence: end_ns=5278501627906 source=present count=112 wall_ms=124.373 cpu_ms=1.080 peak_ms=2.191
+alr-vk: 2231.6 ms, 12215 calls, 69.5 ms in handlers, 937 token slots vkWaitForFences=70/48.57ms vkBeginCommandBuffer=875/3.57ms vkCmdPipelineBarrier=1386/2.49ms vkQueueSubmit=140/2.49ms vkCreateBuffer=899/1.56ms vkResetCommandPool=306/1.33ms reads=24430 replies=8290 bytes=1481192
+alr-fence: end_ns=5280733212505 source=other count=35 wall_ms=9.132 cpu_ms=0.335 peak_ms=1.044
+alr-fence: end_ns=5280733214659 source=present count=35 wall_ms=39.436 cpu_ms=0.379 peak_ms=2.143
+alr-vk: 2005.5 ms, 33980 calls, 74.4 ms in handlers, 1412 token slots vkWaitForFences=63/36.62ms vkCmdPipelineBarrier=4849/5.44ms vkCreateBuffer=4536/4.91ms vkBeginCommandBuffer=988/4.49ms vkQueueSubmit=127/2.78ms vkCmdCopyBuffer=4392/2.57ms reads=67960 replies=23273 bytes=4233036
+alr-fence: end_ns=5282738711136 source=other count=32 wall_ms=7.836 cpu_ms=0.287 peak_ms=1.178
+alr-fence: end_ns=5282738713109 source=present count=31 wall_ms=28.779 cpu_ms=0.354 peak_ms=1.858
+alr-vk: 2013.1 ms, 45220 calls, 142.6 ms in handlers, 1412 token slots vkWaitForFences=106/89.68ms vkCreateBuffer=5068/7.14ms vkBeginCommandBuffer=1696/7.07ms vkQueueSubmit=212/6.70ms vkCmdPipelineBarrier=5687/6.67ms vkResetCommandPool=594/3.13ms reads=90440 replies=29086 bytes=5439508
+alr-fence: end_ns=5284751863461 source=other count=53 wall_ms=15.376 cpu_ms=0.507 peak_ms=1.264
+alr-fence: end_ns=5284751865746 source=present count=53 wall_ms=74.308 cpu_ms=0.584 peak_ms=3.118
+alr-vk: 2003.5 ms, 46239 calls, 210.1 ms in handlers, 1412 token slots vkWaitForFences=147/157.49ms vkBeginCommandBuffer=2337/8.76ms vkCmdPipelineBarrier=5051/6.33ms vkQueueSubmit=293/5.92ms vkCreateBuffer=4191/5.10ms vkResetCommandPool=792/3.76ms reads=92478 replies=28609 bytes=5301524
+alr-fence: end_ns=5286755351119 source=other count=73 wall_ms=16.362 cpu_ms=0.712 peak_ms=1.161
+alr-fence: end_ns=5286755353533 source=present count=74 wall_ms=141.133 cpu_ms=0.943 peak_ms=3.441
+alr-vk: 2009.3 ms, 41731 calls, 238.7 ms in handlers, 1412 token slots vkWaitForFences=181/180.74ms vkBeginCommandBuffer=2911/10.46ms vkQueueSubmit=363/9.29ms vkCmdPipelineBarrier=3628/5.58ms vkResetCommandPool=1001/4.71ms vkCreateBuffer=2554/3.89ms reads=83462 replies=25011 bytes=4785828
+alr-fence: end_ns=5288764653493 source=other count=91 wall_ms=16.337 cpu_ms=0.847 peak_ms=1.194
+alr-fence: end_ns=5288764655697 source=present count=90 wall_ms=164.406 cpu_ms=1.132 peak_ms=3.169
+alr-vk: 2000.4 ms, 41516 calls, 245.3 ms in handlers, 1412 token slots vkWaitForFences=183/185.74ms vkBeginCommandBuffer=2913/10.72ms vkQueueSubmit=365/9.52ms vkCmdPipelineBarrier=3594/5.51ms vkResetCommandPool=1001/4.84ms vkCreateBuffer=2518/4.12ms reads=83032 replies=24864 bytes=4759596
+alr-fence: end_ns=5290765045118 source=other count=91 wall_ms=15.503 cpu_ms=0.837 peak_ms=1.214
+alr-fence: end_ns=5290765046802 source=present count=92 wall_ms=170.238 cpu_ms=1.086 peak_ms=2.726
+alr-vk: 2003.3 ms, 41843 calls, 238.9 ms in handlers, 1412 token slots vkWaitForFences=178/178.48ms vkQueueSubmit=356/12.51ms vkBeginCommandBuffer=2848/10.12ms vkCmdPipelineBarrier=3725/5.67ms vkResetCommandPool=979/4.65ms vkCreateBuffer=2670/3.96ms reads=83686 replies=25137 bytes=4796084
+alr-fence: end_ns=5292768384530 source=other count=89 wall_ms=19.790 cpu_ms=0.776 peak_ms=1.270
+alr-fence: end_ns=5292768386524 source=present count=89 wall_ms=158.694 cpu_ms=1.081 peak_ms=3.174
+alr-vk: 2001.5 ms, 42315 calls, 250.2 ms in handlers, 1412 token slots vkWaitForFences=183/192.14ms vkBeginCommandBuffer=2943/10.17ms vkQueueSubmit=367/9.44ms vkCmdPipelineBarrier=3695/5.66ms vkResetCommandPool=1012/4.58ms vkCreateBuffer=2604/4.10ms reads=84630 replies=25357 bytes=4847560
+alr-fence: end_ns=5294769907150 source=other count=92 wall_ms=20.069 cpu_ms=0.829 peak_ms=1.131
+alr-fence: end_ns=5294769909014 source=present count=91 wall_ms=172.074 cpu_ms=1.058 peak_ms=3.208
+alr-vk: 2000.4 ms, 41632 calls, 234.4 ms in handlers, 1412 token slots vkWaitForFences=182/178.33ms vkBeginCommandBuffer=2912/10.33ms vkQueueSubmit=364/7.19ms vkCmdPipelineBarrier=3619/5.56ms vkResetCommandPool=1001/4.83ms vkCreateBuffer=2540/4.03ms reads=83264 replies=24930 bytes=4770532
+alr-fence: end_ns=5296770321962 source=other count=91 wall_ms=15.076 cpu_ms=0.818 peak_ms=1.074
+alr-fence: end_ns=5296770323695 source=present count=91 wall_ms=163.256 cpu_ms=1.074 peak_ms=3.246
+alr-vk: 2004.5 ms, 42527 calls, 257.9 ms in handlers, 1412 token slots vkWaitForFences=186/199.17ms vkBeginCommandBuffer=2976/10.35ms vkQueueSubmit=372/9.73ms vkCmdPipelineBarrier=3695/5.43ms vkResetCommandPool=1023/4.77ms vkCreateBuffer=2591/4.03ms reads=85054 replies=25465 bytes=4871044
+alr-fence: end_ns=5298774781614 source=other count=93 wall_ms=14.151 cpu_ms=0.838 peak_ms=1.214
+alr-fence: end_ns=5298774783858 source=present count=93 wall_ms=185.018 cpu_ms=1.037 peak_ms=2.772
+alr-vk: 2000.6 ms, 42010 calls, 257.0 ms in handlers, 1412 token slots vkWaitForFences=185/198.76ms vkBeginCommandBuffer=2945/10.21ms vkQueueSubmit=369/9.55ms vkCmdPipelineBarrier=3641/5.46ms vkResetCommandPool=1012/4.80ms vkCreateBuffer=2551/4.00ms reads=84020 replies=25160 bytes=4813600
+alr-fence: end_ns=5300775428101 source=other count=92 wall_ms=15.974 cpu_ms=0.836 peak_ms=1.125
+alr-fence: end_ns=5300775430285 source=present count=93 wall_ms=182.782 cpu_ms=1.126 peak_ms=2.517
+alr-vk: 2008.2 ms, 42357 calls, 247.4 ms in handlers, 1412 token slots vkWaitForFences=185/188.33ms vkBeginCommandBuffer=2975/10.37ms vkQueueSubmit=371/9.39ms vkCmdPipelineBarrier=3665/5.52ms vkResetCommandPool=1023/4.81ms vkCreateBuffer=2562/4.14ms reads=84714 replies=25355 bytes=4851564
+alr-fence: end_ns=5302783598269 source=other count=93 wall_ms=13.752 cpu_ms=0.839 peak_ms=1.002
+alr-fence: end_ns=5302783600493 source=present count=92 wall_ms=174.581 cpu_ms=1.061 peak_ms=3.239
+alr-vk: 2010.3 ms, 40545 calls, 237.9 ms in handlers, 1412 token slots vkWaitForFences=177/180.12ms vkBeginCommandBuffer=2817/10.21ms vkQueueSubmit=353/9.13ms vkCmdPipelineBarrier=3540/5.56ms vkResetCommandPool=968/4.76ms vkCreateBuffer=2501/4.09ms reads=81090 replies=24313 bytes=4650312
+alr-fence: end_ns=5304793902884 source=other count=88 wall_ms=15.901 cpu_ms=0.749 peak_ms=1.190
+alr-fence: end_ns=5304793905148 source=present count=89 wall_ms=164.224 cpu_ms=1.038 peak_ms=3.104
+alr-vk: 2002.6 ms, 46979 calls, 274.1 ms in handlers, 1412 token slots vkWaitForFences=203/216.92ms vkBeginCommandBuffer=3263/10.34ms vkQueueSubmit=407/7.81ms vkCmdPipelineBarrier=4102/5.32ms vkResetCommandPool=1122/4.63ms vkCreateBuffer=2897/3.99ms reads=93958 replies=28167 bytes=5386584
+alr-fence: end_ns=5306796478773 source=other count=102 wall_ms=16.930 cpu_ms=0.935 peak_ms=0.988
+alr-fence: end_ns=5306796481027 source=present count=101 wall_ms=199.985 cpu_ms=1.082 peak_ms=3.083
+alr-vk: 2003.2 ms, 46485 calls, 277.3 ms in handlers, 1412 token slots vkWaitForFences=196/220.31ms vkQueueSubmit=392/9.77ms vkBeginCommandBuffer=3136/9.75ms vkCmdPipelineBarrier=4171/5.30ms vkResetCommandPool=1078/4.52ms vkCreateBuffer=3010/4.05ms reads=92970 replies=27951 bytes=5326064
+alr-fence: end_ns=5308799693097 source=other count=98 wall_ms=16.364 cpu_ms=0.924 peak_ms=1.015
+alr-fence: end_ns=5308799695221 source=present count=98 wall_ms=203.944 cpu_ms=1.046 peak_ms=3.177
+alr-vk: 2008.2 ms, 47588 calls, 259.4 ms in handlers, 1412 token slots vkWaitForFences=190/202.10ms vkBeginCommandBuffer=3040/9.65ms vkQueueSubmit=380/9.24ms vkCmdPipelineBarrier=4456/5.73ms vkCreateBuffer=3333/4.41ms vkResetCommandPool=1045/4.40ms reads=95176 replies=28771 bytes=5463732
+alr-fence: end_ns=5310807916064 source=other count=95 wall_ms=13.684 cpu_ms=0.837 peak_ms=1.223
+alr-fence: end_ns=5310807917777 source=present count=95 wall_ms=188.419 cpu_ms=1.125 peak_ms=2.506
+alr-vk: 2005.7 ms, 46986 calls, 258.7 ms in handlers, 1412 token slots vkWaitForFences=191/201.55ms vkBeginCommandBuffer=3041/9.59ms vkQueueSubmit=381/9.24ms vkCmdPipelineBarrier=4351/5.65ms vkCreateBuffer=3229/4.46ms vkResetCommandPool=1045/4.34ms reads=93972 replies=28365 bytes=5380684
+alr-fence: end_ns=5312813584803 source=other count=95 wall_ms=17.755 cpu_ms=0.867 peak_ms=1.232
+alr-fence: end_ns=5312813587007 source=present count=96 wall_ms=183.791 cpu_ms=1.053 peak_ms=2.509
+alr-vk: 2008.9 ms, 47343 calls, 265.1 ms in handlers, 1412 token slots vkWaitForFences=189/204.90ms vkQueueSubmit=379/11.83ms vkBeginCommandBuffer=3039/9.87ms vkCmdPipelineBarrier=4404/5.62ms vkResetCommandPool=1045/4.45ms vkCreateBuffer=3287/4.37ms reads=94686 replies=28600 bytes=5425908
+alr-fence: end_ns=5314822497395 source=other count=95 wall_ms=18.847 cpu_ms=0.908 peak_ms=1.441
+alr-fence: end_ns=5314822499479 source=present count=94 wall_ms=186.050 cpu_ms=1.109 peak_ms=3.215
+alr-vk: 2002.5 ms, 47739 calls, 265.3 ms in handlers, 1412 token slots vkWaitForFences=192/207.89ms vkBeginCommandBuffer=3072/9.64ms vkQueueSubmit=384/9.33ms vkCmdPipelineBarrier=4435/5.63ms vkResetCommandPool=1056/4.44ms vkCreateBuffer=3302/4.39ms reads=95478 replies=28823 bytes=5467216
+alr-fence: end_ns=5316825026491 source=other count=96 wall_ms=12.473 cpu_ms=0.871 peak_ms=1.559
+alr-fence: end_ns=5316825028174 source=present count=96 wall_ms=195.419 cpu_ms=1.172 peak_ms=2.664
+alr-vk: 2004.8 ms, 47614 calls, 263.2 ms in handlers, 1412 token slots vkWaitForFences=193/205.69ms vkBeginCommandBuffer=3073/9.59ms vkQueueSubmit=385/9.55ms vkCmdPipelineBarrier=4412/5.56ms vkResetCommandPool=1056/4.53ms vkCreateBuffer=3282/4.40ms reads=95228 replies=28744 bytes=5456272
+alr-fence: end_ns=5318829870926 source=other count=96 wall_ms=10.064 cpu_ms=0.868 peak_ms=1.031
+alr-fence: end_ns=5318829873090 source=present count=97 wall_ms=195.626 cpu_ms=1.093 peak_ms=2.669
+alr-vk: 2010.6 ms, 47464 calls, 274.1 ms in handlers, 1412 token slots vkWaitForFences=197/218.33ms vkBeginCommandBuffer=3167/9.84ms vkQueueSubmit=395/7.45ms vkCmdPipelineBarrier=4283/5.47ms vkResetCommandPool=1089/4.41ms vkCreateBuffer=3111/4.23ms reads=94928 replies=28535 bytes=5432484
+alr-fence: end_ns=5320840479874 source=other count=99 wall_ms=18.629 cpu_ms=0.941 peak_ms=1.695
+alr-fence: end_ns=5320840481917 source=present count=98 wall_ms=199.703 cpu_ms=1.054 peak_ms=2.652
+alr-vk: 2000.5 ms, 46241 calls, 292.1 ms in handlers, 1412 token slots vkWaitForFences=206/233.53ms vkQueueSubmit=412/10.36ms vkBeginCommandBuffer=3296/10.28ms vkCmdPipelineBarrier=4042/5.18ms vkResetCommandPool=1133/4.60ms vkCreateBuffer=2719/3.82ms reads=92482 replies=27309 bytes=5191692
+alr-fence: end_ns=5322840997062 source=other count=103 wall_ms=17.714 cpu_ms=0.940 peak_ms=1.018
+alr-fence: end_ns=5322840998816 source=present count=103 wall_ms=215.816 cpu_ms=1.172 peak_ms=3.185
+alr-vk: 2003.6 ms, 45504 calls, 300.6 ms in handlers, 1412 token slots vkWaitForFences=202/241.89ms vkBeginCommandBuffer=3232/10.41ms vkQueueSubmit=404/10.24ms vkCmdPipelineBarrier=3921/5.33ms vkResetCommandPool=1111/4.50ms vkCreateBuffer=2631/3.76ms reads=91008 replies=26653 bytes=5103988
+alr-fence: end_ns=5324844592955 source=other count=101 wall_ms=19.812 cpu_ms=0.972 peak_ms=1.089
+alr-fence: end_ns=5324844595119 source=present count=101 wall_ms=222.079 cpu_ms=1.189 peak_ms=3.469
+alr-vk: 2009.5 ms, 46236 calls, 303.0 ms in handlers, 1412 token slots vkWaitForFences=202/243.35ms vkQueueSubmit=404/10.75ms vkBeginCommandBuffer=3232/10.35ms vkCmdPipelineBarrier=4042/5.37ms vkResetCommandPool=1111/4.64ms vkCreateBuffer=2753/3.83ms reads=92472 replies=27143 bytes=5189556
+alr-fence: end_ns=5326854132278 source=other count=101 wall_ms=16.139 cpu_ms=0.919 peak_ms=1.037
+alr-fence: end_ns=5326854134462 source=present count=101 wall_ms=227.209 cpu_ms=1.156 peak_ms=3.409
+alr-vk: 2007.2 ms, 45647 calls, 302.9 ms in handlers, 1412 token slots vkWaitForFences=200/244.62ms vkBeginCommandBuffer=3200/10.24ms vkQueueSubmit=400/10.07ms vkCmdPipelineBarrier=3984/5.35ms vkResetCommandPool=1100/4.57ms vkCreateBuffer=2706/3.85ms reads=91294 replies=26779 bytes=5122592
+alr-fence: end_ns=5328861303253 source=other count=100 wall_ms=17.837 cpu_ms=0.881 peak_ms=1.220
+alr-fence: end_ns=5328861305196 source=present count=100 wall_ms=226.781 cpu_ms=1.199 peak_ms=2.777
+alr-vk: 2007.3 ms, 45951 calls, 307.7 ms in handlers, 1412 token slots vkWaitForFences=203/249.41ms vkBeginCommandBuffer=3233/10.16ms vkQueueSubmit=405/10.06ms vkCmdPipelineBarrier=3980/5.19ms vkResetCommandPool=1111/4.59ms vkCreateBuffer=2690/3.80ms reads=91902 replies=26901 bytes=5151708
+alr-fence: end_ns=5330868606072 source=other count=101 wall_ms=18.819 cpu_ms=0.956 peak_ms=1.626
+alr-fence: end_ns=5330868608486 source=present count=102 wall_ms=230.593 cpu_ms=1.193 peak_ms=2.854
+alr-vk: 2005.1 ms, 45971 calls, 313.0 ms in handlers, 1412 token slots vkWaitForFences=204/254.90ms vkBeginCommandBuffer=3264/10.27ms vkQueueSubmit=408/10.05ms vkCmdPipelineBarrier=3946/5.09ms vkResetCommandPool=1122/4.57ms vkCreateBuffer=2643/3.82ms reads=91942 replies=26859 bytes=5151968
+alr-fence: end_ns=5332873692849 source=other count=102 wall_ms=20.339 cpu_ms=0.934 peak_ms=1.218
+alr-fence: end_ns=5332873694983 source=present count=102 wall_ms=234.565 cpu_ms=1.197 peak_ms=2.789
+alr-vk: 2006.0 ms, 46095 calls, 319.6 ms in handlers, 1412 token slots vkWaitForFences=204/257.74ms vkQueueSubmit=408/13.34ms vkBeginCommandBuffer=3264/10.32ms vkCmdPipelineBarrier=3969/5.23ms vkResetCommandPool=1122/4.69ms vkCreateBuffer=2664/3.86ms reads=92190 replies=26937 bytes=5164152
+alr-fence: end_ns=5334879661822 source=other count=102 wall_ms=18.516 cpu_ms=0.921 peak_ms=1.178
+alr-fence: end_ns=5334879664106 source=present count=102 wall_ms=239.227 cpu_ms=1.278 peak_ms=2.831
+alr-vk: 2007.9 ms, 46124 calls, 295.2 ms in handlers, 1412 token slots vkWaitForFences=203/236.27ms vkBeginCommandBuffer=3263/10.46ms vkQueueSubmit=407/10.05ms vkCmdPipelineBarrier=3972/5.21ms vkResetCommandPool=1122/4.56ms vkCreateBuffer=2670/3.80ms reads=92248 replies=26960 bytes=5170744
+alr-fence: end_ns=5336887529719 source=other count=102 wall_ms=18.989 cpu_ms=0.966 peak_ms=1.100
+alr-fence: end_ns=5336887531763 source=present count=101 wall_ms=217.279 cpu_ms=1.156 peak_ms=3.472
+alr-vk: 2004.0 ms, 45740 calls, 304.6 ms in handlers, 1412 token slots vkWaitForFences=203/248.14ms vkBeginCommandBuffer=3233/10.32ms vkQueueSubmit=405/8.12ms vkCmdPipelineBarrier=3942/5.26ms vkResetCommandPool=1111/4.61ms vkCreateBuffer=2652/3.81ms reads=91480 replies=26746 bytes=5126668
+alr-fence: end_ns=5338891549187 source=other count=101 wall_ms=18.564 cpu_ms=0.888 peak_ms=1.198
+alr-fence: end_ns=5338891552133 source=present count=102 wall_ms=229.572 cpu_ms=1.231 peak_ms=2.743
+alr-vk: 2000.2 ms, 46011 calls, 303.2 ms in handlers, 1412 token slots vkWaitForFences=203/244.38ms vkBeginCommandBuffer=3263/10.30ms vkQueueSubmit=407/10.20ms vkCmdPipelineBarrier=3953/5.21ms vkResetCommandPool=1122/4.74ms vkCreateBuffer=2650/3.89ms reads=92022 replies=26885 bytes=5155992
+alr-fence: end_ns=5340891783655 source=other count=102 wall_ms=18.969 cpu_ms=0.935 peak_ms=1.094
+alr-fence: end_ns=5340891785679 source=present count=101 wall_ms=225.407 cpu_ms=1.146 peak_ms=2.763
+alr-vk: 2007.7 ms, 46232 calls, 306.1 ms in handlers, 1412 token slots vkWaitForFences=202/246.98ms vkQueueSubmit=404/10.45ms vkBeginCommandBuffer=3232/10.41ms vkCmdPipelineBarrier=4028/5.24ms vkResetCommandPool=1111/4.83ms vkCreateBuffer=2736/3.78ms reads=92464 replies=27066 bytes=5181956
+alr-fence: end_ns=5342899454119 source=other count=101 wall_ms=18.674 cpu_ms=0.992 peak_ms=1.079
+alr-fence: end_ns=5342899456063 source=present count=101 wall_ms=228.306 cpu_ms=1.219 peak_ms=3.394
+wayland window: ALR — com.torchclient.game (1600x900 stride 6400) configured=true frames_committed=3554 in 77003 ms
+Wayland presented=3553 discarded=1 fps=46.14
+Wayland intervals p50=20.83ms p95=25.05ms p99=50.00ms samples=3552 over20ms=2600 over33ms=104 pending=0

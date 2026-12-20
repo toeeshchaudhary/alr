@@ -1,0 +1,33 @@
+{
+  "name": "gamemax",
+  "env": {
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_QEMU_ARGS": "-cpu max"
+  },
+  "exit": 0,
+  "scene": "1920x1080 @ 1",
+  "loaded": "  27.816 info  level   level loaded; PlayerLoaded sent",
+  "window": [
+    "wayland window: ALR \u2014 com.torchclient.game (1600x900 stride 6400) configured=true frames_committed=3326 in 81896 ms",
+    "Wayland presented=3326 discarded=0 fps=40.71",
+    "Wayland intervals p50=20.84ms p95=33.29ms p99=66.65ms samples=3325 over20ms=2978 over33ms=177 pending=0"
+  ],
+  "still": {
+    "samples": 490,
+    "duration_s": 12.133223333,
+    "fps": 40.30256318368553,
+    "frame_ms_p50": 24.74664,
+    "frame_ms_p95": 28.118643000000002,
+    "frame_ms_p99": 30.67574988,
+    "elapsed_s": 12.151052061999962
+  },
+  "motion": {
+    "samples": 523,
+    "duration_s": 11.919999805,
+    "fps": 43.79194702511994,
+    "frame_ms_p50": 22.5835195,
+    "frame_ms_p95": 25.90419665,
+    "frame_ms_p99": 27.758685489999994,
+    "elapsed_s": 11.941434465000384
+  }
+}

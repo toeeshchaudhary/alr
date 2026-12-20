@@ -1,0 +1,132 @@
+{
+  "still": {
+    "samples": 427,
+    "duration_s": 11.948942882,
+    "fps": 35.65168937594726,
+    "frame_ms_p50": 26.947243999999998,
+    "frame_ms_p95": 36.89178225,
+    "frame_ms_p99": 53.430767,
+    "elapsed_s": 12.000075187999755,
+    "threads": [
+      [
+        61.2,
+        "Thread-2458"
+      ],
+      [
+        46.7,
+        "android_main"
+      ],
+      [
+        38.7,
+        "world-tick-0"
+      ],
+      [
+        24.2,
+        "alr-native-fram"
+      ],
+      [
+        15.2,
+        "bot"
+      ],
+      [
+        11.2,
+        "alr-vk-host"
+      ],
+      [
+        8.4,
+        "mesh0"
+      ],
+      [
+        7.8,
+        "mesh1"
+      ],
+      [
+        6.5,
+        "orchclient.game"
+      ],
+      [
+        3.6,
+        "Compute Task Po"
+      ],
+      [
+        3.5,
+        "Compute Task Po"
+      ],
+      [
+        3.4,
+        "Compute Task Po"
+      ]
+    ]
+  },
+  "motion": {
+    "samples": 423,
+    "duration_s": 11.964368991,
+    "fps": 35.27139628654403,
+    "frame_ms_p50": 27.6558015,
+    "frame_ms_p95": 35.33538255,
+    "frame_ms_p99": 44.652329020000046,
+    "elapsed_s": 11.980484869000065,
+    "threads": [
+      [
+        62.1,
+        "Thread-2882"
+      ],
+      [
+        47.2,
+        "android_main"
+      ],
+      [
+        37.9,
+        "world-tick-0"
+      ],
+      [
+        23.0,
+        "alr-native-fram"
+      ],
+      [
+        15.2,
+        "bot"
+      ],
+      [
+        11.3,
+        "alr-vk-host"
+      ],
+      [
+        9.9,
+        "orchclient.game"
+      ],
+      [
+        8.3,
+        "mesh1"
+      ],
+      [
+        7.8,
+        "mesh0"
+      ],
+      [
+        3.6,
+        "Compute Task Po"
+      ],
+      [
+        3.5,
+        "Compute Task Po"
+      ],
+      [
+        3.4,
+        "Compute Task Po"
+      ]
+    ]
+  },
+  "exit": 0,
+  "total_s": 126.77234011800101,
+  "env": {
+    "ALR_ROOT": "/tmp/alr-lead/refresh60/registry",
+    "ALR_HOST_VULKAN": "1",
+    "ALR_MEMORY_MIB": "3072",
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_FRAME_TRACE": "1",
+    "ALR_VK_PROFILE": "1",
+    "ALR_DISPLAY_REFRESH": "60",
+    "ALR_PRESENT_STATS": "1"
+  }
+}

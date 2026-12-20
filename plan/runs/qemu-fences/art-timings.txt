@@ -1,0 +1,54 @@
+TEST max 
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=189.855 warmup_ns=189855388 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=608.505 kernel_ns=608505205 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=576.012 kernel_ns=576012332 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=600.847 kernel_ns=600846776 rep_checksum=59c120a59a22af35
+median_ms=600.847 min_ms=576.012 max_ms=608.505 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 4410 ms (real ART from Android 16 system image)
+TEST cortex-a76 
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=63.655 warmup_ns=63655368 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=196.842 kernel_ns=196842262 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=189.899 kernel_ns=189898552 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=189.524 kernel_ns=189523557 rep_checksum=59c120a59a22af35
+median_ms=189.899 min_ms=189.524 max_ms=196.842 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 2536 ms (real ART from Android 16 system image)
+TEST max -Xusejit:true -Xjitthreshold:1000
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=187.960 warmup_ns=187960031 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=569.369 kernel_ns=569368913 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=566.316 kernel_ns=566315674 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=544.181 kernel_ns=544181216 rep_checksum=59c120a59a22af35
+median_ms=566.316 min_ms=544.181 max_ms=569.369 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 4376 ms (real ART from Android 16 system image)
+TEST cortex-a76 -Xusejit:true -Xjitthreshold:1000
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=66.220 warmup_ns=66219570 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=187.418 kernel_ns=187418005 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=187.696 kernel_ns=187695637 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=187.471 kernel_ns=187471105 rep_checksum=59c120a59a22af35
+median_ms=187.471 min_ms=187.418 max_ms=187.696 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 2699 ms (real ART from Android 16 system image)
+TEST max -Xusejit:false
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=188.019 warmup_ns=188019133 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=530.093 kernel_ns=530093131 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=552.399 kernel_ns=552399458 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=559.677 kernel_ns=559676529 rep_checksum=59c120a59a22af35
+median_ms=552.399 min_ms=530.093 max_ms=559.677 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 4338 ms (real ART from Android 16 system image)
+TEST cortex-a76 -Xusejit:false
+timedloop warmup_iters=200000 kernel_iters=600000 reps=3 data_len=1024
+warmup_ms=67.751 warmup_ns=67751099 warmup_checksum=d0506c07411a2f00
+rep=1 kernel_ms=191.693 kernel_ns=191692991 rep_checksum=59c120a59a22af35
+rep=2 kernel_ms=187.979 kernel_ns=187978981 rep_checksum=59c120a59a22af35
+rep=3 kernel_ms=188.226 kernel_ns=188225836 rep_checksum=59c120a59a22af35
+median_ms=188.226 min_ms=187.979 max_ms=191.693 checksum_match=true
+checksum=59c120a59a22af35
+alr art: dalvikvm64 finished ok in 2617 ms (real ART from Android 16 system image)

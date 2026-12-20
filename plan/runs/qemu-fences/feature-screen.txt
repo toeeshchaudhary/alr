@@ -1,0 +1,21 @@
+cortex-a76
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 2562 ms (real ART from Android 16 system image)
+max
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 4763 ms (real ART from Android 16 system image)
+max,sve=off
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 4834 ms (real ART from Android 16 system image)
+max,sme=off
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 4841 ms (real ART from Android 16 system image)
+max,lpa2=off
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 4679 ms (real ART from Android 16 system image)
+cortex-a710
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 4898 ms (real ART from Android 16 system image)
+cortex-a78ae
+checksum=18c52e5af9981c00
+alr art: dalvikvm64 finished ok in 2493 ms (real ART from Android 16 system image)

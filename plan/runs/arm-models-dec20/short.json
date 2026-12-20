@@ -1,0 +1,93 @@
+{
+  "alr": "alr",
+  "arm64_sysroot": "sysroot",
+  "checksum": "252307e9e463c28",
+  "checksum_ok": true,
+  "fixture": "classes.dex",
+  "fixture_sha256": "8c3f492d2ae80dcf5181e7682310cb95b132908c2f7714511986d1b24590b8c6",
+  "iterations": 10000,
+  "mode": "int",
+  "models": {
+    "a72": {
+      "checksums": [
+        "252307e9e463c28",
+        "252307e9e463c28",
+        "252307e9e463c28"
+      ],
+      "max_ms": 1237,
+      "min_ms": 1178,
+      "p50_ms": 1218.0,
+      "p50_ratio_vs_max": 0.9340490797546013,
+      "p95_ms": 1235.1000000000001,
+      "p95_ratio_vs_max": 0.9374573055028464,
+      "qemu_cpu": "cortex-a72",
+      "samples_ms": [
+        1178,
+        1218,
+        1237
+      ]
+    },
+    "a76": {
+      "checksums": [
+        "252307e9e463c28",
+        "252307e9e463c28",
+        "252307e9e463c28"
+      ],
+      "max_ms": 1234,
+      "min_ms": 1204,
+      "p50_ms": 1221.0,
+      "p50_ratio_vs_max": 0.9363496932515337,
+      "p95_ms": 1232.7,
+      "p95_ratio_vs_max": 0.9356356736242885,
+      "qemu_cpu": "cortex-a76",
+      "samples_ms": [
+        1204,
+        1234,
+        1221
+      ]
+    },
+    "max": {
+      "checksums": [
+        "252307e9e463c28",
+        "252307e9e463c28",
+        "252307e9e463c28"
+      ],
+      "max_ms": 1319,
+      "min_ms": 1296,
+      "p50_ms": 1304.0,
+      "p50_ratio_vs_max": 1.0,
+      "p95_ms": 1317.5,
+      "p95_ratio_vs_max": 1.0,
+      "qemu_cpu": "max",
+      "samples_ms": [
+        1296,
+        1319,
+        1304
+      ]
+    }
+  },
+  "models_requested": [
+    "max",
+    "a72",
+    "a76"
+  ],
+  "reference_model": "max",
+  "reps": 3,
+  "schedule_order": [
+    [
+      "max",
+      "a72",
+      "a76"
+    ],
+    [
+      "a72",
+      "a76",
+      "max"
+    ],
+    [
+      "a76",
+      "max",
+      "a72"
+    ]
+  ]
+}

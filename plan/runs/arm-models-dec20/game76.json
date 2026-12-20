@@ -1,0 +1,33 @@
+{
+  "name": "game76",
+  "env": {
+    "ALR_FRAME_SIZE": "1920x1080",
+    "ALR_QEMU_ARGS": "-cpu cortex-a76"
+  },
+  "exit": 0,
+  "scene": "1920x1080 @ 1",
+  "loaded": "  23.061 info  level   level loaded; PlayerLoaded sent",
+  "window": [
+    "wayland window: ALR \u2014 com.torchclient.game (1600x900 stride 6400) configured=true frames_committed=2571 in 84002 ms",
+    "Wayland presented=2571 discarded=0 fps=30.60",
+    "Wayland intervals p50=33.33ms p95=45.84ms p99=58.40ms samples=2570 over20ms=2076 over33ms=1678 pending=0"
+  ],
+  "still": {
+    "samples": 293,
+    "duration_s": 12.120733334,
+    "fps": 24.090951591262854,
+    "frame_ms_p50": 38.9567845,
+    "frame_ms_p95": 55.37058045,
+    "frame_ms_p99": 60.24176842999996,
+    "elapsed_s": 12.173902957999871
+  },
+  "motion": {
+    "samples": 339,
+    "duration_s": 11.905829646,
+    "fps": 28.389453742399027,
+    "frame_ms_p50": 35.115126000000004,
+    "frame_ms_p95": 37.8400737,
+    "frame_ms_p99": 38.77099151,
+    "elapsed_s": 11.935692429000028
+  }
+}

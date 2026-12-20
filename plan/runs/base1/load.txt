@@ -1,0 +1,3 @@
+ 02:29:34 up  8:21,  1 user,  load average: 7.48, 4.44, 3.54
+clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%]
+1328 MHz, 4006 MHz, 22 %

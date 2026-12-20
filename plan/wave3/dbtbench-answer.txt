@@ -1,0 +1,12 @@
+Files created:
+- fixture/ComputeLoop.java: deterministic main class with 'int' (shift/add/xor/multiply hash loop, ~5M iters) and 'float' (float[] multiply-add, ~5M iters) workloads; fixed constants; single checksum println — only I/O.
+- build-fixtures.sh: javac (JDK 27, -source/target 8) to out/classes/, then java -cp r8.jar com.android.tools.r8.D8 --output out out/classes/ComputeLoop*.class producing out/ComputeLoop.dex. Verifies D8 path in r8.jar; documents exact command and fallback.
+- dbtbench.py: runs alr art --sysroot <SYSROOT> [--lib none] out/ComputeLoop.dex ComputeLoop <mode> <iterations> [--json]; alternates arm order each rep, runs serially, records every sample, reports p50/p95 per arm and ARM64/native ratio, exits non-zero on checksum mismatch. Supports --alr BIN --x86 SYSROOT --arm64 SYSROOT --mode {int,float} --iterations N --reps R --json; --test for synthetic samples.
+
+Evidence: build-fixtures.sh succeeded producing ComputeLoop.dex via javac+D8.
+
+Risk: DEX execution needs lead's ALR environment with valid ARM64 sysroot (qemu+linker) and x86-64 sysroot; without them benchmark cannot run. Default sysroot paths use env vars, not hardcoded home dirs.
+
+How to test: `bash build-fixtures.py` then `python3 dbtbench.py --mode int --iterations 100000 --reps 3 --json` with both sysroots and alr on PATH. Verify p50/p95 and ratio.
+
+Remaining: lead builds, measures, validates. This package provides the reusable experiment framework.

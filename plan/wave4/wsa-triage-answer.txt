@@ -1,0 +1,7 @@
+Files: report/WSA-APPLICABILITY.md (full triage). Evidence read: harvest.md; wsa-next Framework config.xml, wsa_common.mk, libcore 0001, frameworks/native 0004, frameworks/av 0005, bionic 0001, art 0001-0006, tools/dexcompat.py+dexmodel.py, src/apk/Transfer.cpp, src/thumbnail/Drawable.cpp, touch/{touch.cpp,protocol.h,wsa-next-touch.idc}, src/keymap/; ALR copies MiniRuntime.java, main.rs, PERFORMANCE.md.
+
+Evidence/risk: ALR has no AOSP rebuild pipeline/SF/SystemUI/DisplayModeDirector; most WSA "port" items are sysroot-rebuild backlog, not local code. Refresh analogue is only MiniRuntime ALR_DISPLAY_REFRESH + synthetic getDisplayStats period (nanoTime phase-locked, not host vsync); 20.8ms (~5x4.167ms@240Hz) is plausibly grid quantization, unproven. No hasSystemFeature stub in MiniRuntime; feature XMLs would come from prebuilt sysroot /system/etc/permissions overlay. libcore cap irrelevant on 8-core host now.
+
+Test: run same scene with ALR_DISPLAY_REFRESH=60/240/1000 and compare stage timestamps (guest publish, getDisplayStats, host file read, Wayland frame/presentation feedback) to see interval quantization. Run dexcompat against sysroot for target APKs.
+
+Remaining: no builds/tests run; validate descriptor-template patch need against ALR Vulkan bridge; prototype dexcompat adaptation and bundle-install parser. 
