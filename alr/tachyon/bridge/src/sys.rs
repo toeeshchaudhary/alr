@@ -1,0 +1,107 @@
+//! Thin, dependency-free bindings for the few libc calls the loader needs.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+pub const PROT_NONE: i32 = 0x0;
+pub const PROT_READ: i32 = 0x1;
+pub const PROT_WRITE: i32 = 0x2;
+pub const PROT_EXEC: i32 = 0x4;
+
+pub const MAP_PRIVATE: i32 = 0x02;
+pub const MAP_FIXED: i32 = 0x10;
+pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+
+pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+pub const PAGE_SIZE: u64 = 4096;
+
+extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+
+/// `RTLD_DEFAULT` on glibc/bionic.
+const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+
+pub fn map_anon(len: usize, prot: i32) -> Result<*mut u8, String> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    let p = unsafe { mmap(std::ptr::null_mut(), len, prot, flags, -1, 0) };
+    if p == MAP_FAILED {
+        return Err(format!("mmap(len={:#x}, prot={}) failed", len, prot));
+    }
+    Ok(p as *mut u8)
+}
+
+/// Reserve memory at an exact address (used for ET_EXEC identity mapping).
+pub fn map_fixed_noreplace(addr: u64, len: usize, prot: i32) -> Result<*mut u8, String> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    let p = unsafe { mmap(addr as *mut c_void, len, prot, flags, -1, 0) };
+    if p == MAP_FAILED {
+        // The kernel may return a different address if MAP_FIXED_NOREPLACE is
+        // unknown to very old kernels; treat mismatch as failure.
+        return Err(format!("mmap fixed at {:#x} (len={:#x}) failed", addr, len));
+    }
+    if p as u64 != addr {
+        let _ = unsafe { munmap(p, len) };
+        return Err(format!(
+            "mmap fixed at {:#x} returned unexpected address {:#x}",
+            addr, p as u64
+        ));
+    }
+    Ok(p as *mut u8)
+}
+
+pub fn unmap(addr: *mut u8, len: usize) -> Result<(), String> {
+    let r = unsafe { munmap(addr as *mut c_void, len) };
+    if r != 0 {
+        return Err(format!("munmap({:p}, {:#x}) failed", addr, len));
+    }
+    Ok(())
+}
+
+pub fn protect(addr: *mut u8, len: usize, prot: i32) -> Result<(), String> {
+    if len == 0 {
+        return Ok(());
+    }
+    let r = unsafe { mprotect(addr as *mut c_void, len, prot) };
+    if r != 0 {
+        return Err(format!(
+            "mprotect({:p}, {:#x}, {}) failed",
+            addr, len, prot
+        ));
+    }
+    Ok(())
+}
+
+/// Host symbol lookup used as a last-resort fallback for undefined symbols
+/// (e.g. thunked bionic/libc symbols). Returns 0 if not found.
+pub fn host_dlsym(name: &str) -> u64 {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    let p = unsafe { dlsym(RTLD_DEFAULT, cname.as_ptr()) };
+    p as usize as u64
+}
+
+// Keep an atomic available so tests can observe mmap accounting without extra
+// dependencies.
+static MAP_CALLS: AtomicI64 = AtomicI64::new(0);
+
+pub fn bump_map_counter() {
+    MAP_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn map_counter() -> i64 {
+    MAP_CALLS.load(Ordering::Relaxed)
+}
