@@ -3862,6 +3862,13 @@ fn cmd_art(args: &[String], json: bool) -> Result<(), String> {
         format!("/data/alr-run/art-cli/{name}"),
         main_class.clone(),
     ];
+    // Diagnostic: extra runtime flags (e.g. -XX:NativeBridge=libfoo.so) placed before -cp.
+    if let Ok(flags) = std::env::var("ALR_ART_FLAGS") {
+        let at = cmd.iter().position(|a| a == "-cp").unwrap_or(1);
+        for (i, f) in flags.split_whitespace().enumerate() {
+            cmd.insert(at + i, f.to_string());
+        }
+    }
     cmd.extend(extra.iter().cloned());
     let started = std::time::Instant::now();
     let uid0 = std::env::var("ALR_ART_UID0").map(|v| v == "1").unwrap_or(false);
