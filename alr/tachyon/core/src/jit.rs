@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind,
 };
 use tachyon_rt::CodeCache;
@@ -550,6 +550,26 @@ impl Gen {
                 _ => None,
             },
             Insn::DataProc1Src { sf, op, rn, rd } => match op {
+                Dp1Op::Rbit => {
+                    self.ld(RAX, rn);
+                    if sf {
+                        self.c.bswap(R64(RAX));
+                    } else {
+                        self.c.bswap(R32(RAX));
+                    }
+                    // Reverse the bits inside every byte: swap nibbles, pairs, then singles.
+                    for (shift, mask) in [(4u8, 0x0F0F_0F0F_0F0F_0F0Fu64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+                        self.imm64(RSI, mask);
+                        self.c.mov_rr(R64(RCX), R64(RAX));
+                        wi!(self, sf, shr_ri, RCX, shift);
+                        w2!(self, sf, and_rr, RCX, RSI);
+                        w2!(self, sf, and_rr, RAX, RSI);
+                        wi!(self, sf, shl_ri, RAX, shift);
+                        w2!(self, sf, or_rr, RAX, RCX);
+                    }
+                    self.st(RAX, rd);
+                    Some(false)
+                }
                 Dp1Op::Rev64 if sf => {
                     self.ld(RAX, rn);
                     self.c.bswap(R64(RAX));
@@ -804,6 +824,174 @@ impl Gen {
                     self.c.bind_label(done);
                     self.c.mov_mi(xaddr, tachyon_x86emit::Width::Q, 0); // monitor is consumed either way
                     self.st(RAX, rs);
+                }
+                Some(false)
+            }
+            Insn::LoadStoreReg { fp: true, size, kind, rm, extend, shift, rn, rt } => {
+                if !matches!(kind, MemKind::Load | MemKind::Store) || !self.addr_reg(rm, extend, shift, rn) {
+                    return None;
+                }
+                self.fp_xfer(size, kind == MemKind::Load, 0, rt);
+                Some(false)
+            }
+            Insn::CondCompare { sf, sub, is_imm, imm5, rm, cond, nzcv, rn } => {
+                let (skip, done) = (self.c.new_label(), self.c.new_label());
+                self.cond_bool(cond);
+                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.jcc_label(X::E, skip);
+                self.ld(RAX, rn);
+                if is_imm {
+                    self.c.mov_ri(R32(RCX), imm5 as i64);
+                } else {
+                    self.ld(RCX, rm);
+                }
+                self.flags_prologue();
+                if sub { w2!(self, sf, cmp_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
+                self.flags_epilogue(sub);
+                self.c.jmp_label(done);
+                self.c.bind_label(skip);
+                self.c.mov_mi(cpu_mem(off_nzcv()), tachyon_x86emit::Width::D, (((nzcv as u32) << 28) as i32) as i64);
+                self.c.bind_label(done);
+                Some(false)
+            }
+            Insn::AddSubExtended { sf, sub, set_flags, extend, amount, rm, rn, rd } => {
+                use tachyon_a64::ExtendKind as E;
+                self.ld_sp(RAX, rn);
+                self.ld(RCX, rm);
+                match extend {
+                    E::Uxtb => self.c.movzx_r32_r8(R32(RCX), R8(RCX)),
+                    E::Uxth => self.c.movzx_r32_r16(R32(RCX), R16(RCX)),
+                    E::Uxtw => self.c.mov_rr(R32(RCX), R32(RCX)),
+                    E::Uxtx | E::Sxtx => {}
+                    E::Sxtb => self.c.movsx_r64_r8(R64(RCX), R8(RCX)),
+                    E::Sxth => self.c.movsx_r64_r16(R64(RCX), R16(RCX)),
+                    E::Sxtw => self.c.movsxd_r64_r32(R64(RCX), R32(RCX)),
+                }
+                if amount != 0 {
+                    self.c.shl_ri(R64(RCX), amount);
+                }
+                if set_flags {
+                    self.flags_prologue();
+                }
+                if sub { w2!(self, sf, sub_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
+                if set_flags {
+                    self.flags_epilogue(sub);
+                    self.st(RAX, rd);
+                } else {
+                    self.st_sp(RAX, rd);
+                }
+                Some(false)
+            }
+            Insn::FpMovGpr { ftype, to_gpr, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
+                let d = ftype == FpType::D;
+                if to_gpr {
+                    let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32);
+                    if d {
+                        self.c.mov_rm(R64(RAX), lo);
+                    } else {
+                        self.c.mov_rm(R32(RAX), lo); // zero-extends
+                    }
+                    self.st(RAX, rd);
+                } else {
+                    let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                    let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                    self.ld(RAX, rn);
+                    if !d {
+                        self.c.mov_rr(R32(RAX), R32(RAX));
+                    }
+                    self.c.mov_mr(lo, R64(RAX));
+                    self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                }
+                Some(false)
+            }
+            Insn::SimdModifiedImm { q, op, cmode, o2, imm8, rd } => {
+                // MOVI/MVNI/FMOV-vector write a constant; ORR/BIC read the destination. Evaluate the
+                // interpreter's semantics at translation time with two different old values: if the
+                // result does not depend on them, emit the constant.
+                let run = |old: u128| {
+                    let mut c = Cpu::default();
+                    c.v[rd as usize] = old;
+                    crate::simd_b::simd_modified_imm(&mut c, q, op, cmode, o2, imm8, rd);
+                    c.v[rd as usize]
+                };
+                let (a, b) = (run(0), run(u128::MAX));
+                if a != b {
+                    return None;
+                }
+                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                self.imm64(RAX, a as u64);
+                self.c.mov_mr(lo, R64(RAX));
+                self.imm64(RAX, (a >> 64) as u64);
+                self.c.mov_mr(hi, R64(RAX));
+                Some(false)
+            }
+            Insn::SimdScalarDup { elem, index, rn, rd } => {
+                self.vlane_load(rn, index, elem);
+                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                self.c.mov_mr(lo, R64(RAX));
+                self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                Some(false)
+            }
+            Insn::SimdCopy { q, op, elem, index, src_index, rn, rd } => {
+                use tachyon_a64::SimdCopyOp as C;
+                match op {
+                    C::Umov => {
+                        self.vlane_load(rn, index, elem);
+                        self.st(RAX, rd);
+                    }
+                    C::Smov => {
+                        let m = Self::vlane(rn, index, elem);
+                        match (elem, q) {
+                            (ElemSize::B, false) => self.c.movsx_r32_m8(R32(RAX), m),
+                            (ElemSize::H, false) => self.c.movsx_r32_m16(R32(RAX), m),
+                            (ElemSize::B, true) => self.c.movsx_r64_m8(R64(RAX), m),
+                            (ElemSize::H, true) => self.c.movsx_r64_m16(R64(RAX), m),
+                            (ElemSize::S, true) => self.c.movsxd_r64_m32(R64(RAX), m),
+                            _ => return None,
+                        }
+                        self.st(RAX, rd);
+                    }
+                    C::InsGeneral => {
+                        self.ld(RAX, rn);
+                        self.vlane_store(rd, index, elem);
+                    }
+                    C::InsElement => {
+                        self.vlane_load(rn, src_index, elem);
+                        self.vlane_store(rd, index, elem);
+                    }
+                    C::DupGeneral | C::DupElement => {
+                        if op == C::DupGeneral {
+                            self.ld(RAX, rn);
+                            match elem {
+                                ElemSize::B => self.c.movzx_r32_r8(R32(RAX), R8(RAX)),
+                                ElemSize::H => self.c.movzx_r32_r16(R32(RAX), R16(RAX)),
+                                ElemSize::S => self.c.mov_rr(R32(RAX), R32(RAX)),
+                                ElemSize::D => {}
+                            }
+                        } else {
+                            self.vlane_load(rn, index, elem);
+                        }
+                        let pattern: u64 = match elem {
+                            ElemSize::B => 0x0101_0101_0101_0101,
+                            ElemSize::H => 0x0001_0001_0001_0001,
+                            ElemSize::S => 0x0000_0001_0000_0001,
+                            ElemSize::D => 0,
+                        };
+                        if pattern != 0 {
+                            self.imm64(RDX, pattern);
+                            self.c.imul_rr(R64(RAX), R64(RDX));
+                        }
+                        let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                        let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                        self.c.mov_mr(lo, R64(RAX));
+                        if q {
+                            self.c.mov_mr(hi, R64(RAX));
+                        } else {
+                            self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                        }
+                    }
                 }
                 Some(false)
             }
@@ -1245,6 +1433,55 @@ impl Gen {
 
     /// Move an FP/SIMD register to/from memory at `[RSI + disp]` using GPR temporaries
     /// (RDX, RCX). Narrow loads zero the rest of the 128-bit register.
+    /// Effective address for register-offset forms into RSI (clobbers RAX, RCX). False if the
+    /// extend kind is unsupported.
+    fn addr_reg(&mut self, rm: u8, extend: tachyon_a64::ExtendKind, shift: u8, rn: u8) -> bool {
+        use tachyon_a64::ExtendKind as E;
+        self.ld_sp(RAX, rn);
+        self.ld(RCX, rm);
+        match extend {
+            E::Uxtw => self.c.mov_rr(R32(RCX), R32(RCX)),
+            E::Sxtw => self.c.movsxd_r64_r32(R64(RCX), R32(RCX)),
+            E::Uxtx | E::Sxtx => {}
+            _ => return false,
+        }
+        if shift != 0 {
+            self.c.shl_ri(R64(RCX), shift);
+        }
+        self.c.lea_r64(R64(RSI), Mem::base_index(R64(RAX), R64(RCX), 1));
+        true
+    }
+
+    fn vlane(r: u8, index: u8, elem: ElemSize) -> Mem {
+        let e = match elem {
+            ElemSize::B => 1,
+            ElemSize::H => 2,
+            ElemSize::S => 4,
+            ElemSize::D => 8,
+        };
+        cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32 + index as i32 * e)
+    }
+    /// RAX = zero-extended lane.
+    fn vlane_load(&mut self, r: u8, index: u8, elem: ElemSize) {
+        let m = Self::vlane(r, index, elem);
+        match elem {
+            ElemSize::B => self.c.movzx_r32_m8(R32(RAX), m),
+            ElemSize::H => self.c.movzx_r32_m16(R32(RAX), m),
+            ElemSize::S => self.c.mov_rm(R32(RAX), m),
+            ElemSize::D => self.c.mov_rm(R64(RAX), m),
+        }
+    }
+    /// lane = RAX (low element bytes).
+    fn vlane_store(&mut self, r: u8, index: u8, elem: ElemSize) {
+        let m = Self::vlane(r, index, elem);
+        match elem {
+            ElemSize::B => self.c.mov_mr(m, R8(RAX)),
+            ElemSize::H => self.c.mov_mr(m, R16(RAX)),
+            ElemSize::S => self.c.mov_mr(m, R32(RAX)),
+            ElemSize::D => self.c.mov_mr(m, R64(RAX)),
+        }
+    }
+
     fn fp_xfer(&mut self, size: MemSize, load: bool, disp: i32, rt: u8) {
         let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rt as i32);
         let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rt as i32 + 8);

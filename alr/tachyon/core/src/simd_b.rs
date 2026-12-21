@@ -431,7 +431,7 @@ fn vfp_expand_imm(imm8: u8, bits: u32) -> u64 {
     (sign << (bits - 1)) | (exp << fbits) | frac
 }
 
-fn simd_modified_imm(cpu: &mut Cpu, q: bool, op: bool, cmode: u8, o2: bool, imm8: u8, rd: u8) {
+pub(crate) fn simd_modified_imm(cpu: &mut Cpu, q: bool, op: bool, cmode: u8, o2: bool, imm8: u8, rd: u8) {
     let result: u128 = if cmode == 0b1111 {
         if o2 {
             // FMOV (vector, FP16 immediate)

@@ -1,0 +1,99 @@
+//! JIT-native ccmp/ccmn, extended-register add/sub, rbit, fmov gpr<->fp, FP register-offset
+//! loads/stores vs qemu (x9 = scratch page address).
+mod common;
+use common::{assemble, InterpBackend, JitBackend, SERIAL};
+use tachyon_difftest::backend::{compare_states, Backend, QemuBackend};
+use tachyon_difftest::gen::random_state;
+use tachyon_difftest::rng::Rng;
+
+fn check(seqs: &[&[&str]], cases: usize, seed: u64) {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    InterpBackend::shared();
+    let qemu = QemuBackend::new().unwrap();
+    let jit = JitBackend;
+    let mut rng = Rng::new(seed);
+    let mut bad = Vec::new();
+    for seq in seqs {
+        let mut lines = vec!["movz x9, #0x60, lsl #16", "add x9, x9, #0x100"];
+        lines.extend_from_slice(seq);
+        let words = assemble(&lines);
+        for c in 0..cases {
+            let st = random_state(&mut rng);
+            let d = compare_states(&qemu.run(&st, &words), &jit.run(&st, &words));
+            if !d.is_empty() {
+                bad.push(format!("{seq:?} case {c}: {}", d.join("; ")));
+                break;
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn conditional_compare() {
+    let mut v: Vec<Vec<String>> = Vec::new();
+    for cond in ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"] {
+        for nzcv in [0, 5, 10, 15] {
+            v.push(vec![
+                "cmp x0, x1".into(),
+                format!("ccmp x2, x3, #{nzcv}, {cond}"),
+                "cset x4, hs".into(),
+                "cset x5, eq".into(),
+                "cset x6, mi".into(),
+                "cset x7, vs".into(),
+            ]);
+        }
+    }
+    v.push(vec!["cmp x0, x1".into(), "ccmp w2, #7, #3, ne".into(), "ccmn x3, #31, #8, eq".into(), "ccmn w4, w5, #1, lt".into(), "cset x6, hi".into()]);
+    v.push(vec!["subs x0, x1, x2".into(), "ccmp x3, x4, #0, hi".into(), "ccmp x5, x6, #2, ge".into(), "cset x7, cc".into()]);
+    let refs: Vec<Vec<&str>> = v.iter().map(|s| s.iter().map(|x| x.as_str()).collect()).collect();
+    let seqs: Vec<&[&str]> = refs.iter().map(|s| s.as_slice()).collect();
+    check(&seqs, 30, 41);
+}
+
+#[test]
+fn extended_register_arith() {
+    let mut v: Vec<Vec<String>> = Vec::new();
+    for op in ["add", "adds", "sub", "subs"] {
+        for ext in ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"] {
+            for amt in [0, 1, 4] {
+                let r = if ext.ends_with('x') { "x2" } else { "w2" };
+                v.push(vec![format!("{op} x0, x1, {r}, {ext} #{amt}")].into_iter().chain([ "cset x5, cs".to_string(), "cset x6, vs".to_string()]).collect());
+            }
+        }
+    }
+    v.push(vec!["add x0, sp, w2, uxtw #2".into(), "add x4, sp, x3, uxtx #1".into(), "sub x5, sp, w3, sxtw".into()]);
+    v.push(vec!["cmp x1, w2, sxtw".into(), "cset x0, lt".into(), "cmn w1, w2, uxtb #2".into(), "cset x3, mi".into()]);
+    v.push(vec!["add w0, w1, w2, uxtb #3".into(), "sub w3, w4, w5, sxth #2".into()]);
+    let refs: Vec<Vec<&str>> = v.iter().map(|s| s.iter().map(|x| x.as_str()).collect()).collect();
+    let seqs: Vec<&[&str]> = refs.iter().map(|s| s.as_slice()).collect();
+    check(&seqs, 20, 42);
+}
+
+#[test]
+fn rbit_and_fmov() {
+    check(
+        &[
+            &["rbit x0, x1", "rbit w2, w3", "rbit x4, x4"],
+            &["rbit w0, w0", "rbit x5, xzr"],
+            &["fmov x0, d1", "fmov w2, s3", "fmov d4, x5", "fmov s6, w7", "fmov x8, d4", "fmov w10, s6"],
+            &["fmov d0, xzr", "fmov s1, wzr", "fmov x2, d0"],
+            &["ldr q0, [x9]", "fmov d0, x1", "fmov x2, d0", "str q0, [x9, #16]"],
+        ],
+        40,
+        43,
+    );
+}
+
+#[test]
+fn fp_register_offset_loads_and_stores() {
+    check(
+        &[
+            &["mov x10, #3", "ldr b0, [x9, x10]", "ldr h1, [x9, x10, lsl #1]", "ldr s2, [x9, x10, lsl #2]", "ldr d3, [x9, x10, lsl #3]", "ldr q4, [x9, x10, lsl #4]"],
+            &["mov x10, #5", "str b0, [x9, x10]", "str h1, [x9, x10, lsl #1]", "str s2, [x9, x10, lsl #2]", "str d3, [x9, x10, lsl #3]", "str q4, [x9, x10, lsl #4]", "ldr q5, [x9, #32]"],
+            &["mov w10, #-2", "ldr d0, [x9, w10, sxtw #3]", "ldr s1, [x9, w10, sxtw]", "mov w11, #4", "ldr q2, [x9, w11, uxtw #4]"],
+        ],
+        40,
+        44,
+    );
+}
