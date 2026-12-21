@@ -153,3 +153,31 @@ fn crc32_family() {
         0xc2c3,
     );
 }
+
+/// What `__clear_cache` (compiler-rt / libgcc) executes after generating code: read CTR_EL0 for the
+/// line sizes, clean the D-cache and invalidate the I-cache by address. None of it may fault.
+#[test]
+fn cache_maintenance_sequence_does_not_fault() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    InterpBackend::shared();
+    let mut rng = Rng::new(0xcac4e);
+    let words = assemble(&[
+        "movz x9, #0x60, lsl #16",
+        "add x9, x9, #0x100",
+        "mrs x0, ctr_el0",
+        "dc cvau, x9",
+        "dsb ish",
+        "ic ivau, x9",
+        "dsb ish",
+        "isb",
+        "dc cvac, x9",
+        "dc civac, x9",
+    ]);
+    for backend in [InterpBackend::shared() as &dyn Backend, &JitBackend as &dyn Backend] {
+        let st = random_state(&mut rng);
+        let out = backend.run(&st, &words); // a fault panics inside the backend
+        let ctr = out.x[0];
+        // DminLine/IminLine (log2 words) must be sane for loops that step by the line size.
+        assert!((ctr & 0xF) >= 2 && ((ctr >> 16) & 0xF) >= 2 && ctr != 0, "CTR_EL0 = {ctr:#x}");
+    }
+}

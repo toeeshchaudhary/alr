@@ -732,6 +732,22 @@ impl Cpu {
             1_000_000_000 // CNTFRQ_EL0
         } else if r == SysReg::new(3, 3, 0, 0, 7) {
             0x10 // DCZID_EL0: DC ZVA prohibited
+        } else if r == SysReg::new(3, 3, 0, 0, 1) {
+            // CTR_EL0: 64-byte I and D lines, CWG/ERG 16 words, DIC/IDC clear. __clear_cache steps by these.
+            0x8444_C004
+        } else if r == SysReg::new(3, 0, 0, 0, 0) {
+            0x414F_D0B1 // MIDR_EL1: Arm Cortex-A76 r4p1
+        } else if r == SysReg::new(3, 0, 0, 0, 5) {
+            0x8000_0000 // MPIDR_EL1
+        } else if r == SysReg::new(3, 0, 0, 0, 6) {
+            0 // REVIDR_EL1
+        } else if r == SysReg::new(3, 0, 0, 4, 0) {
+            0x11 // ID_AA64PFR0_EL1: EL0/EL1 AArch64-only, FP and AdvSIMD implemented
+        } else if r == SysReg::new(3, 0, 0, 6, 0) {
+            // ID_AA64ISAR0_EL1: exactly what getauxval reports: AES+PMULL, SHA1, SHA2, CRC32, LSE, RDM, DP.
+            0x1000_1021_1120
+        } else if r == SysReg::new(3, 0, 0, 4, 1) || r == SysReg::new(3, 0, 0, 6, 1) || r == SysReg::new(3, 0, 0, 6, 2) {
+            0 // ID_AA64PFR1/ISAR1/ISAR2: no optional features advertised
         } else {
             return None;
         })
