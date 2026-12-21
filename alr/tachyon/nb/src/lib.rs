@@ -215,6 +215,20 @@ mod crash {
         false // not handled: let ART / the default action proceed
     }
 
+    extern "C" fn dump_handler(_sig: i32, _info: *const u64, _uc: *const u64) -> bool {
+        // SIGPWR: log this thread's guest backtrace (debugging hangs), then carry on.
+        let tid = unsafe { tid() };
+        let bt = crate::diag::guest_backtrace();
+        super::trace(&format!("[tachyon-dump] tid {tid}: {bt}"));
+        true
+    }
+    unsafe fn tid() -> i64 {
+        extern "C" {
+            fn gettid() -> i32;
+        }
+        gettid() as i64
+    }
+
     #[repr(C)]
     struct StackT {
         sp: *mut c_void,
@@ -268,6 +282,8 @@ mod crash {
             for sig in [11, 7, 4, 8, 6] {
                 add(sig, &act);
             }
+            let dump = SigchainAction { f: dump_handler, mask: 0, flags: 0 };
+            add(30, &dump); // SIGPWR
         }
     }
 }

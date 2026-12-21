@@ -13,5 +13,5 @@ rm -f "$SYS/data/tachyon-nojit"; [ -n "${NOJIT:-}" ] && : > "$SYS/data/tachyon-n
 trap 'rm -f "$SYS/system/lib64/libtachyon.so" "$SYS/data/tachyon-nojit"' EXIT
 ALR_HOST_VULKAN="${ALR_HOST_VULKAN:-1}" ALR_BEST_EFFORT_PRIORITY=1 ALR_NATIVE_ABI=arm64-v8a \
 ALR_APP_PROCESS_FLAGS='-XX:NativeBridge=libtachyon.so -Xforce-nb-testing' \
-  timeout "${TIMEOUT:-600}" "$ROOT/alr/target/debug/alr" framework activity --sysroot "$SYS" --no-window --seconds "$SECS" ${ACTIVITY:+--activity "$ACTIVITY"} "$APK" 2>&1 | tail -${TAIL:-25} | cut -c1-${WIDTH:-600}
+  timeout "${TIMEOUT:-600}" "$ROOT/alr/target/debug/alr" framework activity --sysroot "$SYS" $([ -n "${WINDOW:-}" ] && echo --window || echo --no-window) --seconds "$SECS" ${ACTIVITY:+--activity "$ACTIVITY"} "$APK" 2>&1 | tail -${TAIL:-25} | cut -c1-${WIDTH:-600}
 echo "--- bridge log (tail) ---"; tail -${LOGTAIL:-30} "$SYS/data/tachyon-bridge.log" | cut -c1-300

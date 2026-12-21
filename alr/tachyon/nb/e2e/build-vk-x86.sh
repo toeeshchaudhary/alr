@@ -21,3 +21,15 @@ gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector -fno-strict-aliasing -DGUES
 readelf -h "$GEN/vulkan.alrhost.so" | grep -q 'X86-64'
 install -m 0644 "$GEN/vulkan.alrhost.so" "$S/vendor/lib64/hw/vulkan.alrhost.so"
 echo "x86-64 vulkan.alrhost.so staged in $S/vendor/lib64/hw; host server: $B/alr-vk-host"
+
+# Software gralloc mapper (libui opens it as passthrough HAL "mapper"/"alr"). Without it the loader's
+# swapchain path blocks forever waiting for a HIDL mapper service (libhidlbase property wait).
+gcc -nostdlib -shared -fPIC -O2 -fno-stack-protector -L"$BLIB" -lc -Wl,--allow-shlib-undefined \
+  "$ROOT/alr/platform/bootstrap/mapper_alr.c" -L"$S/system/lib64" -lsync -Wl,-soname,mapper.alr.so \
+  -o "$GEN/mapper.alr.so"
+readelf -h "$GEN/mapper.alr.so" | grep -q 'X86-64'
+install -m 0755 "$GEN/mapper.alr.so" "$S/vendor/lib64/hw/mapper.alr.so"
+mkdir -p "$S/vendor/etc/vintf/manifest"
+printf '<manifest version="9.0" type="device">\n    <hal format="native">\n        <name>mapper</name>\n        <fqname>@5.0/alr</fqname>\n    </hal>\n</manifest>\n' \
+  > "$S/vendor/etc/vintf/manifest/mapper.alr.xml"
+echo "x86-64 mapper.alr.so + vintf manifest staged"
