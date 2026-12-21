@@ -47,7 +47,10 @@ Profile = histogram of instructions the JIT could not translate and handed to th
 | first JIT | ~152M |
 | native LDAR/STLR/LDXR/STXR/barriers | ~47M |
 | + ccmp, ext-reg arith, rbit, FP reg-offset ld/st, dup/ins/umov, movi | ~10M |
-| + fmov #imm, zip1/2, 2D uzp/trn, scalar addp, vector fadd/fsub/fmul/fdiv | lower again (not re-measured) |
+| + fmov #imm, zip1/2, 2D uzp/trn, scalar addp, vector fadd/fsub/fmul/fdiv | ~6.9M in the first ~50 s |
+| + 32-bit uzp/trn, fmul by element, scalar faddp, fcsel | ~3.7M in the first ~50 s |
+
+Next in the histogram: `cmlt #0` (8b), `shrn`, `tbl`, `ushr`/`ushl`, `umaxp`, `mvn`, `fmul` scalar by element.
 
 Code invalidation: `ic`, `munmap`/`mprotect`/`mremap`/`MAP_FIXED` over translated pages bump a global
 epoch; every Machine flushes its cache at the next dispatch. A full 64 MiB cache flushes instead of
