@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, SimdByElementOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind, SimdPermuteOp,
 };
 use tachyon_rt::CodeCache;
@@ -718,6 +718,34 @@ impl Gen {
                 });
                 Some(false)
             }
+            Insn::SimdByElement { q, scalar: false, elem, op: SimdByElementOp::Fmul, rm, index, rn, rd }
+                if matches!(elem, ElemSize::S) || (matches!(elem, ElemSize::D) && q) =>
+            {
+                let d = elem == ElemSize::D;
+                self.fp_with_slow(pc, |g, slow| {
+                    let (x0, x1, x2) = (Xmm(0), Xmm(1), Xmm(2));
+                    if q {
+                        g.c.movdqu_rm(x0, Self::vmem(rn));
+                    } else {
+                        g.c.movq_xmm_m(x0, Self::vlo(rn));
+                    }
+                    // Broadcast the selected lane of Vm.
+                    let imm = if d { if index == 0 { 0x44 } else { 0xEE } } else { index * 0x55 };
+                    g.c.pshufd_rm_imm(x1, Self::vmem(rm), imm);
+                    if d { g.c.mulpd_rr(x0, x1) } else { g.c.mulps_rr(x0, x1) }
+                    if !q {
+                        // The broadcast made the dead upper lanes non-zero (0 * -x = -0): clear them.
+                        g.c.movq_xmm_xmm(x0, x0);
+                    }
+                    g.c.movdqu_rr(x2, x0);
+                    if d { g.c.cmppd_rr_imm(x2, x0, 3) } else { g.c.cmpps_rr_imm(x2, x0, 3) }
+                    if d { g.c.movmskpd_r32(R32(RAX), x2) } else { g.c.movmskps_r32(R32(RAX), x2) }
+                    g.c.test_rr(R32(RAX), R32(RAX));
+                    g.c.jcc_label(X::NE, slow);
+                    g.c.movdqu_mr(Self::vmem(rd), x0);
+                });
+                Some(false)
+            }
             Insn::FpBinary { .. } | Insn::FpUnary { .. } | Insn::FpCompare { .. } | Insn::FpFromInt { .. } | Insn::FpToInt { .. } | Insn::FpCvt { .. } => self.fp_scalar(insn, pc),
             Insn::SimdThreeSame { arr, op, rm, rn, rd } => self.simd_three_same(arr, op, rm, rn, rd),
             Insn::LoadStoreImm { fp: true, size, kind, mode, offset, rn, rt } => {
@@ -1026,6 +1054,22 @@ impl Gen {
                     (2, true) => self.c.punpckhdq_rr(x0, x1),
                     (_, false) => self.c.punpcklqdq_rr(x0, x1),
                     (_, true) => self.c.punpckhqdq_rr(x0, x1),
+                }
+                self.c.movdqu_mr(Self::vmem(rd), x0);
+                Some(false)
+            }
+            Insn::SimdPermute { q: true, size: 2, op, rm, rn, rd }
+                if matches!(op, SimdPermuteOp::Uzp1 | SimdPermuteOp::Uzp2 | SimdPermuteOp::Trn1 | SimdPermuteOp::Trn2) =>
+            {
+                // 32-bit lanes: uzp1 = [n0 n2 m0 m2], uzp2 = [n1 n3 m1 m3]; trn1/trn2 are those with the
+                // middle two lanes swapped ([n0 m0 n2 m2] / [n1 m1 n3 m3]).
+                let (x0, x1) = (Xmm(0), Xmm(1));
+                self.c.movdqu_rm(x0, Self::vmem(rn));
+                self.c.movdqu_rm(x1, Self::vmem(rm));
+                let odd = matches!(op, SimdPermuteOp::Uzp2 | SimdPermuteOp::Trn2);
+                self.c.shufps_rr_imm(x0, x1, if odd { 0b11_01_11_01 } else { 0b10_00_10_00 });
+                if matches!(op, SimdPermuteOp::Trn1 | SimdPermuteOp::Trn2) {
+                    self.c.pshufd_rr_imm(x0, x0, 0b11_01_10_00);
                 }
                 self.c.movdqu_mr(Self::vmem(rd), x0);
                 Some(false)
