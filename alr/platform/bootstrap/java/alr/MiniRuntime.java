@@ -445,6 +445,7 @@ public class MiniRuntime {
         try {
             Class<?> slice = Class.forName("android.content.pm.ParceledListSlice");
             Object value = slice.getConstructor(java.util.List.class).newInstance(packages);
+            reply.writeInt(1); // AIDL typed-object presence marker (readTypedObject)
             ((android.os.Parcelable) value).writeToParcel(reply, 0);
         } catch (Throwable t) {
             Log.w(TAG, "ParceledListSlice unavailable, writing a plain package list", t);
@@ -741,12 +742,56 @@ public class MiniRuntime {
             final int installedPackagesTxn = installedTxn;
             final int installedPackagesAsUserTxn = installedAsUserTxn;
 
+            int installerTxn0 = -1;
+            try {
+                installerTxn0 = (Integer) getStatic(
+                        Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getPackageInstaller");
+            } catch (Throwable ignored) {}
+            final int installerTxn = installerTxn0;
+            // Empty IPackageInstaller: apps that merely construct a PackageInstaller (F-Droid) can start.
+            final Binder installerBinder = new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+                    Log.i(TAG, "packageinstaller txn code=" + code);
+                    if (reply == null) return true;
+                    String name = null;
+                    try {
+                        Class<?> stub = Class.forName("android.content.pm.IPackageInstaller$Stub");
+                        for (String n : new String[] {"getMySessions", "getAllSessions", "getStagedSessions"}) {
+                            try {
+                                if ((Integer) getStatic(stub, "TRANSACTION_" + n) == code) name = n;
+                            } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+                    if (name != null) {
+                        // Session lists: empty ParceledListSlice (= "no install sessions").
+                        reply.writeNoException();
+                        try {
+                            Object slice = Class.forName("android.content.pm.ParceledListSlice")
+                                    .getConstructor(java.util.List.class)
+                                    .newInstance(new java.util.ArrayList<Object>());
+                            reply.writeInt(1);
+                            ((android.os.Parcelable) slice).writeToParcel(reply, 0);
+                        } catch (ReflectiveOperationException e) {
+                            reply.writeInt(0);
+                        }
+                    }
+                    return true;
+                }
+            };
+
             final Binder pkgSvc = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
                     Log.i(TAG, "package txn code=" + code);
                     data.enforceInterface("android.content.pm.IPackageManager");
+                    if (installerTxn >= 0 && code == installerTxn) {
+                        reply.writeNoException();
+                        reply.writeStrongBinder(installerBinder);
+                        return true;
+                    }
                     if (services.packageTransaction(code,data,reply)) return true;
                     if (code == 3) {
                         String requested = data.readString();
@@ -1271,9 +1316,131 @@ public class MiniRuntime {
         }, "alr-render").start();
     }
 
+    /** Without a ViewRootImpl nothing attaches the decor: give it a bare AttachInfo so Views that
+     *  need isAttachedToWindow()/onAttachedToWindow (Compose, ViewPager, ...) can start. */
+    /** There is no SurfaceFlinger vsync source, and API 36's Choreographer.doFrame dereferences its
+     *  (null) DisplayEventReceiver unconditionally. Intercept MSG_DO_FRAME on the Choreographer's own
+     *  handler and run the pending frame callbacks on a synthetic vsync instead. Main thread only. */
+    static boolean choreographerShimmed;
+    static void installChoreographerShim() {
+        if (choreographerShimmed) return;
+        choreographerShimmed = true;
+        try {
+            final android.view.Choreographer ch = android.view.Choreographer.getInstance();
+            Class<?> cc = android.view.Choreographer.class;
+            java.lang.reflect.Field fh = cc.getDeclaredField("mHandler");
+            fh.setAccessible(true);
+            final android.os.Handler handler = (android.os.Handler) fh.get(ch);
+            final java.lang.reflect.Field scheduled = cc.getDeclaredField("mFrameScheduled");
+            scheduled.setAccessible(true);
+            final java.lang.reflect.Field lastFrame = cc.getDeclaredField("mLastFrameTimeNanos");
+            lastFrame.setAccessible(true);
+            final java.lang.reflect.Field lockF = cc.getDeclaredField("mLock");
+            lockF.setAccessible(true);
+            final Object lock = lockF.get(ch);
+            final Method doCallbacks = cc.getDeclaredMethod("doCallbacks", int.class, long.class);
+            doCallbacks.setAccessible(true);
+            java.lang.reflect.Field fcb = android.os.Handler.class.getDeclaredField("mCallback");
+            fcb.setAccessible(true);
+            fcb.set(handler, (android.os.Handler.Callback) msg -> {
+                if (msg.what != 0) return false; // only MSG_DO_FRAME
+                try {
+                    long now = System.nanoTime();
+                    synchronized (lock) {
+                        scheduled.setBoolean(ch, false);
+                        lastFrame.setLong(ch, now);
+                    }
+                    for (int type = 0; type <= 4; type++) doCallbacks.invoke(ch, type, 16_666_667L);
+                } catch (Throwable t) {
+                    Log.e(TAG, "synthetic frame failed", t);
+                }
+                return true;
+            });
+            Log.i(TAG, "choreographer shim installed");
+        } catch (Throwable t) {
+            Log.e(TAG, "choreographer shim failed", t);
+        }
+    }
+
+    /** Without a ViewRootImpl nothing attaches the decor: give it a bare AttachInfo so Views that
+     *  need isAttachedToWindow()/onAttachedToWindow (Compose, ViewPager, ...) can start. */
+    static void logChoreographer() {
+        try {
+            for (java.lang.reflect.Method m : android.view.Choreographer.class.getDeclaredMethods()) {
+                if (m.getName().contains("doCallbacks") || m.getName().equals("doFrame")) Log.i(TAG, "CH " + m);
+            }
+            for (java.lang.reflect.Field f : android.view.Choreographer.class.getDeclaredFields()) {
+                Log.i(TAG, "CHF " + f);
+            }
+        } catch (Throwable t) { Log.e(TAG, "logChoreographer", t); }
+    }
+
+    static void attachDecor(android.app.Activity activity, View decor) {
+        if (decor.isAttachedToWindow()) return;
+        try {
+            Class<?> ai = Class.forName("android.view.View$AttachInfo");
+            Class<?> cbs = Class.forName("android.view.View$AttachInfo$Callbacks");
+            Class<?> sessionC = Class.forName("android.view.IWindowSession");
+            Class<?> winC = Class.forName("android.view.IWindow");
+            Class<?> vriC = Class.forName("android.view.ViewRootImpl");
+            java.lang.reflect.Constructor<?> ctor = ai.getDeclaredConstructor(sessionC, winC,
+                    android.view.Display.class, vriC, android.os.Handler.class, cbs, android.content.Context.class);
+            ctor.setAccessible(true);
+            // AttachInfo's constructor calls window.asBinder(): stand-in IWindow that is only a binder.
+            final android.os.Binder binder = new android.os.Binder();
+            Object window = java.lang.reflect.Proxy.newProxyInstance(winC.getClassLoader(), new Class<?>[]{winC},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("asBinder")) return binder;
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) return false;
+                        if (rt == int.class) return 0;
+                        return null;
+                    });
+            Object vri = null;
+            try {
+                // A real ViewRootImpl (never setView()'d) over an inert IWindowSession.
+                Object session = java.lang.reflect.Proxy.newProxyInstance(sessionC.getClassLoader(),
+                        new Class<?>[]{sessionC}, (proxy, method, args) -> {
+                            if (method.getName().equals("asBinder")) return new android.os.Binder();
+                            Class<?> rt = method.getReturnType();
+                            if (rt == boolean.class) return false;
+                            if (rt == int.class) return 0;
+                            if (rt == long.class) return 0L;
+                            if (rt == float.class) return 0f;
+                            return null;
+                        });
+                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+                java.lang.reflect.Field fs = wmg.getDeclaredField("sWindowSession");
+                fs.setAccessible(true);
+                fs.set(null, session);
+                java.lang.reflect.Constructor<?> vc = vriC.getDeclaredConstructor(android.content.Context.class,
+                        android.view.Display.class);
+                vc.setAccessible(true);
+                vri = vc.newInstance(activity, activity.getDisplay());
+                Log.i(TAG, "ViewRootImpl created");
+            } catch (Throwable t) {
+                Log.e(TAG, "ViewRootImpl creation failed", t);
+            }
+            Object info = ctor.newInstance(null, window, activity.getDisplay(), vri,
+                    new android.os.Handler(android.os.Looper.getMainLooper()), null, activity);
+            Method dispatch = View.class.getDeclaredMethod("dispatchAttachedToWindow", ai, int.class);
+            dispatch.setAccessible(true);
+            // DecorView.onAttachedToWindow needs a real ViewRootImpl, so attach its children only.
+            if (decor instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) decor;
+                for (int i = 0; i < g.getChildCount(); i++) dispatch.invoke(g.getChildAt(i), info, View.VISIBLE);
+                Log.i(TAG, "decor children attached: " + (g.getChildCount() > 0 && g.getChildAt(0).isAttachedToWindow()));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "attachDecor failed", t);
+        }
+    }
+
     static void renderJavaDecor(android.app.Activity activity) throws Exception {
         View decor = activity.getWindow().getDecorView();
         int w = FRAME_W, h = FRAME_H;
+        installChoreographerShim();
+        attachDecor(activity, decor);
         decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, w, h);
