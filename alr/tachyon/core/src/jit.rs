@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, SimdByElementOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, SimdByElementOp, SimdScalarPairOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind, SimdPermuteOp,
 };
 use tachyon_rt::CodeCache;
@@ -715,6 +715,23 @@ impl Gen {
                     g.c.test_rr(R32(RAX), R32(RAX));
                     g.c.jcc_label(X::NE, slow);
                     g.c.movdqu_mr(Self::vmem(rd), x0);
+                });
+                Some(false)
+            }
+            Insn::SimdScalarPair { ftype, op: SimdScalarPairOp::Faddp, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
+                let d = ftype == FpType::D;
+                self.fp_with_slow(pc, |g, slow| {
+                    g.fp_load(Xmm(0), ftype, rn); // element 0
+                    // Element 1 into lane 0 of xmm1.
+                    if d {
+                        g.c.movsd_rm(Xmm(1), Self::vhi(rn));
+                        g.c.addsd_rr(Xmm(0), Xmm(1));
+                    } else {
+                        g.c.movss_rm(Xmm(1), cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32 + 4));
+                        g.c.addss_rr(Xmm(0), Xmm(1));
+                    }
+                    g.fp_check_result(ftype, slow, false);
+                    g.fp_store0(ftype, rd);
                 });
                 Some(false)
             }
