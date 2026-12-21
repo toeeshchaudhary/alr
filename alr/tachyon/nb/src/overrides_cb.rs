@@ -235,19 +235,24 @@ extern "C" fn cb_lfind(
 
 type PropCb = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32);
 
-extern "C" {
-    fn __system_property_read_callback(pi: *const c_void, cb: Option<PropCb>, cookie: *mut c_void);
-    fn __system_property_foreach(cb: Option<unsafe extern "C" fn(*const c_void, *mut c_void)>, cookie: *mut c_void) -> c_int;
-}
+type PropForeachCb = unsafe extern "C" fn(*const c_void, *mut c_void);
+type PropReadFn = unsafe extern "C" fn(*const c_void, Option<PropCb>, *mut c_void);
+type PropForeachFn = unsafe extern "C" fn(Option<PropForeachCb>, *mut c_void) -> c_int;
 
+// Bionic-only: resolved at runtime so the host (glibc) test build still links.
 extern "C" fn cb_property_read_callback(pi: *const c_void, cb: u64, cookie: *mut c_void) {
     let f: Option<PropCb> = cb_fn(cb, "property read callback");
-    unsafe { __system_property_read_callback(pi, f, cookie) }
+    if let Some(real) = host_fn::<PropReadFn>("__system_property_read_callback") {
+        unsafe { real(pi, f, cookie) }
+    }
 }
 
 extern "C" fn cb_property_foreach(cb: u64, cookie: *mut c_void) -> c_int {
-    let f: Option<unsafe extern "C" fn(*const c_void, *mut c_void)> = cb_fn(cb, "property foreach callback");
-    unsafe { __system_property_foreach(f, cookie) }
+    let f: Option<PropForeachCb> = cb_fn(cb, "property foreach callback");
+    match host_fn::<PropForeachFn>("__system_property_foreach") {
+        Some(real) => unsafe { real(f, cookie) },
+        None => -1,
+    }
 }
 
 extern "C" fn cb_atexit(func: u64) -> c_int {
