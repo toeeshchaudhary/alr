@@ -2,6 +2,7 @@
 pub mod cpu;
 pub mod hostcall;
 pub mod interp;
+pub mod jit;
 pub mod machine;
 pub mod fpu;
 pub mod simd_a;

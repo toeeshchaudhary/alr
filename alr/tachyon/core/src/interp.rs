@@ -113,7 +113,7 @@ fn extend_val(v: u64, kind: ExtendKind, shift: u32) -> u64 {
 }
 
 /// DecodeBitMasks (immediate = false) as used by SBFM/BFM/UBFM. Returns (wmask, tmask).
-fn bitfield_masks(sf: bool, n: bool, imms: u32, immr: u32) -> (u64, u64) {
+pub(crate) fn bitfield_masks(sf: bool, n: bool, imms: u32, immr: u32) -> (u64, u64) {
     let datasize = if sf { 64u32 } else { 32 };
     let x = ((n as u32) << 6) | ((!imms) & 0x3F);
     let len = 31 - x.leading_zeros().min(31); // highest set bit of 7-bit value

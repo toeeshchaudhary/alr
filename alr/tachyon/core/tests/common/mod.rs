@@ -112,3 +112,35 @@ pub fn check_asm(asm: &[&str], cases: usize, seed: u64) -> Vec<String> {
     }
     bad
 }
+
+/// Same as InterpBackend but executes through the block JIT.
+pub struct JitBackend;
+impl Backend for JitBackend {
+    fn run(&self, init: &State, words: &[u32]) -> State {
+        let scratch = InterpBackend::shared().scratch;
+        unsafe { std::ptr::copy_nonoverlapping(init.mem.as_ptr(), scratch, PAGE_SIZE) };
+        let code: Vec<u32> = words.to_vec();
+        let start = code.as_ptr() as u64;
+        let mut cpu = Cpu::default();
+        cpu.x = init.x;
+        cpu.sp = init.sp;
+        cpu.nzcv = init.nzcv as u32;
+        cpu.fpcr = init.fpcr;
+        cpu.fpsr = init.fpsr;
+        cpu.v = init.v;
+        cpu.pc = start;
+        let mut jit = tachyon_core::jit::Jit::new();
+        if let Err(f) = jit.run_until(&mut cpu, start + 4 * code.len() as u64) {
+            panic!("jit fault: {f:?} (words {words:08x?})");
+        }
+        let mut out = init.clone();
+        out.x = cpu.x;
+        out.sp = cpu.sp;
+        out.nzcv = cpu.nzcv as u64;
+        out.fpcr = cpu.fpcr;
+        out.fpsr = cpu.fpsr;
+        out.v = cpu.v;
+        unsafe { std::ptr::copy_nonoverlapping(scratch, out.mem.as_mut_ptr(), PAGE_SIZE) };
+        out
+    }
+}

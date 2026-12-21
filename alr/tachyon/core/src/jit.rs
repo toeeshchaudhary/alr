@@ -1,0 +1,893 @@
+//! Block JIT: translates guest basic blocks to x86-64.
+//!
+//! Version 1 keeps every guest register in the [`Cpu`] struct (reachable through `rbx`) and
+//! computes with a handful of scratch registers. Any instruction the JIT does not compile is
+//! executed by the interpreter from inside the block, so coverage can grow without ever
+//! affecting correctness. Flags are materialised eagerly into `cpu.nzcv`.
+
+use crate::cpu::Cpu;
+use crate::interp::{bitfield_masks, Fault};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::offset_of;
+use tachyon_a64::{
+    decode, AddrMode, BitfieldOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    MoveWideOp, RegBranchKind, SelectOp, ShiftKind,
+};
+use tachyon_rt::CodeCache;
+use tachyon_x86emit::{Code, Cond as X, Label, Mem, R16, R32, R64, R8};
+
+type BlockFn = unsafe extern "C" fn(*mut Cpu) -> u64;
+
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R8_: u8 = 8;
+const R9_: u8 = 9;
+const R10_: u8 = 10;
+const R11_: u8 = 11;
+/// Bytes of block prologue (`push rbx; mov rbx, rdi`) that chained jumps skip.
+const PROLOGUE: u64 = 4;
+const MAX_BLOCK_INSNS: usize = 200;
+
+thread_local! {
+    /// Fault raised by an interpreter fallback inside a block.
+    static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+}
+
+/// Helper called from generated code for instructions without a template.
+extern "C" fn jit_step(cpu: *mut Cpu) -> u32 {
+    let cpu = unsafe { &mut *cpu };
+    match cpu.step() {
+        Ok(()) => cpu.exit.is_some() as u32,
+        Err(f) => {
+            FAULT.with(|c| *c.borrow_mut() = Some(f));
+            1
+        }
+    }
+}
+
+fn off_x(i: u8) -> i32 {
+    (offset_of!(Cpu, x) + 8 * i as usize) as i32
+}
+fn off_sp() -> i32 {
+    offset_of!(Cpu, sp) as i32
+}
+fn off_pc() -> i32 {
+    offset_of!(Cpu, pc) as i32
+}
+fn off_nzcv() -> i32 {
+    offset_of!(Cpu, nzcv) as i32
+}
+fn cpu_mem(off: i32) -> Mem {
+    Mem::base_disp(R64::RBX, off)
+}
+
+pub struct Jit {
+    cache: CodeCache,
+    blocks: HashMap<u64, BlockFn>,
+    /// Direct exits waiting for their target block: target pc -> (rw site, rx site).
+    pending: HashMap<u64, Vec<(*mut u8, *mut u8)>>,
+    pub chained: usize,
+    lzcnt: bool,
+    /// Blocks translated (for tests/profiling).
+    pub translated: usize,
+}
+
+struct Gen {
+    /// (offset of the exit sequence in this block, guest target) for direct-branch exits.
+    exits: Vec<(usize, u64)>,
+    c: Code,
+    exit: Label,
+    lzcnt: bool,
+}
+
+macro_rules! w2 {
+    ($g:expr, $sf:expr, $m:ident, $a:expr, $b:expr) => {
+        if $sf { $g.c.$m(R64($a), R64($b)) } else { $g.c.$m(R32($a), R32($b)) }
+    };
+}
+macro_rules! w1 {
+    ($g:expr, $sf:expr, $m:ident, $a:expr) => {
+        if $sf { $g.c.$m(R64($a)) } else { $g.c.$m(R32($a)) }
+    };
+}
+macro_rules! wi {
+    ($g:expr, $sf:expr, $m:ident, $a:expr, $imm:expr) => {
+        if $sf { $g.c.$m(R64($a), $imm) } else { $g.c.$m(R32($a), $imm) }
+    };
+}
+
+impl Gen {
+    fn ld(&mut self, dst: u8, r: u8) {
+        if r == 31 {
+            self.c.xor_rr(R32(dst), R32(dst));
+        } else {
+            self.c.mov_rm(R64(dst), cpu_mem(off_x(r)));
+        }
+    }
+    fn ld_sp(&mut self, dst: u8, r: u8) {
+        if r == 31 {
+            self.c.mov_rm(R64(dst), cpu_mem(off_sp()));
+        } else {
+            self.c.mov_rm(R64(dst), cpu_mem(off_x(r)));
+        }
+    }
+    fn st(&mut self, src: u8, r: u8) {
+        if r != 31 {
+            self.c.mov_mr(cpu_mem(off_x(r)), R64(src));
+        }
+    }
+    fn st_sp(&mut self, src: u8, r: u8) {
+        if r == 31 {
+            self.c.mov_mr(cpu_mem(off_sp()), R64(src));
+        } else {
+            self.c.mov_mr(cpu_mem(off_x(r)), R64(src));
+        }
+    }
+    fn imm64(&mut self, dst: u8, v: u64) {
+        if v <= u32::MAX as u64 {
+            self.c.mov_ri(R32(dst), v as i64);
+        } else {
+            self.c.movabs_r64(R64(dst), v as i64);
+        }
+    }
+    /// `reg op= imm` where imm may need a scratch register (uses RDI).
+    fn and_imm(&mut self, sf: bool, r: u8, v: u64) {
+        let v = if sf { v } else { v & 0xFFFF_FFFF };
+        if (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64 && sf || (!sf && v <= i32::MAX as u64) {
+            wi!(self, sf, and_ri, r, v as i32 as i64);
+        } else {
+            self.imm64(RDI, v);
+            w2!(self, sf, and_rr, r, RDI);
+        }
+    }
+    fn or_imm(&mut self, sf: bool, r: u8, v: u64) {
+        let v = if sf { v } else { v & 0xFFFF_FFFF };
+        if (sf && (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64) || (!sf && v <= i32::MAX as u64) {
+            wi!(self, sf, or_ri, r, v as i32 as i64);
+        } else {
+            self.imm64(RDI, v);
+            w2!(self, sf, or_rr, r, RDI);
+        }
+    }
+
+    /// Zero the four scratch registers that collect flag bits. Must precede the flag-setting op.
+    fn flags_prologue(&mut self) {
+        for r in [R8_, R9_, R10_, R11_] {
+            self.c.xor_rr(R32(r), R32(r));
+        }
+    }
+    /// Convert x86 flags to ARM NZCV and store them. `sub_carry`: ARM C = NOT x86 CF.
+    fn flags_epilogue(&mut self, sub_carry: bool) {
+        self.c.setcc(X::S, R8(R8_));
+        self.c.setcc(X::E, R8(R9_));
+        self.c.setcc(if sub_carry { X::AE } else { X::B }, R8(R10_));
+        self.c.setcc(X::O, R8(R11_));
+        self.c.shl_ri(R32(R8_), 31);
+        self.c.shl_ri(R32(R9_), 30);
+        self.c.shl_ri(R32(R10_), 29);
+        self.c.shl_ri(R32(R11_), 28);
+        self.c.or_rr(R32(R8_), R32(R9_));
+        self.c.or_rr(R32(R10_), R32(R11_));
+        self.c.or_rr(R32(R8_), R32(R10_));
+        self.c.mov_mr(cpu_mem(off_nzcv()), R32(R8_));
+    }
+
+    /// Evaluate an ARM condition into R10 (0 or 1). Clobbers R10, R11.
+    fn cond_bool(&mut self, cond: Cond) {
+        let (r10, r11) = (R32(R10_), R32(R11_));
+        self.c.mov_rm(r10, cpu_mem(off_nzcv()));
+        let bit = |g: &mut Gen, n: u8, invert: bool| {
+            g.c.shr_ri(r10, n);
+            g.c.and_ri(r10, 1);
+            if invert {
+                g.c.xor_ri(r10, 1);
+            }
+        };
+        match cond {
+            Cond::Eq => bit(self, 30, false),
+            Cond::Ne => bit(self, 30, true),
+            Cond::Cs => bit(self, 29, false),
+            Cond::Cc => bit(self, 29, true),
+            Cond::Mi => bit(self, 31, false),
+            Cond::Pl => bit(self, 31, true),
+            Cond::Vs => bit(self, 28, false),
+            Cond::Vc => bit(self, 28, true),
+            Cond::Hi | Cond::Ls => {
+                // C && !Z
+                self.c.mov_rr(r11, r10);
+                self.c.shr_ri(r10, 29);
+                self.c.shr_ri(r11, 30);
+                self.c.not_r(r11);
+                self.c.and_rr(r10, r11);
+                self.c.and_ri(r10, 1);
+                if cond == Cond::Ls {
+                    self.c.xor_ri(r10, 1);
+                }
+            }
+            Cond::Ge | Cond::Lt => {
+                // N != V  (Lt)
+                self.c.mov_rr(r11, r10);
+                self.c.shr_ri(r10, 31);
+                self.c.shr_ri(r11, 28);
+                self.c.xor_rr(r10, r11);
+                self.c.and_ri(r10, 1);
+                if cond == Cond::Ge {
+                    self.c.xor_ri(r10, 1);
+                }
+            }
+            Cond::Gt | Cond::Le => {
+                // !Z && N == V  (Gt)
+                self.c.mov_rr(r11, r10);
+                self.c.shr_ri(r10, 31);
+                self.c.shr_ri(r11, 28);
+                self.c.xor_rr(r10, r11); // bit0 = N^V
+                self.c.mov_rm(r11, cpu_mem(off_nzcv()));
+                self.c.shr_ri(r11, 30); // bit0 = Z
+                self.c.or_rr(r10, r11); // bit0 = Z | (N^V)
+                self.c.and_ri(r10, 1);
+                if cond == Cond::Gt {
+                    self.c.xor_ri(r10, 1);
+                }
+            }
+            Cond::Al | Cond::Nv => {
+                self.c.mov_ri(r10, 1);
+            }
+        }
+    }
+
+    fn epilogue_with_rax(&mut self) {
+        self.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
+        self.c.pop_r64(R64::RBX);
+        self.c.ret();
+    }
+    fn goto(&mut self, target: u64) {
+        // Patchable: at least 5 bytes long so a `jmp rel32` can overwrite the start.
+        self.exits.push((self.c.offset(), target));
+        self.imm64(RAX, target);
+        self.epilogue_with_rax();
+    }
+
+    fn shift_reg(&mut self, sf: bool, r: u8, kind: ShiftKind, amt: u32) {
+        if amt == 0 {
+            return;
+        }
+        match kind {
+            ShiftKind::Lsl => wi!(self, sf, shl_ri, r, amt as u8),
+            ShiftKind::Lsr => wi!(self, sf, shr_ri, r, amt as u8),
+            ShiftKind::Asr => wi!(self, sf, sar_ri, r, amt as u8),
+            ShiftKind::Ror => wi!(self, sf, ror_ri, r, amt as u8),
+        }
+    }
+
+    /// Fallback: run one instruction on the interpreter. Returns after the helper; if the helper
+    /// reports an exit/fault the block returns immediately with pc as the interpreter left it.
+    fn fallback(&mut self, pc: u64) {
+        self.imm64(RAX, pc);
+        self.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
+        self.c.mov_rr(R64::RDI, R64::RBX);
+        self.c.movabs_r64(R64::RAX, jit_step as *const () as usize as i64);
+        self.c.call_r64(R64::RAX);
+        self.c.test_rr(R32(RAX), R32(RAX));
+        let l = self.exit;
+        self.c.jcc_label(X::NE, l);
+    }
+
+    /// Try to translate `insn` at `pc`. Returns Some(is_terminator) if handled, None to fall back.
+    fn translate(&mut self, insn: &Insn, pc: u64) -> Option<bool> {
+        match *insn {
+            Insn::AddSubImm { sf, sub, set_flags, shift12, imm, rn, rd } => {
+                let v = ((imm as i32) << if shift12 { 12 } else { 0 }) as i64;
+                self.ld_sp(RAX, rn);
+                if set_flags {
+                    self.flags_prologue();
+                }
+                if sub { wi!(self, sf, sub_ri, RAX, v) } else { wi!(self, sf, add_ri, RAX, v) }
+                if set_flags {
+                    self.flags_epilogue(sub);
+                    self.st(RAX, rd);
+                } else {
+                    self.st_sp(RAX, rd);
+                }
+                Some(false)
+            }
+            Insn::AddSubShifted { sf, sub, set_flags, shift, amount, rm, rn, rd } => {
+                if shift == ShiftKind::Ror {
+                    return None;
+                }
+                self.ld(RAX, rn);
+                self.ld(RCX, rm);
+                self.shift_reg(sf, RCX, shift, amount as u32);
+                if set_flags {
+                    self.flags_prologue();
+                }
+                if sub { w2!(self, sf, sub_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
+                if set_flags {
+                    self.flags_epilogue(sub);
+                }
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::LogicalImm { sf, opc, imm, rn, rd, .. } => {
+                self.ld(RAX, rn);
+                self.imm64(RCX, if sf { imm } else { imm & 0xFFFF_FFFF });
+                if opc == LogicalOp::Ands {
+                    self.flags_prologue();
+                }
+                match opc {
+                    LogicalOp::And | LogicalOp::Ands => w2!(self, sf, and_rr, RAX, RCX),
+                    LogicalOp::Orr => w2!(self, sf, or_rr, RAX, RCX),
+                    LogicalOp::Eor => w2!(self, sf, xor_rr, RAX, RCX),
+                }
+                if opc == LogicalOp::Ands {
+                    self.flags_epilogue(false);
+                    self.st(RAX, rd);
+                } else {
+                    self.st_sp(RAX, rd);
+                }
+                Some(false)
+            }
+            Insn::LogicalShifted { sf, opc, invert, shift, amount, rm, rn, rd } => {
+                self.ld(RAX, rn);
+                self.ld(RCX, rm);
+                self.shift_reg(sf, RCX, shift, amount as u32);
+                if invert {
+                    w1!(self, sf, not_r, RCX);
+                }
+                if opc == LogicalOp::Ands {
+                    self.flags_prologue();
+                }
+                match opc {
+                    LogicalOp::And | LogicalOp::Ands => w2!(self, sf, and_rr, RAX, RCX),
+                    LogicalOp::Orr => w2!(self, sf, or_rr, RAX, RCX),
+                    LogicalOp::Eor => w2!(self, sf, xor_rr, RAX, RCX),
+                }
+                if opc == LogicalOp::Ands {
+                    self.flags_epilogue(false);
+                }
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::MoveWide { sf, opc, hw, imm16, rd } => {
+                let sh = hw as u32 * 16;
+                let v = (imm16 as u64) << sh;
+                let mask = if sf { u64::MAX } else { 0xFFFF_FFFF };
+                match opc {
+                    MoveWideOp::Movz => self.imm64(RAX, v),
+                    MoveWideOp::Movn => self.imm64(RAX, !v & mask),
+                    MoveWideOp::Movk => {
+                        self.ld(RAX, rd);
+                        self.imm64(RCX, !(0xFFFFu64 << sh));
+                        self.c.and_rr(R64(RAX), R64(RCX));
+                        self.imm64(RCX, v);
+                        self.c.or_rr(R64(RAX), R64(RCX));
+                        if !sf {
+                            self.c.mov_rr(R32(RAX), R32(RAX));
+                        }
+                    }
+                }
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::Adr { page, imm, rd } => {
+                let base = if page { pc & !0xFFF } else { pc };
+                self.imm64(RAX, base.wrapping_add(imm as u64));
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::CondSelect { sf, op, cond, rm, rn, rd } => {
+                self.ld(RDX, rn);
+                self.ld(RCX, rm);
+                match op {
+                    SelectOp::Csel => {}
+                    SelectOp::Csinc => wi!(self, sf, add_ri, RCX, 1),
+                    SelectOp::Csinv => w1!(self, sf, not_r, RCX),
+                    SelectOp::Csneg => w1!(self, sf, neg_r, RCX),
+                }
+                self.cond_bool(cond);
+                self.c.test_rr(R32(R10_), R32(R10_));
+                if sf { self.c.cmov_rr(X::E, R64(RDX), R64(RCX)) } else { self.c.cmov_rr(X::E, R32(RDX), R32(RCX)) }
+                self.st(RDX, rd);
+                Some(false)
+            }
+            Insn::Bitfield { sf, opc, n, immr, imms, rn, rd } => {
+                let (wmask, tmask) = bitfield_masks(sf, n, imms as u32, immr as u32);
+                let dm = if sf { u64::MAX } else { 0xFFFF_FFFF };
+                self.ld(RAX, rn);
+                match opc {
+                    BitfieldOp::Ubfm => {
+                        if immr != 0 {
+                            wi!(self, sf, ror_ri, RAX, immr);
+                        }
+                        self.and_imm(sf, RAX, wmask & tmask);
+                    }
+                    BitfieldOp::Sbfm => {
+                        // top = replicate(src[imms]) ; result = (top & !tmask) | (ror(src) & wmask & tmask)
+                        self.c.mov_rr(R64(RDX), R64(RAX));
+                        if imms != 0 {
+                            wi!(self, sf, shr_ri, RDX, imms);
+                        }
+                        wi!(self, sf, and_ri, RDX, 1);
+                        w1!(self, sf, neg_r, RDX);
+                        self.and_imm(sf, RDX, !tmask & dm);
+                        if immr != 0 {
+                            wi!(self, sf, ror_ri, RAX, immr);
+                        }
+                        self.and_imm(sf, RAX, wmask & tmask);
+                        w2!(self, sf, or_rr, RAX, RDX);
+                    }
+                    BitfieldOp::Bfm => {
+                        // bot = (dst & !wmask) | (ror(src) & wmask); res = (dst & !tmask) | (bot & tmask)
+                        if immr != 0 {
+                            wi!(self, sf, ror_ri, RAX, immr);
+                        }
+                        self.ld(RDX, rd);
+                        self.c.mov_rr(R64(RCX), R64(RDX)); // rcx = dst
+                        self.and_imm(sf, RAX, wmask);
+                        self.and_imm(sf, RDX, !wmask & dm);
+                        w2!(self, sf, or_rr, RAX, RDX); // rax = bot
+                        self.and_imm(sf, RAX, tmask);
+                        self.and_imm(sf, RCX, !tmask & dm);
+                        w2!(self, sf, or_rr, RAX, RCX);
+                    }
+                }
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::Extract { sf, rm, lsb, rn, rd } => {
+                self.ld(RAX, rm);
+                self.ld(RCX, rn);
+                if lsb != 0 {
+                    if sf { self.c.shrd_rr_ri(R64(RAX), R64(RCX), lsb) } else { self.c.shrd_rr_ri(R32(RAX), R32(RCX), lsb) }
+                } else if !sf {
+                    self.c.mov_rr(R32(RAX), R32(RAX));
+                }
+                self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::DataProc2Src { sf, op, rm, rn, rd } => match op {
+                Dp2Op::Lslv | Dp2Op::Lsrv | Dp2Op::Asrv | Dp2Op::Rorv => {
+                    self.ld(RAX, rn);
+                    self.ld(RCX, rm);
+                    match op {
+                        Dp2Op::Lslv => w1!(self, sf, shl_rcl, RAX),
+                        Dp2Op::Lsrv => w1!(self, sf, shr_rcl, RAX),
+                        Dp2Op::Asrv => w1!(self, sf, sar_rcl, RAX),
+                        _ => w1!(self, sf, ror_rcl, RAX),
+                    }
+                    self.st(RAX, rd);
+                    Some(false)
+                }
+                Dp2Op::Udiv | Dp2Op::Sdiv => {
+                    let (zero, done, neg) = (self.c.new_label(), self.c.new_label(), self.c.new_label());
+                    self.ld(RAX, rn);
+                    self.ld(RCX, rm);
+                    w2!(self, sf, test_rr, RCX, RCX);
+                    self.c.jcc_label(X::E, zero);
+                    if op == Dp2Op::Sdiv {
+                        wi!(self, sf, cmp_ri, RCX, -1);
+                        self.c.jcc_label(X::E, neg);
+                        self.c.mov_rr(R64(RDX), R64(RAX));
+                        wi!(self, sf, sar_ri, RDX, if sf { 63 } else { 31 });
+                        w1!(self, sf, idiv_r, RCX);
+                    } else {
+                        self.c.xor_rr(R32(RDX), R32(RDX));
+                        w1!(self, sf, div_r, RCX);
+                    }
+                    self.c.jmp_label(done);
+                    self.c.bind_label(neg);
+                    w1!(self, sf, neg_r, RAX);
+                    self.c.jmp_label(done);
+                    self.c.bind_label(zero);
+                    self.c.xor_rr(R32(RAX), R32(RAX));
+                    self.c.bind_label(done);
+                    self.st(RAX, rd);
+                    Some(false)
+                }
+                _ => None,
+            },
+            Insn::DataProc1Src { sf, op, rn, rd } => match op {
+                Dp1Op::Rev64 if sf => {
+                    self.ld(RAX, rn);
+                    self.c.bswap(R64(RAX));
+                    self.st(RAX, rd);
+                    Some(false)
+                }
+                Dp1Op::Rev32 if !sf => {
+                    self.ld(RAX, rn);
+                    self.c.bswap(R32(RAX));
+                    self.st(RAX, rd);
+                    Some(false)
+                }
+                Dp1Op::Clz if self.lzcnt => {
+                    self.ld(RAX, rn);
+                    if sf { self.c.lzcnt_rr(R64(RAX), R64(RAX)) } else { self.c.lzcnt_rr(R32(RAX), R32(RAX)) }
+                    self.st(RAX, rd);
+                    Some(false)
+                }
+                _ => None,
+            },
+            Insn::Madd { sf, sub, rm, ra, rn, rd } => {
+                self.ld(RAX, rn);
+                self.ld(RCX, rm);
+                w2!(self, sf, imul_rr, RAX, RCX);
+                self.ld(RDX, ra);
+                if sub { w2!(self, sf, sub_rr, RDX, RAX) } else { w2!(self, sf, add_rr, RDX, RAX) }
+                if !sf {
+                    self.c.mov_rr(R32(RDX), R32(RDX));
+                }
+                self.st(RDX, rd);
+                Some(false)
+            }
+            Insn::MaddLong { sub, signed, rm, ra, rn, rd } => {
+                self.ld(RAX, rn);
+                self.ld(RCX, rm);
+                if signed {
+                    self.c.movsxd_r64_r32(R64(RAX), R32(RAX));
+                    self.c.movsxd_r64_r32(R64(RCX), R32(RCX));
+                } else {
+                    self.c.mov_rr(R32(RAX), R32(RAX));
+                    self.c.mov_rr(R32(RCX), R32(RCX));
+                }
+                self.c.imul_rr(R64(RAX), R64(RCX));
+                self.ld(RDX, ra);
+                if sub { self.c.sub_rr(R64(RDX), R64(RAX)) } else { self.c.add_rr(R64(RDX), R64(RAX)) }
+                self.st(RDX, rd);
+                Some(false)
+            }
+            Insn::MulHi { signed, rm, rn, rd } => {
+                self.ld(RAX, rn);
+                self.ld(RCX, rm);
+                if signed { self.c.imul1_r(R64(RCX)) } else { self.c.mul_r(R64(RCX)) }
+                self.st(RDX, rd);
+                Some(false)
+            }
+            Insn::LoadStoreImm { fp: false, size, kind, mode, offset, rn, rt } => {
+                if size == MemSize::Q || kind == MemKind::Prefetch {
+                    return if kind == MemKind::Prefetch { Some(false) } else { None };
+                }
+                self.ld_sp(RAX, rn);
+                if kind == MemKind::Store {
+                    self.ld(RDX, rt);
+                }
+                match mode {
+                    AddrMode::PreIndex => {
+                        self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset));
+                        self.c.mov_rr(R64(RAX), R64(RSI));
+                    }
+                    AddrMode::PostIndex => {
+                        self.c.mov_rr(R64(RSI), R64(RAX));
+                        self.c.lea_r64(R64(RAX), Mem::base_disp(R64(RAX), offset));
+                    }
+                    _ => {
+                        self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset));
+                    }
+                }
+                self.mem_access(size, kind, Mem::base(R64(RSI)), rt);
+                if matches!(mode, AddrMode::PreIndex | AddrMode::PostIndex) {
+                    self.st_sp(RAX, rn);
+                }
+                Some(false)
+            }
+            Insn::LoadStoreReg { fp: false, size, kind, rm, extend, shift, rn, rt } => {
+                if size == MemSize::Q || kind == MemKind::Prefetch {
+                    return if kind == MemKind::Prefetch { Some(false) } else { None };
+                }
+                use tachyon_a64::ExtendKind as E;
+                self.ld_sp(RAX, rn);
+                self.ld(RCX, rm);
+                match extend {
+                    E::Uxtw => self.c.mov_rr(R32(RCX), R32(RCX)),
+                    E::Sxtw => self.c.movsxd_r64_r32(R64(RCX), R32(RCX)),
+                    E::Uxtx | E::Sxtx => {}
+                    _ => return None,
+                }
+                if shift != 0 {
+                    self.c.shl_ri(R64(RCX), shift);
+                }
+                if kind == MemKind::Store {
+                    self.ld(RDX, rt);
+                }
+                self.c.lea_r64(R64(RSI), Mem::base_index(R64(RAX), R64(RCX), 1));
+                self.mem_access(size, kind, Mem::base(R64(RSI)), rt);
+                Some(false)
+            }
+            Insn::LoadStoreLiteral { fp: false, size, kind, offset, rt } => {
+                if size == MemSize::Q || kind == MemKind::Prefetch {
+                    return if kind == MemKind::Prefetch { Some(false) } else { None };
+                }
+                self.imm64(RSI, pc.wrapping_add(offset as i64 as u64));
+                self.mem_access(size, kind, Mem::base(R64(RSI)), rt);
+                Some(false)
+            }
+            Insn::LoadStorePair { fp: false, size, load, signed, mode, offset, rt, rt2, rn } => {
+                if !matches!(size, MemSize::W | MemSize::X) {
+                    return None;
+                }
+                let sz = if size == MemSize::X { 8 } else { 4 };
+                self.ld_sp(RAX, rn);
+                if !load {
+                    self.ld(RDX, rt);
+                    self.ld(RCX, rt2);
+                }
+                match mode {
+                    AddrMode::PreIndex => {
+                        self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset));
+                        self.c.mov_rr(R64(RAX), R64(RSI));
+                    }
+                    AddrMode::PostIndex => {
+                        self.c.mov_rr(R64(RSI), R64(RAX));
+                        self.c.lea_r64(R64(RAX), Mem::base_disp(R64(RAX), offset));
+                    }
+                    _ => self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset)),
+                }
+                let (m0, m1) = (Mem::base(R64(RSI)), Mem::base_disp(R64(RSI), sz));
+                if load {
+                    if size == MemSize::X {
+                        self.c.mov_rm(R64(RDX), m0);
+                        self.c.mov_rm(R64(RCX), m1);
+                    } else if signed {
+                        self.c.movsxd_r64_m32(R64(RDX), m0);
+                        self.c.movsxd_r64_m32(R64(RCX), m1);
+                    } else {
+                        self.c.mov_rm(R32(RDX), m0);
+                        self.c.mov_rm(R32(RCX), m1);
+                    }
+                    self.st(RDX, rt);
+                    self.st(RCX, rt2);
+                } else if size == MemSize::X {
+                    self.c.mov_mr(m0, R64(RDX));
+                    self.c.mov_mr(m1, R64(RCX));
+                } else {
+                    self.c.mov_mr(m0, R32(RDX));
+                    self.c.mov_mr(m1, R32(RCX));
+                }
+                if matches!(mode, AddrMode::PreIndex | AddrMode::PostIndex) {
+                    self.st_sp(RAX, rn);
+                }
+                Some(false)
+            }
+            Insn::Branch { link, offset } => {
+                if link {
+                    self.imm64(RDX, pc + 4);
+                    self.st(RDX, 30);
+                }
+                self.goto(pc.wrapping_add(offset as i64 as u64));
+                Some(true)
+            }
+            Insn::BranchCond { cond, offset } => {
+                self.cond_bool(cond);
+                self.c.test_rr(R32(R10_), R32(R10_));
+                let taken = self.c.new_label();
+                self.c.jcc_label(X::NE, taken);
+                self.goto(pc + 4);
+                self.c.bind_label(taken);
+                self.goto(pc.wrapping_add(offset as i64 as u64));
+                Some(true)
+            }
+            Insn::CompareBranch { nz, sf, rt, offset } => {
+                self.ld(RAX, rt);
+                w2!(self, sf, test_rr, RAX, RAX);
+                let taken = self.c.new_label();
+                self.c.jcc_label(if nz { X::NE } else { X::E }, taken);
+                self.goto(pc + 4);
+                self.c.bind_label(taken);
+                self.goto(pc.wrapping_add(offset as i64 as u64));
+                Some(true)
+            }
+            Insn::TestBranch { nz, bit, rt, offset } => {
+                self.ld(RAX, rt);
+                if bit < 31 {
+                    self.c.test_ri(R32(RAX), 1i64 << bit);
+                } else {
+                    self.imm64(RCX, 1u64 << bit);
+                    self.c.test_rr(R64(RAX), R64(RCX));
+                }
+                let taken = self.c.new_label();
+                self.c.jcc_label(if nz { X::NE } else { X::E }, taken);
+                self.goto(pc + 4);
+                self.c.bind_label(taken);
+                self.goto(pc.wrapping_add(offset as i64 as u64));
+                Some(true)
+            }
+            Insn::BranchReg { kind, rn } => {
+                self.ld(RAX, rn);
+                if kind == RegBranchKind::Blr {
+                    self.imm64(RDX, pc + 4);
+                    self.st(RDX, 30);
+                }
+                self.epilogue_with_rax();
+                Some(true)
+            }
+            Insn::Hints { .. } | Insn::MsrImm { .. } | Insn::Sys { .. } => Some(false),
+            Insn::Barrier { kind, .. } => {
+                if matches!(kind, tachyon_a64::BarrierKind::Dmb | tachyon_a64::BarrierKind::Dsb) {
+                    self.c.mfence();
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Load/store through `m` (address already in RSI). Stores take their value from RDX.
+    fn mem_access(&mut self, size: MemSize, kind: MemKind, m: Mem, rt: u8) {
+        match kind {
+            MemKind::Store => match size {
+                MemSize::B => self.c.mov_mr(m, R8(RDX)),
+                MemSize::H => self.c.mov_mr(m, R16(RDX)),
+                MemSize::W => self.c.mov_mr(m, R32(RDX)),
+                _ => self.c.mov_mr(m, R64(RDX)),
+            },
+            MemKind::Load => {
+                match size {
+                    MemSize::B => self.c.movzx_r32_m8(R32(RDX), m),
+                    MemSize::H => self.c.movzx_r32_m16(R32(RDX), m),
+                    MemSize::W => self.c.mov_rm(R32(RDX), m),
+                    _ => self.c.mov_rm(R64(RDX), m),
+                }
+                self.st(RDX, rt);
+            }
+            MemKind::LoadS32 => {
+                match size {
+                    MemSize::B => self.c.movsx_r32_m8(R32(RDX), m),
+                    _ => self.c.movsx_r32_m16(R32(RDX), m),
+                }
+                self.st(RDX, rt);
+            }
+            MemKind::LoadS64 => {
+                match size {
+                    MemSize::B => self.c.movsx_r64_m8(R64(RDX), m),
+                    MemSize::H => self.c.movsx_r64_m16(R64(RDX), m),
+                    _ => self.c.movsxd_r64_m32(R64(RDX), m),
+                }
+                self.st(RDX, rt);
+            }
+            MemKind::Prefetch => {}
+        }
+    }
+}
+
+impl Jit {
+    pub fn new() -> Jit {
+        Jit {
+            cache: CodeCache::new(64 << 20).expect("code cache"),
+            blocks: HashMap::new(),
+            pending: HashMap::new(),
+            chained: 0,
+            lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
+            translated: 0,
+        }
+    }
+
+    /// Translate (or fetch) the block starting at `pc`. `stop`, if given, ends translation when
+    /// reached (used by tests that run an exact instruction range).
+    pub fn block(&mut self, pc: u64, stop: Option<u64>) -> BlockFn {
+        // NOTE: a cached block is never split, so `stop` must be a block boundary the guest
+        // actually reaches (true for the test harness: stop = end of the code under test).
+        if let Some(f) = self.blocks.get(&pc) {
+            return *f;
+        }
+        let (f, truncated, sites) = self.translate_block(pc, stop);
+        if !truncated {
+            self.blocks.insert(pc, f);
+            // Chain: everyone already waiting for this block jumps straight in (past the prologue).
+            if let Some(list) = self.pending.remove(&pc) {
+                for (rw, rx) in list {
+                    Self::patch_jmp(rw, rx, f as usize as u64 + PROLOGUE);
+                    self.chained += 1;
+                }
+            }
+            for (rw, rx, target) in sites {
+                if let Some(t) = self.blocks.get(&target) {
+                    Self::patch_jmp(rw, rx, *t as usize as u64 + PROLOGUE);
+                    self.chained += 1;
+                } else {
+                    self.pending.entry(target).or_default().push((rw, rx));
+                }
+            }
+        }
+        f
+    }
+
+    /// Overwrite the exit sequence at `rw` (executing at `rx`) with `jmp target`.
+    fn patch_jmp(rw: *mut u8, rx: *mut u8, target: u64) {
+        let rel = target as i64 - (rx as i64 + 5);
+        assert!(rel >= i32::MIN as i64 && rel <= i32::MAX as i64, "code cache too large for rel32");
+        unsafe {
+            *rw = 0xE9;
+            std::ptr::copy_nonoverlapping((rel as i32).to_le_bytes().as_ptr(), rw.add(1), 4);
+        }
+    }
+
+    fn translate_block(&mut self, start: u64, stop: Option<u64>) -> (BlockFn, bool, Vec<(*mut u8, *mut u8, u64)>) {
+        let mut c = Code::new();
+        let exit = c.new_label();
+        c.push_r64(R64::RBX);
+        c.mov_rr(R64::RBX, R64::RDI);
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt };
+        let mut pc = start;
+        let mut ended = false;
+        let mut truncated = false;
+        for _ in 0..MAX_BLOCK_INSNS {
+            if Some(pc) == stop {
+                truncated = true;
+                break;
+            }
+            let word = unsafe { std::ptr::read_unaligned(pc as *const u32) };
+            let insn = decode(word);
+            match g.translate(&insn, pc) {
+                Some(term) => {
+                    if term {
+                        ended = true;
+                        break;
+                    }
+                }
+                None => {
+                    g.fallback(pc);
+                    // An instruction that may redirect control ends the block after running.
+                    if matches!(insn, Insn::Eret | Insn::Undefined(_)) {
+                        g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
+                        g.c.pop_r64(R64::RBX);
+                        g.c.ret();
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            pc += 4;
+        }
+        if !ended {
+            g.goto(pc);
+        }
+        // Shared early-exit path: the interpreter left cpu.pc as it should be.
+        let exit = g.exit;
+        g.c.bind_label(exit);
+        g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
+        g.c.pop_r64(R64::RBX);
+        g.c.ret();
+        g.c.link();
+        let code = g.c.into_vec();
+        let a = self.cache.alloc(code.len(), 16).expect("code cache full");
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), a.rw, code.len()) };
+        self.cache.flush();
+        self.translated += 1;
+        let sites = g.exits.iter().map(|&(off, t)| unsafe { (a.rw.add(off), a.rx.add(off), t) }).collect();
+        (unsafe { std::mem::transmute::<*mut u8, BlockFn>(a.rx) }, truncated, sites)
+    }
+
+    /// Run guest code until `cpu.pc == stop_pc` (exclusive) or the thread exits.
+    pub fn run_until(&mut self, cpu: &mut Cpu, stop_pc: u64) -> Result<(), Fault> {
+        while cpu.pc != stop_pc && cpu.exit.is_none() {
+            let f = self.block(cpu.pc, Some(stop_pc));
+            let next = unsafe { f(cpu) };
+            cpu.pc = next;
+            if let Some(fault) = FAULT.with(|c| c.borrow_mut().take()) {
+                return Err(fault);
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute exactly one translated block at `cpu.pc` and return. For use by dispatchers.
+    pub fn step_block(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
+        let f = self.block(cpu.pc, None);
+        let next = unsafe { f(cpu) };
+        cpu.pc = next;
+        match FAULT.with(|c| c.borrow_mut().take()) {
+            Some(fault) => Err(fault),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Default for Jit {
+    fn default() -> Self {
+        Self::new()
+    }
+}

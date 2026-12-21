@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 tachyon-a64 = { path = "../a64" }
 tachyon-sys = { path = "../sys" }
+tachyon-x86emit = { path = "../x86emit" }
+tachyon-rt = { path = "../rt" }
 
 [dev-dependencies]
 tachyon-difftest = { path = "../difftest" }

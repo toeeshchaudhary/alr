@@ -12,7 +12,9 @@ version = "0.1.0"
 dependencies = [
  "tachyon-a64",
  "tachyon-difftest",
+ "tachyon-rt",
  "tachyon-sys",
+ "tachyon-x86emit",
 ]
 
 [[package]]
@@ -20,5 +22,13 @@ name = "tachyon-difftest"
 version = "0.1.0"
 
 [[package]]
+name = "tachyon-rt"
+version = "0.1.0"
+
+[[package]]
 name = "tachyon-sys"
+version = "0.1.0"
+
+[[package]]
+name = "tachyon-x86emit"
 version = "0.1.0"
