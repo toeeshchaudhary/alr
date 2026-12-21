@@ -3145,6 +3145,12 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             "--host-network" => host_network = true,
             "--window" => window_flag = Some(true),
             "--no-window" => window_flag = Some(false),
+            // --size WxH (frame pixels). Default is a portrait phone-sized screen.
+            "--size" => {
+                i += 1;
+                let v = rest.get(i).ok_or("--size requires WIDTHxHEIGHT")?;
+                std::env::set_var("ALR_FRAME_SIZE", v);
+            }
             "--seconds" => {
                 i += 1;
                 window_seconds = rest.get(i).and_then(|s| s.parse::<f32>().ok())
@@ -3162,7 +3168,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
     // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
     let open_window = window_flag.unwrap_or(wayland_available);
-    let size = std::env::var("ALR_FRAME_SIZE").unwrap_or_else(|_| "800x600".into());
+    let size = std::env::var("ALR_FRAME_SIZE").unwrap_or_else(|_| "720x1600".into());
     let (fw, fh) = size.split_once('x')
         .and_then(|(w,h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
         .filter(|(w,h)| (320..=2048).contains(w) && (240..=2048).contains(h))

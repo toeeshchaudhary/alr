@@ -42,6 +42,8 @@ public class MiniRuntime {
     }
     private static final int FRAME_W = dimension("ALR_FRAME_WIDTH", 800);
     private static final int FRAME_H = dimension("ALR_FRAME_HEIGHT", 600);
+    /** Screen density: ALR_FRAME_DENSITY, else a phone-like 320 dpi for portrait frames, 160 otherwise. */
+    private static final int DENSITY = dimension("ALR_FRAME_DENSITY", FRAME_H > FRAME_W ? 320 : 160);
 
     private static int dimension(String name, int fallback) {
         try {
@@ -250,6 +252,12 @@ public class MiniRuntime {
     /** Manifest providers of the hosted app by class name (served to PackageManager.getProviderInfo). */
     private static final java.util.Map<String, ProviderInfo> hostedProviders =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** Manifest services / receivers of the hosted app by class name (PackageManager.getServiceInfo / getReceiverInfo).
+     *  Firebase's ComponentDiscovery, WorkManager, FCM and friends read their own components' meta-data. */
+    private static final java.util.Map<String, android.content.pm.ServiceInfo> hostedServices =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, ActivityInfo> hostedReceivers =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     static ApplicationInfo makeAppInfo(String pkg, String apk) {
         ApplicationInfo appInfo = new ApplicationInfo();
@@ -349,6 +357,51 @@ public class MiniRuntime {
         }
     }
 
+    // ---- Published content providers ----------------------------------------------------------------
+    // Processes install their manifest providers and publish them to the activity manager; any other
+    // process resolves an authority through getContentProvider. This is the AMS role for providers.
+    private static final java.util.Map<String, Object> publishedProviders = new java.util.concurrent.ConcurrentHashMap<>();
+
+    @SuppressWarnings("unchecked")
+    static void recordPublishedProviders(Parcel data) {
+        try {
+            Class<?> holderC = Class.forName("android.app.ContentProviderHolder");
+            data.readStrongBinder(); // caller IApplicationThread
+            java.util.List<Object> holders = (java.util.List<Object>) data.createTypedArrayList(
+                    (android.os.Parcelable.Creator<Object>) holderC.getField("CREATOR").get(null));
+            if (holders == null) return;
+            for (Object h : holders) {
+                ProviderInfo info = (ProviderInfo) holderC.getField("info").get(h);
+                if (info == null || info.authority == null) continue;
+                for (String authority : info.authority.split(";")) {
+                    publishedProviders.put(authority, h);
+                    Log.i(TAG, "provider published: " + authority + " (" + info.name + ")");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "publishContentProviders failed: " + t);
+        }
+    }
+
+    /** The holder a process published for `authority`, waiting briefly for a provider host still starting. */
+    static Object publishedProviderHolder(String authority, long waitMs) {
+        long deadline = android.os.SystemClock.elapsedRealtime() + waitMs;
+        while (true) {
+            Object h = authority == null ? null : publishedProviders.get(authority);
+            if (h != null || android.os.SystemClock.elapsedRealtime() >= deadline) return h;
+            try { Thread.sleep(100); } catch (InterruptedException e) { return null; }
+        }
+    }
+
+    /** True if some staged package declares this authority (so a publisher is worth waiting for). */
+    static boolean declaredProviderAuthority(String authority) {
+        PackageInfo gms = gmsPackageInfo();
+        if (gms == null || gms.providers == null || authority == null) return false;
+        for (ProviderInfo p : gms.providers)
+            if (p != null && p.authority != null && java.util.Arrays.asList(p.authority.split(";")).contains(authority)) return true;
+        return false;
+    }
+
     /** Resolve GMS metadata and signatures from the staged microg.apk archive. */
     static PackageInfo gmsPackageInfo() {
         if (!microgStaged()) return null;
@@ -363,7 +416,8 @@ public class MiniRuntime {
                 int flags = android.content.pm.PackageManager.GET_SERVICES
                         | android.content.pm.PackageManager.GET_META_DATA
                         | android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
-                        | android.content.pm.PackageManager.GET_SIGNATURES;
+                        | android.content.pm.PackageManager.GET_SIGNATURES
+                        | android.content.pm.PackageManager.GET_PROVIDERS;
                 PackageInfo parsed = pm.getPackageArchiveInfo(MICROG_APK, flags);
                 if (parsed == null) return null;
                 if (!GMS_PACKAGE.equals(parsed.packageName)) return null;
@@ -378,6 +432,8 @@ public class MiniRuntime {
                 setField(appInfo,"deviceProtectedDataDir",appInfo.dataDir);
                 if (parsed.services != null) for (android.content.pm.ServiceInfo service : parsed.services)
                     service.applicationInfo = appInfo;
+                if (parsed.providers != null) for (ProviderInfo provider : parsed.providers)
+                    if (provider != null) provider.applicationInfo = appInfo;
                 spoofGoogleSignature(parsed);
                 microgPackageInfo = parsed;
                 return parsed;
@@ -732,7 +788,57 @@ public class MiniRuntime {
         pi.versionName = "1.0";
         pi.applicationInfo = makeAppInfo(pkg, apk);
         pi.splitNames = alrSplitNames();
+        // Real version and signing certificates, as installed: Google APIs (Firebase Installations, Maps,
+        // Play Integrity, GoogleAuthUtil) identify the app by package + signature hash, and apps log or
+        // gate on their own version.
+        PackageInfo archive = hostedArchiveInfo(pkg, apk);
+        if (archive != null) {
+            pi.versionCode = archive.versionCode;
+            setField(pi, "versionCodeMajor", getIntField(archive, "versionCodeMajor"));
+            pi.versionName = archive.versionName;
+            pi.signatures = archive.signatures;
+            pi.signingInfo = archive.signingInfo;
+            setField(pi.applicationInfo, "longVersionCode", archive.getLongVersionCode());
+            setField(pi.applicationInfo, "versionCode", archive.versionCode);
+        }
         return pi;
+    }
+
+    static int getIntField(Object o, String name) {
+        try { Field f = o.getClass().getDeclaredField(name); f.setAccessible(true); return f.getInt(o); }
+        catch (Throwable t) { return 0; }
+    }
+
+    private static volatile PackageInfo hostedArchive;
+    private static final ThreadLocal<Boolean> inArchiveParse = new ThreadLocal<>();
+
+    /** Version and signing info of the hosted APK, parsed once. Null while the parser itself queries us. */
+    static PackageInfo hostedArchiveInfo(String pkg, String apk) {
+        PackageInfo cached = hostedArchive;
+        if (cached != null) return pkg.equals(cached.packageName) ? cached : null;
+        if (Boolean.TRUE.equals(inArchiveParse.get())) return null; // re-entrant query from the parser
+        synchronized (MiniRuntime.class) {
+            if (hostedArchive != null) return pkg.equals(hostedArchive.packageName) ? hostedArchive : null;
+            inArchiveParse.set(true);
+            try {
+                android.content.pm.PackageManager pm = packageManagerForArchive();
+                if (pm == null) return null;
+                PackageInfo parsed = pm.getPackageArchiveInfo(apk,
+                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                                | android.content.pm.PackageManager.GET_SIGNATURES);
+                if (parsed == null) return null;
+                hostedArchive = parsed;
+                Log.i(TAG, "hosted package " + parsed.packageName + " version " + parsed.versionName + " ("
+                        + parsed.getLongVersionCode() + "), signatures="
+                        + (parsed.signatures == null ? 0 : parsed.signatures.length));
+                return pkg.equals(parsed.packageName) ? parsed : null;
+            } catch (Throwable t) {
+                Log.w(TAG, "hosted archive info unavailable: " + t);
+                return null;
+            } finally {
+                inArchiveParse.set(false);
+            }
+        }
     }
 
     /**
@@ -819,9 +925,9 @@ public class MiniRuntime {
         setField(info, "appHeight", FRAME_H);
         setField(info, "logicalWidth", FRAME_W);
         setField(info, "logicalHeight", FRAME_H);
-        setField(info, "logicalDensityDpi", 160);
-        setField(info, "physicalXDpi", 160.0f);
-        setField(info, "physicalYDpi", 160.0f);
+        setField(info, "logicalDensityDpi", DENSITY);
+        setField(info, "physicalXDpi", (float) DENSITY);
+        setField(info, "physicalYDpi", (float) DENSITY);
         setField(info, "rotation", 0);
         setField(info, "state", 2); // STATE_ON
         Class<?> modeCls = Class.forName("android.view.Display$Mode");
@@ -929,11 +1035,40 @@ public class MiniRuntime {
                     throw new IllegalStateException("Timed out waiting for package and activity services");
                 Thread.sleep(50);
             }
+            // This process has no ViewRootImpl/Choreographer backing either: install the same shims the
+            // client process gets, on its main thread, before any bound application code runs.
+            new Thread(() -> {
+                try {
+                    while (android.os.Looper.getMainLooper() == null) Thread.sleep(10);
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(() -> {
+                        installChoreographerShim();
+                        installWindowSessionStub();
+                        installNoSensorManager();
+                    });
+                } catch (Throwable t) { Log.w(TAG, "microG shim install failed: " + t); }
+            }, "alr-microg-shims").start();
             Class.forName("android.app.ActivityThread").getMethod("main",String[].class)
                     .invoke(null,(Object)new String[0]);
             return;
         }
         Log.i(TAG, "MiniRuntime start");
+        if (System.getenv("ALR_NET_PROBE") != null) {
+            // Diagnostic: can this process resolve names and complete a TLS request through the Java stack?
+            new Thread(() -> {
+                for (String host : new String[] { "www.google.com", "firebaseinstallations.googleapis.com" }) {
+                    try {
+                        long t0 = android.os.SystemClock.elapsedRealtime();
+                        java.net.InetAddress[] a = java.net.InetAddress.getAllByName(host);
+                        Log.i(TAG, "net-probe dns " + host + " -> " + a[0] + " (" + (android.os.SystemClock.elapsedRealtime() - t0) + " ms)");
+                        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("https://" + host + "/").openConnection();
+                        c.setConnectTimeout(15000); c.setReadTimeout(15000);
+                        Log.i(TAG, "net-probe https " + host + " -> HTTP " + c.getResponseCode());
+                    } catch (Throwable t) {
+                        Log.w(TAG, "net-probe " + host + " failed: " + t);
+                    }
+                }
+            }, "alr-net-probe").start();
+        }
         final String pkg = System.getenv("ALR_APP_PKG");
         final String act = System.getenv("ALR_APP_ACTIVITY");
         final String apk = System.getenv("ALR_APP_APK");
@@ -961,6 +1096,9 @@ public class MiniRuntime {
         try {
             final Class<?> stub = Class.forName("android.app.IActivityManager$Stub");
             final int ATTACH = (Integer) getStatic(stub, "TRANSACTION_attachApplication");
+            int ppTxn = -1;
+            try { ppTxn = (Integer) getStatic(stub, "TRANSACTION_publishContentProviders"); } catch (Throwable ignored) {}
+            final int publishProvidersTxn = ppTxn;
             Log.i(TAG, "attachApplication txn=" + ATTACH);
             final Binder settingsProvider = makeSettingsProvider(apk);
             final Object settingsHolder = makeProviderHolder(settingsProvider);
@@ -996,6 +1134,12 @@ public class MiniRuntime {
                         }, "alr-bind-launch").start();
                         return true;
                     }
+                    if (code == publishProvidersTxn) {
+                        data.enforceInterface("android.app.IActivityManager");
+                        recordPublishedProviders(data);
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
                     if (code == 31) {
                         try {
                             data.enforceInterface("android.app.IActivityManager");
@@ -1009,7 +1153,13 @@ public class MiniRuntime {
                             if ("settings".equals(name)) {
                                 reply.writeTypedObject((android.os.Parcelable) settingsHolder, 0);
                             } else {
-                                reply.writeTypedObject(null, 0);
+                                // Another process (e.g. the microG host) may publish this authority.
+                                Object published = publishedProviderHolder(name,
+                                        declaredProviderAuthority(name) ? 30000 : 0);
+                                if (published != null) {
+                                    try { setField(published, "noReleaseNeeded", true); } catch (Throwable ignored) {}
+                                }
+                                reply.writeTypedObject((android.os.Parcelable) published, 0);
                             }
                         } catch (Throwable t) {
                             Log.e(TAG, "getContentProvider failed", t);
@@ -1056,6 +1206,16 @@ public class MiniRuntime {
                         "TRANSACTION_getProviderInfo");
             } catch (Throwable ignored) {}
             final int providerInfoTxn = providerInfoTxn0;
+            int serviceInfoTxn0 = -1, receiverInfoTxn0 = -1;
+            try {
+                serviceInfoTxn0 = (Integer) getStatic(Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getServiceInfo");
+            } catch (Throwable ignored) {}
+            try {
+                receiverInfoTxn0 = (Integer) getStatic(Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getReceiverInfo");
+            } catch (Throwable ignored) {}
+            final int serviceInfoTxn = serviceInfoTxn0, receiverInfoTxn = receiverInfoTxn0;
             // Empty IPackageInstaller: apps that merely construct a PackageInstaller (F-Droid) can start.
             final Binder installerBinder = new Binder() {
                 @Override
@@ -1097,6 +1257,30 @@ public class MiniRuntime {
                     if (providerInfoTxn >= 0 && code == providerInfoTxn) {
                         android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
                         ProviderInfo found = cn == null ? null : hostedProviders.get(cn.getClassName());
+                        reply.writeNoException();
+                        reply.writeTypedObject(found, 0);
+                        return true;
+                    }
+                    if (serviceInfoTxn >= 0 && code == serviceInfoTxn) {
+                        android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
+                        android.content.pm.ServiceInfo found = cn == null || !cn.getPackageName().equals(pkg)
+                                ? null : hostedServices.get(cn.getClassName());
+                        if (found != null) {
+                            found = new android.content.pm.ServiceInfo(found);
+                            found.applicationInfo = makeAppInfo(pkg, apk);
+                        }
+                        reply.writeNoException();
+                        reply.writeTypedObject(found, 0);
+                        return true;
+                    }
+                    if (receiverInfoTxn >= 0 && code == receiverInfoTxn) {
+                        android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
+                        ActivityInfo found = cn == null || !cn.getPackageName().equals(pkg)
+                                ? null : hostedReceivers.get(cn.getClassName());
+                        if (found != null) {
+                            found = new ActivityInfo(found);
+                            found.applicationInfo = makeAppInfo(pkg, apk);
+                        }
                         reply.writeNoException();
                         reply.writeTypedObject(found, 0);
                         return true;
@@ -1334,6 +1518,18 @@ public class MiniRuntime {
                         reply.writeBoolean(false);
                         return true;
                     }
+                    if ("checkPackage".equals(name)) {
+                        // Identity check (does this package belong to this uid), not a permission grant:
+                        // answer for the packages ALR itself hosts; everything else stays an error.
+                        data.readInt(); // uid: every sandboxed process shares one uid here
+                        String who = data.readString();
+                        boolean known = who != null && (who.equals(System.getenv("ALR_APP_PKG"))
+                                || who.equals(GMS_PACKAGE) || who.equals(VENDING_PACKAGE)
+                                || who.equals(FRAMEWORK_PACKAGE) || who.equals("root") || who.equals("shell"));
+                        reply.writeNoException();
+                        reply.writeInt(known ? 0 /* MODE_ALLOWED */ : 2 /* MODE_ERRORED */);
+                        return true;
+                    }
                     if (name != null && name.startsWith("checkOperation")) {
                         // Queries must not throw (apps poll these at startup); the answer stays a
                         // denial: MODE_IGNORED. Nothing is ever approved here.
@@ -1532,13 +1728,28 @@ public class MiniRuntime {
         final java.util.List<ProviderInfo> parsedProviders = new java.util.ArrayList<>();
         // Parse only after ActivityThread is attached. Package manager queries
         // during archive parsing must not recursively parse the same APK.
+        if (pkg.equals(GMS_PACKAGE) && microgStaged()) {
+            PackageInfo gms = gmsPackageInfo();
+            if (gms != null && gms.providers != null)
+                for (ProviderInfo p : gms.providers)
+                    if (p != null && p.authority != null && p.enabled) parsedProviders.add(new ProviderInfo(p));
+            Log.i(TAG, "microG providers to install: " + parsedProviders.size());
+        }
         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
             android.content.pm.PackageManager pm = packageManagerForArchive();
             if (pm != null) {
                 PackageInfo parsed = pm.getPackageArchiveInfo(apk,
                         android.content.pm.PackageManager.GET_META_DATA
                                 | android.content.pm.PackageManager.GET_ACTIVITIES
+                                | android.content.pm.PackageManager.GET_SERVICES
+                                | android.content.pm.PackageManager.GET_RECEIVERS
                                 | android.content.pm.PackageManager.GET_PROVIDERS);
+                if (parsed != null && parsed.services != null)
+                    for (android.content.pm.ServiceInfo si : parsed.services)
+                        if (si != null && si.name != null) hostedServices.put(si.name, si);
+                if (parsed != null && parsed.receivers != null)
+                    for (ActivityInfo ri : parsed.receivers)
+                        if (ri != null && ri.name != null) hostedReceivers.put(ri.name, ri);
                 if (parsed != null && parsed.providers != null) {
                     for (ProviderInfo p : parsed.providers) {
                         if (p != null && p.authority != null && p.enabled) parsedProviders.add(new ProviderInfo(p));
@@ -1564,20 +1775,27 @@ public class MiniRuntime {
         if (appInfo == null) throw new IllegalStateException("No ApplicationInfo for " + pkg);
         Configuration config = new Configuration();
         config.setToDefaults();
-        config.densityDpi = 160;
+        config.densityDpi = DENSITY;
         config.fontScale = 1.0f;
-        config.screenWidthDp = FRAME_W;
-        config.screenHeightDp = FRAME_H;
-        config.smallestScreenWidthDp = Math.min(FRAME_W, FRAME_H);
-        config.orientation = Configuration.ORIENTATION_PORTRAIT;
+        config.screenWidthDp = FRAME_W * 160 / DENSITY;
+        config.screenHeightDp = FRAME_H * 160 / DENSITY;
+        config.smallestScreenWidthDp = Math.min(FRAME_W, FRAME_H) * 160 / DENSITY;
+        config.orientation = FRAME_W > FRAME_H ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
         config.setLocale(java.util.Locale.US);
 
         Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
         Object compat = getStatic(compatCls, "DEFAULT_COMPATIBILITY_INFO");
         // The app's manifest ContentProviders (androidx.startup, compose-resources, ...) are
         // instantiated by ActivityThread.handleBindApplication from this list.
+        // Providers are published to the activity manager as parcels; a host app with hundreds of manifest
+        // meta-data entries (GmsCore: ~120 KB each) would overflow the binder limit across a dozen providers.
+        ApplicationInfo providerApp = appInfo;
+        if (appInfo.metaData != null && appInfo.metaData.size() > 32) {
+            providerApp = new ApplicationInfo(appInfo);
+            providerApp.metaData = null;
+        }
         for (ProviderInfo p : parsedProviders) {
-            p.applicationInfo = appInfo;
+            p.applicationInfo = providerApp;
             p.processName = appInfo.processName;
             hostedProviders.put(p.name, p);
         }

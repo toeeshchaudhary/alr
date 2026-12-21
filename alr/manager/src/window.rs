@@ -1089,8 +1089,13 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         .roundtrip(&mut state)
         .map_err(|e| format!("initial roundtrip: {e}"))?;
 
-    let mut w = opts.width.max(160);
-    let mut h = opts.height.max(120);
+    // Initial on-screen size: the frame's aspect ratio, shrunk to fit a laptop screen
+    // (a 720x1600 phone frame opens ~405x900). ALR_WINDOW_MAX_HEIGHT overrides the 900 px cap.
+    let (mut w, mut h) = {
+        let cap_h: i64 = std::env::var("ALR_WINDOW_MAX_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+        let (fw, fh) = (opts.width.max(160) as i64, opts.height.max(120) as i64);
+        if fh > cap_h { (((fw * cap_h) / fh).max(160) as i32, cap_h as i32) } else { (fw as i32, fh as i32) }
+    };
     let mut resize_configured: Option<[i32; 2]> = None;
     if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
         eprintln!("alr-window: shm formats {:?}", state.shm_formats);
