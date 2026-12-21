@@ -27,7 +27,7 @@ fn prep() -> (Vec<u32>, u64) {
 fn bench_interp_vs_jit() {
     let (code, base) = prep();
     let end = base + 4 * (code.len() as u64 - 1);
-    let n = 5_000_000u64;
+    let n = std::env::var("BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000_000u64);
     let mut a = Cpu::default();
     a.x[0] = n;
     a.pc = base;
