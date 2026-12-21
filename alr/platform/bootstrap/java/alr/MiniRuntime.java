@@ -1469,6 +1469,7 @@ public class MiniRuntime {
                                     if (cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)) {
                                         android.app.Activity a = (android.app.Activity) cur;
                                         if (resumed.add(a)) {
+                                            loadPostLaunchProbe(a);
                                             Log.i(TAG, "on screen: " + a.getClass().getName());
                                             try {
                                                 android.app.Instrumentation ins = new android.app.Instrumentation();
@@ -1672,6 +1673,23 @@ public class MiniRuntime {
             Log.i(TAG, "window session stub installed");
         } catch (Throwable t) {
             Log.e(TAG, "window session stub failed", t);
+        }
+    }
+
+    /** Debug hook: ALR_POST_LAUNCH_SO=<guest path> loads a native library through the running app's
+     *  own class loader (app namespace, so a native bridge sees it), e.g. an ARM64 probe. */
+    static boolean postLaunchLoaded;
+    static void loadPostLaunchProbe(android.app.Activity activity) {
+        String so = System.getenv("ALR_POST_LAUNCH_SO");
+        if (so == null || so.isEmpty() || postLaunchLoaded) return;
+        postLaunchLoaded = true;
+        try {
+            Method load0 = Runtime.class.getDeclaredMethod("load0", Class.class, String.class);
+            load0.setAccessible(true);
+            load0.invoke(Runtime.getRuntime(), activity.getClass(), so);
+            Log.i(TAG, "post-launch library loaded: " + so);
+        } catch (Throwable t) {
+            Log.e(TAG, "post-launch library failed: " + so, t);
         }
     }
 

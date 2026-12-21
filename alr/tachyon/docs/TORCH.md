@@ -57,5 +57,12 @@ panicking.
 
 With `ALR_HOST_VULKAN=1` the property service sets `ro.hardware.egl=angle` (ANGLE over the Vulkan HAL;
 `ALR_EGL=emulation` overrides). `nb/e2e/glprobe/run.sh` creates a pbuffer ES2 context, clears and reads
-the pixel back: GL_RENDERER is `ANGLE (NVIDIA, Vulkan 1.3.0 (GTX 1060))`, result PASS. Not yet verified
-with an ARM64 GLES app through the bridge (needs a loader path for a probe library in the app namespace).
+the pixel back: GL_RENDERER is `ANGLE (NVIDIA, Vulkan 1.3.0 (GTX 1060))`, result PASS. `run-arm64.sh` runs the same
+probe built for AArch64 as translated code through the bridge (JIT and `NOJIT=1` both PASS: float arguments
+to GL calls survive the generic thunks, clear colour reads back 255,127,0,255).
+
+## Torch is frame-paced, not CPU-bound
+
+120 s of play = ~31.4k queue submissions both before and after the JIT work above, with the game's busiest
+threads at ~26% / ~20% of a core: it runs at its frame cap, and the JIT work shows up as headroom
+(and faster warm-up), not as more frames.
