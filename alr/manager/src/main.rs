@@ -3248,7 +3248,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
     fs::copy(apk, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
     // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
-    let abi = if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" };
+    // ALR_NATIVE_ABI=arm64-v8a on an x86-64 sysroot extracts the app's ARM64 libraries for the
+    // Tachyon native bridge (see alr/tachyon).
+    let abi_owned = std::env::var("ALR_NATIVE_ABI").ok().filter(|v| !v.is_empty());
+    let abi = abi_owned.as_deref().unwrap_or(if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" });
     std::env::remove_var("ALR_MICROG_DIR");
     std::env::remove_var("ALR_MICROG_PID");
     if std::env::var("ALR_BEST_EFFORT_PRIORITY").as_deref() == Ok("1")
@@ -3706,12 +3709,17 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         ("ALR_FRAMEWORK_DAEMONS", "1"),
         ("CLASSPATH", cp_path.as_str()),
     ];
-    let cmd = vec![
+    let mut cmd = vec![
         "/system/bin/linker64".to_string(),
         "/system/bin/app_process64".to_string(),
-        "/system/bin".to_string(),
-        probe_class.clone(),
     ];
+    // Extra ART runtime options (e.g. `-XX:NativeBridge=libtachyon.so -Xforce-nb-testing`),
+    // passed to app_process before the parent-dir argument.
+    if let Ok(flags) = std::env::var("ALR_APP_PROCESS_FLAGS") {
+        cmd.extend(flags.split_whitespace().map(str::to_string));
+    }
+    cmd.push("/system/bin".to_string());
+    cmd.push(probe_class.clone());
     let started = std::time::Instant::now();
     let mut libs = vec![("libpropserv.so".to_string(), propserv_bytes)];
     let _gpu = if std::env::var("ALR_HOST_VULKAN").as_deref() == Ok("1") {
