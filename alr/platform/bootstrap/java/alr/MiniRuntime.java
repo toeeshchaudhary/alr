@@ -964,9 +964,68 @@ public class MiniRuntime {
                     throw new SecurityException("Unsupported AppOps operation " + name);
                 }
             });
+            // JobScheduler: WorkManager and many libraries call getSystemService(JobScheduler) during
+            // Application.onCreate and dereference the result. Accept scheduling requests (there is
+            // no job runner here: jobs never fire), keep nothing, report an empty pending list.
+            final Method jobName = Class.forName("android.app.job.IJobScheduler$Stub")
+                    .getMethod("getDefaultTransactionName", int.class);
+            add.invoke(null, "jobscheduler", new Binder() {
+                { attachInterface(null, "android.app.job.IJobScheduler"); }
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
+                        return super.onTransact(code, data, reply, flags);
+                    data.enforceInterface("android.app.job.IJobScheduler");
+                    String name;
+                    try {
+                        name = (String) jobName.invoke(null, code);
+                    } catch (ReflectiveOperationException e) {
+                        return false;
+                    }
+                    Log.i(TAG, "jobscheduler " + name);
+                    if (reply == null) return true;
+                    reply.writeNoException();
+                    switch (name) {
+                        case "schedule": case "enqueue": case "scheduleAsPackage":
+                            reply.writeInt(1); // RESULT_SUCCESS
+                            break;
+                        case "getAllPendingJobs": case "getAllPendingJobsInNamespace":
+                            try {
+                                Object slice = Class.forName("android.content.pm.ParceledListSlice")
+                                        .getConstructor(java.util.List.class)
+                                        .newInstance(new java.util.ArrayList<Object>());
+                                reply.writeInt(1);
+                                ((android.os.Parcelable) slice).writeToParcel(reply, 0);
+                            } catch (ReflectiveOperationException e) {
+                                reply.writeInt(0);
+                            }
+                            break;
+                        case "getPendingJob":
+                            reply.writeInt(0); // null JobInfo
+                            break;
+                        case "getPendingJobReason":
+                            reply.writeInt(0); // REASON_UNDEFINED
+                            break;
+                        case "getPendingJobReasons":
+                            reply.writeIntArray(new int[] {0});
+                            break;
+                        case "canRunUserInitiatedJobs": case "hasRunUserInitiatedJobsPermission":
+                            reply.writeBoolean(false);
+                            break;
+                        default:
+                            break; // void methods (cancel, cancelAll, ...)
+                    }
+                    return true;
+                }
+            });
             String[] dummyNames = new String[] {
                 "activity_task", "window", "netstats", "permissionmgr",
-                "input", "input_method", "power", "overlay", "graphicsstats"
+                "input", "input_method", "power", "overlay", "graphicsstats",
+                // Empty replies read as null/0/false on the client: "offline, nothing pending".
+                "connectivity", "alarm", "notification", "clipboard", "wifi",
+                "telephony.registry", "phone", "location", "deviceidle", "usagestats",
+                "accessibility", "vibrator_manager"
             };
             for (final String dn : dummyNames) {
                 Binder d = new Binder() {
@@ -993,15 +1052,27 @@ public class MiniRuntime {
         pc.setAccessible(true);
         Object proxy = pc.newInstance(appThread);
 
+        ActivityInfo parsedActivity = null;
         // Parse only after ActivityThread is attached. Package manager queries
         // during archive parsing must not recursively parse the same APK.
         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
             android.content.pm.PackageManager pm = packageManagerForArchive();
             if (pm != null) {
                 PackageInfo parsed = pm.getPackageArchiveInfo(apk,
-                        android.content.pm.PackageManager.GET_META_DATA);
+                        android.content.pm.PackageManager.GET_META_DATA
+                                | android.content.pm.PackageManager.GET_ACTIVITIES);
                 if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null)
                     hostedMetadata = parsed.applicationInfo.metaData;
+                // Keep the manifest's own ActivityInfo (theme, orientation, configChanges, ...):
+                // AppCompat activities refuse to start without their declared theme.
+                if (parsed != null && parsed.activities != null) {
+                    for (ActivityInfo a : parsed.activities) {
+                        if (a != null && (act.equals(a.name) || (pkg + act).equals(a.name))) {
+                            parsedActivity = a;
+                            break;
+                        }
+                    }
+                }
             }
         }
         ApplicationInfo appInfo = applicationInfoFor(pkg, System.getenv("ALR_APP_PKG"), apk);
@@ -1043,8 +1114,10 @@ public class MiniRuntime {
         }
         HOST_BOUND.countDown();
 
-        ActivityInfo ai = new ActivityInfo();
+        ActivityInfo ai = parsedActivity != null ? new ActivityInfo(parsedActivity) : new ActivityInfo();
         ai.name = act;
+        // The runtime renders in software (no RenderThread/Choreographer): never request HWUI.
+        ai.flags &= ~ActivityInfo.FLAG_HARDWARE_ACCELERATED;
         ai.applicationInfo = appInfo;
         ai.exported = true;
         ai.enabled = true;
