@@ -36,3 +36,26 @@ ALR_VK_TRACE=1 ...                           # host Vulkan call trace
   and a checked `free`.
 - `kill -PWR` a game thread (tgkill) -> `[tachyon-dump]` guest backtrace for that thread.
 - `e2e/hangdump.sh`, `e2e/stackscan.sh`: gdb-based native stacks of a hung game process.
+
+## Performance work on this workload
+
+Profile = histogram of instructions the JIT could not translate and handed to the interpreter
+(`set_fallback_stats`, printed with the `[tachyon-stats]` dump on SIGPWR).
+
+| step | interpreter fallbacks while Torch runs |
+|---|---|
+| first JIT | ~152M |
+| native LDAR/STLR/LDXR/STXR/barriers | ~47M |
+| + ccmp, ext-reg arith, rbit, FP reg-offset ld/st, dup/ins/umov, movi | ~10M |
+| + fmov #imm, zip1/2, 2D uzp/trn, scalar addp, vector fadd/fsub/fmul/fdiv | lower again (not re-measured) |
+
+Code invalidation: `ic`, `munmap`/`mprotect`/`mremap`/`MAP_FIXED` over translated pages bump a global
+epoch; every Machine flushes its cache at the next dispatch. A full 64 MiB cache flushes instead of
+panicking.
+
+## GLES
+
+With `ALR_HOST_VULKAN=1` the property service sets `ro.hardware.egl=angle` (ANGLE over the Vulkan HAL;
+`ALR_EGL=emulation` overrides). `nb/e2e/glprobe/run.sh` creates a pbuffer ES2 context, clears and reads
+the pixel back: GL_RENDERER is `ANGLE (NVIDIA, Vulkan 1.3.0 (GTX 1060))`, result PASS. Not yet verified
+with an ARM64 GLES app through the bridge (needs a loader path for a probe library in the app namespace).
