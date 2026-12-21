@@ -30,6 +30,7 @@ const R10_: u8 = 10;
 const R11_: u8 = 11;
 /// Bytes of block prologue (`push rbx; mov rbx, rdi`) that chained jumps skip.
 const PROLOGUE: u64 = 4;
+const IBTC_SIZE: usize = 4096;
 const MAX_BLOCK_INSNS: usize = 200;
 
 thread_local! {
@@ -71,6 +72,8 @@ pub struct Jit {
     /// Direct exits waiting for their target block: target pc -> (rw site, rx site).
     pending: HashMap<u64, Vec<(*mut u8, *mut u8)>>,
     pub chained: usize,
+    /// Direct-mapped (guest pc, host entry past the prologue) pairs for indirect branches.
+    ibtc: Box<[[u64; 2]]>,
     lzcnt: bool,
     /// Blocks translated (for tests/profiling).
     pub translated: usize,
@@ -82,6 +85,8 @@ struct Gen {
     c: Code,
     exit: Label,
     lzcnt: bool,
+    /// Address of the indirect-branch lookup table.
+    ibtc: u64,
 }
 
 macro_rules! w2 {
@@ -244,6 +249,23 @@ impl Gen {
         self.c.pop_r64(R64::RBX);
         self.c.ret();
     }
+    /// Jump to the guest address in RAX: hit the lookup table and jump straight into the target
+    /// block when it is translated, otherwise return to the dispatcher.
+    fn indirect_exit(&mut self) {
+        let slow = self.c.new_label();
+        self.c.mov_rr(R64(RCX), R64(RAX));
+        self.c.shr_ri(R64(RCX), 2);
+        self.c.and_ri(R32(RCX), (IBTC_SIZE - 1) as i64);
+        self.c.shl_ri(R64(RCX), 4);
+        self.c.movabs_r64(R64(RDX), self.ibtc as i64);
+        self.c.add_rr(R64(RDX), R64(RCX));
+        self.c.cmp_rm(R64(RAX), Mem::base(R64(RDX)));
+        self.c.jcc_label(X::NE, slow);
+        self.c.jmp_m64(Mem::base_disp(R64(RDX), 8));
+        self.c.bind_label(slow);
+        self.epilogue_with_rax();
+    }
+
     fn goto(&mut self, target: u64) {
         // Patchable: at least 5 bytes long so a `jmp rel32` can overwrite the start.
         self.exits.push((self.c.offset(), target));
@@ -699,7 +721,7 @@ impl Gen {
                     self.imm64(RDX, pc + 4);
                     self.st(RDX, 30);
                 }
-                self.epilogue_with_rax();
+                self.indirect_exit();
                 Some(true)
             }
             Insn::Hints { .. } | Insn::MsrImm { .. } | Insn::Sys { .. } => Some(false),
@@ -760,6 +782,7 @@ impl Jit {
             blocks: HashMap::new(),
             pending: HashMap::new(),
             chained: 0,
+            ibtc: vec![[1u64, 0u64]; IBTC_SIZE].into_boxed_slice(),
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             translated: 0,
         }
@@ -776,6 +799,7 @@ impl Jit {
         let (f, truncated, sites) = self.translate_block(pc, stop);
         if !truncated {
             self.blocks.insert(pc, f);
+            self.ibtc[((pc >> 2) as usize) & (IBTC_SIZE - 1)] = [pc, f as usize as u64 + PROLOGUE];
             // Chain: everyone already waiting for this block jumps straight in (past the prologue).
             if let Some(list) = self.pending.remove(&pc) {
                 for (rw, rx) in list {
@@ -810,7 +834,7 @@ impl Jit {
         let exit = c.new_label();
         c.push_r64(R64::RBX);
         c.mov_rr(R64::RBX, R64::RDI);
-        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt };
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, ibtc: self.ibtc.as_ptr() as u64 };
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;

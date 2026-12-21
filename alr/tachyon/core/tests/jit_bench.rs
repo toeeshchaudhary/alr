@@ -46,3 +46,39 @@ fn bench_interp_vs_jit() {
     println!("interp: {:?}  ({:.0} MIPS)", ti, insns / ti.as_secs_f64() / 1e6);
     println!("jit:    {:?}  ({:.0} MIPS)  speedup {:.1}x", tj, insns / tj.as_secs_f64() / 1e6, ti.as_secs_f64() / tj.as_secs_f64());
 }
+
+// Call/return heavy: x0 iterations of `bl f`; f mixes x0 into x1 and returns with `ret`.
+#[test]
+fn bench_call_ret() {
+    let w = common::assemble(&[
+        "mov x19, x30",      // 0
+        "mov x1, #0",        // 1
+        "bl #20",            // 2 -> 7
+        "subs x0, x0, #1",   // 3
+        "b.ne #-8",          // 4 -> 2
+        "mov x30, x19",      // 5
+        "ret",               // 6  (exit)
+        "add x1, x1, x0",    // 7
+        "eor x1, x1, #0xff00ff00ff00ff00", // 8
+        "ret",               // 9
+    ]);
+    let base = w.as_ptr() as u64;
+    let end = base + 4 * 6;
+    let n = 3_000_000u64;
+    let run = |use_jit: bool| {
+        let mut c = Cpu::default();
+        c.x[0] = n;
+        c.pc = base;
+        let t = Instant::now();
+        if use_jit {
+            Jit::new().run_until(&mut c, end).unwrap();
+        } else {
+            c.run_until(end).unwrap();
+        }
+        (c.x[1], t.elapsed())
+    };
+    let (ri, ti) = run(false);
+    let (rj, tj) = run(true);
+    assert_eq!(ri, rj);
+    println!("call/ret interp {:?}, jit {:?} ({:.1}x)", ti, tj, ti.as_secs_f64() / tj.as_secs_f64());
+}
