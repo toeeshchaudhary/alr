@@ -63,6 +63,17 @@ pub fn fallback_report(top: usize) -> Vec<(u64, u32)> {
     v
 }
 
+static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRANSLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (JIT cache flushes, blocks translated) since process start, across all JITs.
+pub fn jit_counters() -> (u64, u64) {
+    (
+        FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+        TRANSLATIONS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 static CODE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 4 KiB guest pages that some JIT in this process has translated code from.
@@ -1645,6 +1656,7 @@ impl Jit {
 
     /// Drop every translation (code mappings changed, or the code cache is nearly full).
     fn flush_all(&mut self) {
+        FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.cache.reset();
         self.blocks.clear();
         self.pending.clear();
@@ -1756,6 +1768,7 @@ impl Jit {
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), a.rw, code.len()) };
         self.cache.flush();
         self.translated += 1;
+        TRANSLATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sites = g.exits.iter().map(|&(off, t)| unsafe { (a.rw.add(off), a.rx.add(off), t) }).collect();
         (unsafe { std::mem::transmute::<*mut u8, BlockFn>(a.rx) }, truncated, sites)
     }

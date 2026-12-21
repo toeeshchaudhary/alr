@@ -220,7 +220,8 @@ mod crash {
         let tid = unsafe { tid() };
         let bt = crate::diag::guest_backtrace();
         let total: u64 = tachyon_core::jit::fallback_report(usize::MAX).iter().map(|e| e.0).sum();
-        super::trace(&format!("[tachyon-stats] interpreter fallbacks so far: {total}"));
+        let (flushes, blocks) = tachyon_core::jit::jit_counters();
+        super::trace(&format!("[tachyon-stats] interpreter fallbacks so far: {total}; blocks translated {blocks}, cache flushes {flushes}"));
         for (n, w) in tachyon_core::jit::fallback_report(25) {
             super::trace(&format!("[tachyon-stats] {n:>10}  {w:08x}"));
         }
