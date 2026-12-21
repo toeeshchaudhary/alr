@@ -2,9 +2,16 @@
  * "GLPROBE". Built for the x86-64 Android sysroot and loaded by GlProbe.java (JNI_OnLoad runs it). */
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#ifdef GLPROBE_NO_JNI_H
+/* Cross-compiling with a freestanding toolchain: only the few JNI declarations we need. */
+typedef int jint;
+typedef struct JavaVM_ JavaVM;
+#define JNIEXPORT __attribute__((visibility("default")))
+#define JNICALL
+#define JNI_VERSION_1_6 0x00010006
+#else
 #include <jni.h>
-#include <stdarg.h>
-#include <stdio.h>
+#endif
 
 extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 #define LOG(...) __android_log_print(4, "GLPROBE", __VA_ARGS__)

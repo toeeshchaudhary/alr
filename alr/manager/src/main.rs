@@ -3295,6 +3295,14 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             }
         }
     }
+    // Debug aid: ALR_EXTRA_NATIVE_LIBS=a.so:b.so copies host files into the app's lib dir
+    // (e.g. an ARM64 probe library that must go through the native bridge).
+    if let Ok(extra) = std::env::var("ALR_EXTRA_NATIVE_LIBS") {
+        for path in extra.split(':').filter(|p| !p.is_empty()) {
+            let name = Path::new(path).file_name().ok_or_else(|| format!("bad ALR_EXTRA_NATIVE_LIBS entry {path}"))?;
+            fs::copy(path, libdir.join(name)).map_err(|e| format!("stage extra lib {path}: {e}"))?;
+        }
+    }
     std::env::set_var("ALR_FRAMEWORK_JAR", &jar);
     std::env::set_var("ALR_FRAMEWORK_MAIN", "alr.MiniRuntime");
     std::env::set_var("ALR_APP_PKG", &pkg);
