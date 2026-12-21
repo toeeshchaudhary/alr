@@ -3,6 +3,7 @@
 use crate::cpu::Cpu;
 use crate::hostcall::host_call;
 use crate::interp::Fault;
+use crate::jit::Jit;
 
 /// Address guest code "returns" to when a top-level call finishes. Not mapped anywhere.
 pub const SENTINEL: u64 = 0x0000_7FFF_FFFF_0000;
@@ -21,8 +22,9 @@ pub struct CallResult {
 pub struct Machine {
     stack: Box<[u8]>,
     is_guest: Box<dyn Fn(u64) -> bool + Send + Sync>,
+    jit: Option<Jit>,
     pub tpidr_el0: u64,
-    /// Instructions executed by the last call; handy for tests and profiling.
+    /// Interpreter steps (or JIT blocks) executed by the last call; handy for tests and profiling.
     pub steps: u64,
 }
 
@@ -33,9 +35,15 @@ impl Machine {
         Machine {
             stack: vec![0u8; STACK_BYTES].into_boxed_slice(),
             is_guest: Box::new(is_guest),
+            jit: if std::env::var_os("TACHYON_NO_JIT").is_some() { None } else { Some(Jit::new()) },
             tpidr_el0: 0,
             steps: 0,
         }
+    }
+
+    /// Force the interpreter (true) or the JIT (false) regardless of the environment.
+    pub fn use_interpreter(&mut self, yes: bool) {
+        self.jit = if yes { None } else { Some(Jit::new()) };
     }
 
     /// Call the guest function at `entry` with AAPCS64 arguments `x[0..8]`, `v[0..8]` and extra
@@ -65,7 +73,10 @@ impl Machine {
                 self.host_call_at(&mut cpu);
                 continue;
             }
-            cpu.step()?;
+            match self.jit.as_mut() {
+                Some(j) => j.step_block(&mut cpu)?,
+                None => cpu.step()?,
+            }
             self.steps += 1;
         }
         self.tpidr_el0 = cpu.tpidr_el0;

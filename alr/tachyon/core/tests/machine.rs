@@ -6,9 +6,15 @@ fn jni_onload_returns_jni_version_1_6() {
     let code: Vec<u32> = vec![0x528000c0, 0x72a00020, 0xd65f03c0];
     let (lo, hi) = (code.as_ptr() as u64, code.as_ptr() as u64 + 12);
     let mut m = Machine::new(move |a| a >= lo && a < hi);
+    m.use_interpreter(true);
     let r = m.call(lo, [0; 8], [0; 8], &[]).unwrap();
     assert_eq!(r.x0, 0x10006);
     assert_eq!(m.steps, 3);
+    // The JIT runs the same code as a single block.
+    m.use_interpreter(false);
+    let r = m.call(lo, [0; 8], [0; 8], &[]).unwrap();
+    assert_eq!(r.x0, 0x10006);
+    assert_eq!(m.steps, 1);
 }
 
 extern "C" fn host_double(a: u64) -> u64 {

@@ -288,6 +288,7 @@ extern "C" {
     pub fn ftruncate(fd: c_int, len: off_t) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn syscall(num: c_long, ...) -> c_long;
+    #[cfg_attr(target_os = "android", link_name = "__errno")]
     pub fn __errno_location() -> *mut c_int;
     pub fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
     pub fn sigaltstack(ss: *const StackT, old: *mut StackT) -> c_int;

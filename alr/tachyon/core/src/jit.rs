@@ -886,6 +886,9 @@ impl Jit {
     }
 }
 
+// The code cache and block table are only touched through &mut self.
+unsafe impl Send for Jit {}
+
 impl Default for Jit {
     fn default() -> Self {
         Self::new()
