@@ -623,6 +623,11 @@ impl Cpu {
                     return Err(self.unimpl(word, pc, "msr"));
                 }
             }
+            Insn::Sys { crn: 7, crm: 5, .. } => {
+                // IC IVAU/IALLU: guest code was (re)written; drop stale translations.
+                crate::jit::invalidate_code();
+                self.flush_jit = true;
+            }
             Insn::MsrImm { .. } | Insn::Sys { .. } | Insn::Hints { .. } => {}
             Insn::Barrier { kind, .. } => {
                 if kind == BarrierKind::Clrex {

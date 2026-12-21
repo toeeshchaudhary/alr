@@ -380,6 +380,10 @@ pub unsafe extern "C" fn abi_mmap(
     fd: c_int,
     offset: i64,
 ) -> *mut c_void {
+    if flags & 0x10 != 0 && !addr.is_null() {
+        // MAP_FIXED over possibly translated guest code.
+        tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
+    }
     let r = tachyon_sys::translate_and_call(
         NR_MMAP,
         [
@@ -404,6 +408,7 @@ pub unsafe extern "C" fn abi_mprotect(
     len: usize,
     prot: c_int,
 ) -> c_int {
+    tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
     let r = tachyon_sys::translate_and_call(
         NR_MPROTECT,
         [addr as u64, len as u64, prot as u32 as u64, 0, 0, 0],
@@ -432,6 +437,7 @@ pub unsafe extern "C" fn abi_pkey_mprotect(
 }
 
 pub unsafe extern "C" fn abi_munmap(addr: *mut c_void, len: usize) -> c_int {
+    tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
     let r = tachyon_sys::translate_and_call(
         NR_MUNMAP,
         [addr as u64, len as u64, 0, 0, 0, 0],

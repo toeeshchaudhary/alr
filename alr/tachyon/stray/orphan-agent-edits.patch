@@ -1,0 +1,417 @@
+diff --git a/alr/bridges/graphics/vk/bridge.c b/alr/bridges/graphics/vk/bridge.c
+index b8244f4..804e19d 100644
+--- a/alr/bridges/graphics/vk/bridge.c
++++ b/alr/bridges/graphics/vk/bridge.c
+@@ -20,13 +20,21 @@ extern void free(void*),abort(void);
+ extern int strcmp(const char*,const char*);
+ extern size_t strlen(const char*);
+ extern int clock_gettime(int,void*);
++extern int *__errno(void);
+ extern int __android_log_print(int,const char*,const char*,...);
++#define ALR_VK_ERRNO (*__errno())
++#define ALR_VK_EINTR 4
++#define ALR_VK_EAGAIN 11
+ 
+ #else
+ #include <stdio.h>
+ #include <time.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <errno.h>
++#define ALR_VK_ERRNO errno
++#define ALR_VK_EINTR EINTR
++#define ALR_VK_EAGAIN EAGAIN
+ #include <unistd.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -74,18 +82,22 @@ static void fail(void) {
+ /* Opt-in reply spin: after writing a request the helper is usually fast
+  * (a few microseconds). A few nonblocking recv attempts can pick the reply up
+  * without blocking and waking the vCPU thread again. ALR_VK_SPIN=N sets the
+- * number of attempts (0 = off, the default). */
++ * number of attempts (0 = off, the default). Values must be plain unsigned
++ * decimal digits within ALR_VK_SPIN_MAX; malformed or out-of-range values
++ * disable the spin (0) rather than overflowing or looping unbounded. */
++#define ALR_VK_SPIN_MAX 256
+ static int spin_tries;
+ static int spin_parse(void) {
+     extern char *getenv(const char*);
+     const char *v = getenv("ALR_VK_SPIN");
+-    int n = 0;
+-    if (v) for (; *v; v++) {
++    if (!v || !*v) return 0;
++    unsigned n = 0;
++    for (; *v; v++) {
+         if (*v<'0' || *v>'9') return 0;
+-        n=n*10+(*v-'0');
+-        if (n>256) return 0;
++        n=n*10u+(unsigned)(*v-'0');
++        if (n>ALR_VK_SPIN_MAX) return 0;
+     }
+-    return n;
++    return (int)n;
+ }
+ #endif
+ static void transfer(void *p,size_t n,int write_op) {
+@@ -97,17 +109,30 @@ static void transfer(void *p,size_t n,int write_op) {
+                 r=recv(fd,p,n,0x40);
+                 if(r>0)break;
+                 if(r==0)fail();
++                // Only a nonblocking miss may spin. Any other receive error
++                // is terminal and must not consume the remaining attempts.
++                int err=ALR_VK_ERRNO;
++                if(err!=ALR_VK_EAGAIN && err!=ALR_VK_EINTR)fail();
+             }
+         }
+-        if(r<=0)
+-#endif
++        if(r<=0) for(;;){
+             r=write_op?send(fd,p,n,0x4000):recv(fd,p,n,0);
+-        if(r<=0) {
+-#ifndef GUEST
+-            if(!r && p==&header) exit(0);
+-#endif
++            if(r>0)break;
++            if(r==0)fail();
++            if(ALR_VK_ERRNO==ALR_VK_EINTR)continue;
+             fail();
+         }
++#else
++        for(;;){
++            r=write_op?send(fd,p,n,MSG_NOSIGNAL):recv(fd,p,n,0);
++            if(r>0)break;
++            // EOF is a clean shutdown only between requests; mid-packet EOF
++            // and any receive error are terminal.
++            if(!r && !write_op && p==&header)exit(0);
++            if(r<0 && ALR_VK_ERRNO==ALR_VK_EINTR)continue;
++            fail();
++        }
++#endif
+         p=(uint8_t*)p+r; n-=r;
+     }
+ }
+@@ -138,7 +163,9 @@ static void receive_request(void *dst,size_t len) {
+                 transfer(dst,len,0);
+                 return;
+             }
+-            long r=recv(fd,batch,sizeof(batch),0);
++            long r;
++            do { r=recv(fd,batch,sizeof(batch),0); }
++            while(r<0 && ALR_VK_ERRNO==ALR_VK_EINTR);
+             if(!r && dst==&header)exit(0);
+             if(r<=0)fail();
+             cursor=0;
+diff --git a/alr/bridges/graphics/vk/generate.py b/alr/bridges/graphics/vk/generate.py
+index 41b0625..d04e32f 100644
+--- a/alr/bridges/graphics/vk/generate.py
++++ b/alr/bridges/graphics/vk/generate.py
+@@ -130,9 +130,13 @@ for i,c in enumerate(sorted(core),1):
+     # ALR_VK_COALESCE=1: elide replies for additional void, output-free
+     # commands whose return value is not consumed. Ordered by the pending
+     # stream; host still logs/logs-failure and checks packet shape.
+-    # Descriptor updates can affect pending work under update-after-bind.
++    # Descriptor updates can affect pending work under update-after-bind, so
++    # vkUpdateDescriptorSets must stay synchronous even when coalescing is on.
++    coalesce_excluded = {'vkDestroyDevice', 'vkDestroyInstance',
++                         'vkUpdateDescriptorSets'}
+     coalesce = (ret == 'void' and not deferred and not release and
+-                c.startswith('vkDestroy') and c not in ('vkDestroyDevice', 'vkDestroyInstance'))
++                c.startswith('vkDestroy') and c not in coalesce_excluded)
++    if c == 'vkUpdateDescriptorSets': assert not coalesce
+     if release: assert ret == 'void'
+     if coalesce: assert ret == 'void'
+     if deferred: action = 'record()'
+diff --git a/alr/platform/bootstrap/java/alr/MiniRuntime.java b/alr/platform/bootstrap/java/alr/MiniRuntime.java
+index dec2e8f..dd2fcb3 100644
+--- a/alr/platform/bootstrap/java/alr/MiniRuntime.java
++++ b/alr/platform/bootstrap/java/alr/MiniRuntime.java
+@@ -65,8 +65,17 @@ public class MiniRuntime {
+     static final int FRAMEWORK_UID = 1000;
+     static final int HOSTED_UID = 0;
+ 
++    /** ALR_MICROG=0/false explicitly disables the GMS package view. */
++    static boolean microgDisabled() {
++        String value = System.getenv("ALR_MICROG");
++        if (value == null) return false;
++        value = value.trim();
++        return "0".equals(value) || "false".equalsIgnoreCase(value);
++    }
++
+     static boolean microgStaged() {
+-        return GMS_DIR != null && GMS_DIR.startsWith("/data/alr-framework/gms-");
++        return !microgDisabled() && GMS_DIR != null
++                && GMS_DIR.startsWith("/data/alr-framework/gms-");
+     }
+ 
+     static void setField(Object obj, String name, Object value) {
+@@ -258,6 +267,12 @@ public class MiniRuntime {
+         appInfo.flags = 4; // FLAG_HAS_CODE
+         setField(appInfo, "versionCode", 1);
+         setField(appInfo, "versionName", "1.0");
++        // The optional Google client doubles are appended after the APK's own
++        // dex paths by LoadedApk, so a library bundled by the APK still wins.
++        String shimJar = System.getenv("ALR_GMS_SHIMS");
++        if (shimJar != null && !shimJar.isEmpty()) {
++            appInfo.sharedLibraryFiles = new String[] { shimJar };
++        }
+         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
+             Bundle metadata = hostedMetadata;
+             if (metadata != null) appInfo.metaData = new Bundle(metadata);
+@@ -393,7 +408,11 @@ public class MiniRuntime {
+         return pi;
+     }
+ 
+-    /** Resolve only packages the runtime actually hosts; unknown names are absent. */
++    /**
++     * Resolve only packages the runtime actually hosts. Returning null makes
++     * ApplicationPackageManager throw NameNotFoundException for unknown names
++     * (and for GMS while microG is not staged or is disabled).
++     */
+     static PackageInfo packageInfoFor(String requested, String pkg, String apk) {
+         if (requested == null) return null;
+         if (pkg != null && requested.equals(pkg)) return makeHostedPackageInfo(pkg, apk);
+@@ -757,6 +776,19 @@ public class MiniRuntime {
+                         reply.writeTypedObject(pi, 0);
+                         return true;
+                     }
++                    if (code == 4) { // getPackageInfoVersioned(VersionedPackage, long, int)
++                        Object versioned = data.readTypedObject(
++                                android.content.pm.VersionedPackage.CREATOR);
++                        data.readLong();
++                        data.readInt();
++                        String requested = versioned instanceof android.content.pm.VersionedPackage
++                                ? ((android.content.pm.VersionedPackage) versioned).getPackageName()
++                                : null;
++                        PackageInfo pi = packageInfoFor(requested, pkg, apk);
++                        reply.writeNoException();
++                        reply.writeTypedObject(pi, 0);
++                        return true;
++                    }
+                     if (code == 9) {
+                         String requested = data.readString();
+                         data.readLong();
+@@ -778,9 +810,16 @@ public class MiniRuntime {
+                         return true;
+                     }
+                     if (code == 11) {
+-                        data.readTypedObject(android.content.ComponentName.CREATOR);
++                        Object component = data.readTypedObject(android.content.ComponentName.CREATOR);
+                         data.readLong();
+                         data.readInt();
++                        String requestedPkg = component instanceof android.content.ComponentName
++                                ? ((android.content.ComponentName) component).getPackageName() : null;
++                        if (requestedPkg != null && !requestedPkg.equals(pkg)) {
++                            reply.writeNoException();
++                            reply.writeTypedObject(null, 0);
++                            return true;
++                        }
+                         ActivityInfo ai = new ActivityInfo();
+                         ai.name = act;
+                         ai.applicationInfo = makeAppInfo(pkg, apk);
+diff --git a/scripts/benchdriver.py b/scripts/benchdriver.py
+index fcb1c5b..3e74d10 100755
+--- a/scripts/benchdriver.py
++++ b/scripts/benchdriver.py
+@@ -104,6 +104,10 @@ def validate_package(package: str) -> str:
+     """Validate an Android package name so it cannot escape the registry."""
+     if not isinstance(package, str) or not package:
+         raise SystemExit(f"error: invalid package: {package!r}")
++    if os.path.isabs(package) or package.startswith(("/", "\\")):
++        raise SystemExit(f"error: invalid package: {package!r}")
++    if os.path.splitdrive(package)[0]:
++        raise SystemExit(f"error: invalid package: {package!r}")
+     if package.startswith(".") or package.endswith("."):
+         raise SystemExit(f"error: invalid package: {package!r}")
+     for comp in package.split("."):
+@@ -111,6 +115,8 @@ def validate_package(package: str) -> str:
+             raise SystemExit(f"error: invalid package: {package!r}")
+         if any(sep in comp for sep in (os.sep, os.altsep or os.sep, "/", "\\", "\x00")):
+             raise SystemExit(f"error: invalid package: {package!r}")
++        if not all(ch.isalnum() or ch == "_" for ch in comp):
++            raise SystemExit(f"error: invalid package: {package!r}")
+     return package
+ 
+ 
+@@ -121,6 +127,9 @@ def validate_env_overrides(extra_env: Dict[str, str]) -> None:
+ 
+ 
+ def _contained_join(root: str, *parts: str) -> str:
++    for part in parts:
++        if os.path.isabs(part) or part.startswith(("/", "\\")) or "\x00" in part:
++            raise SystemExit(f"error: absolute path component escapes registry: {part!r}")
+     root_abs = os.path.abspath(root)
+     joined = os.path.join(root_abs, *parts)
+     root_real = os.path.realpath(root_abs)
+@@ -154,10 +163,25 @@ def validate_registry_tree(root: str) -> None:
+                 raise SystemExit(f"error: registry contains a symlink: {path}")
+ 
+ 
+-def remove_stale_log(out_registry: str, package: str) -> str:
++def verify_writable_log(out_registry: str, package: str) -> str:
++    """Return the contained latest.log path, rejecting any symlink component."""
+     path = package_latest_log_path(out_registry, package)
+-    if os.path.islink(path):
+-        raise SystemExit(f"error: writable log path is a symlink: {path}")
++    root_abs = os.path.abspath(out_registry)
++    rel = os.path.relpath(path, root_abs)
++    cur = root_abs
++    for comp in rel.split(os.sep):
++        if comp in ("", "."):
++            continue
++        if comp == "..":
++            raise SystemExit(f"error: path escapes registry: {path}")
++        cur = os.path.join(cur, comp)
++        if os.path.islink(cur):
++            raise SystemExit(f"error: writable log path is a symlink: {cur}")
++    return path
++
++
++def remove_stale_log(out_registry: str, package: str) -> str:
++    path = verify_writable_log(out_registry, package)
+     if os.path.lexists(path):
+         os.unlink(path)
+     return path
+@@ -174,9 +198,13 @@ def copy_template_registry(template: str, out_registry: str,
+     if os.path.commonpath([template, os.path.realpath(out_registry)]) == template:
+         raise SystemExit("error: registry copy must be outside template")
+     validate_registry_tree(template)
+-    # Copytree; never modify template.
+-    shutil.copytree(template, out_registry, symlinks=True)
+-    validate_registry_tree(out_registry)
++    # Copy contents (never preserve symlinks) so cleanup cannot reach the template.
++    shutil.copytree(template, out_registry, symlinks=False)
++    try:
++        validate_registry_tree(out_registry)
++    except SystemExit:
++        shutil.rmtree(out_registry, ignore_errors=True)
++        raise
+ 
+ 
+ def parse_frame_dir_from_log(log_path: str) -> Optional[str]:
+@@ -291,10 +319,7 @@ def run_input_sequence(frame_dir: str, package: str, out_registry: str) -> None:
+     eprint("input: tap (840,66)")
+     tap(input_path, 840, 66, hold_s=0.09)
+ 
+-    latest_log = os.path.join(
+-        out_registry,
+-        "apps", package, "data/external/Android/data", package, "files/logs/latest.log",
+-    )
++    latest_log = package_latest_log_path(out_registry, package)
+     eprint(f"input: waiting for PlayerLoaded sent in {latest_log}")
+     wait_for_log_contains(latest_log, "PlayerLoaded sent", 60.0)
+     eprint("input: PlayerLoaded sent observed")
+@@ -633,8 +658,8 @@ def launch_alr(alr_bin: str, out_registry: str, package: str, seconds: int,
+                window: bool, extra_env: Dict[str, str], run_log_path: str) -> Tuple[subprocess.Popen, Dict[str, object]]:
+     validate_package(package)
+     validate_env_overrides(extra_env)
+-    # Verify the package tree is still contained in the registry before launch.
+-    package_latest_log_path(out_registry, package)
++    # Verify the writable log path is still contained and unlinked before launch.
++    verify_writable_log(out_registry, package)
+     env = os.environ.copy()
+     env.update({
+         "ALR_ROOT": out_registry,
+@@ -901,15 +926,15 @@ def run_benchmark(args: argparse.Namespace) -> int:
+                 pass
+ 
+         # Copy latest.log if present
+-        latest_src = package_latest_log_path(out_registry, package)
+         try:
++            latest_src = verify_writable_log(out_registry, package)
+             if os.path.exists(latest_src):
+                 shutil.copy2(latest_src, latest_log_dst)
+                 result["latest_log"] = latest_log_dst
+             else:
+                 result["latest_log"] = None
+                 eprint(f"bench: latest.log not found at {latest_src}")
+-        except Exception as exc:
++        except (Exception, SystemExit) as exc:
+             result["latest_log_error"] = str(exc)
+             eprint(f"bench: failed to copy latest.log: {exc}")
+ 
+diff --git a/scripts/build-java-helpers.sh b/scripts/build-java-helpers.sh
+index d84ebdf..addbf86 100755
+--- a/scripts/build-java-helpers.sh
++++ b/scripts/build-java-helpers.sh
+@@ -1,7 +1,12 @@
+ #!/usr/bin/env bash
+-# Package runtime helpers only. Google test doubles belong to the standalone probe.
++# Package the runtime helpers and the optional Google client doubles separately.
++# `miniruntime.jar` contains only alr/* (MiniRuntime, ServiceBinding); the
++# com.google.android.gms test doubles go into `gms-shims.jar`, which the manager
++# stages and exposes to the guest only when ALR_MICROG is set. Keeping them in
++# separate archives means a normal launch never sees a GMS class and cannot
++# shadow a library bundled by the APK.
+ # Tools are cached under ~/.cache/alr/tools (r8.jar from Google Maven, android.jar from
+-# the API 36 platform SDK zip). Output: $ALR_BOOTSTRAP_CACHE/miniruntime.jar.
++# the API 36 platform SDK zip). Output: $ALR_BOOTSTRAP_CACHE/{miniruntime,gms-shims}.jar.
+ set -euo pipefail
+ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ B="${ALR_BOOTSTRAP_CACHE:-$HOME/.cache/alr/bootstrap}"
+@@ -15,21 +20,50 @@ if [ ! -f "$T/android36.jar" ]; then
+   unzip -p "$T/platform-36.zip" android-36/android.jar > "$T/android36.jar"
+ fi
+ SRC_DIR="$ROOT/alr/platform/bootstrap/java"
+-OUT="$B/miniruntime.jar"
+-mapfile -d '' -t SOURCES < <(find "$SRC_DIR/alr" -name '*.java' -print0 | sort -z)
+-STAMP="$(sha256sum "$0" "${SOURCES[@]}" | sha256sum)"
+-if [[ -f "$OUT" && -f "$OUT.inputs" && "$(<"$OUT.inputs")" == "$STAMP" ]]; then
+-  exit 0
+-fi
+ WORK="$(mktemp -d)"
+ trap 'rm -rf "$WORK"' EXIT
+-mkdir -p "$WORK/classes"
+-javac --release 17 -cp "$T/android36.jar" -d "$WORK/classes" "${SOURCES[@]}"
+-# D8 consumes archives; packing first keeps the command line bounded as the
+-# provider grows.
+-jar --create --file "$WORK/classes.jar" -C "$WORK/classes" .
+-java -cp "$T/r8.jar" com.android.tools.r8.D8 --min-api 36 --output "$WORK/miniruntime.jar" \
+-  "$WORK/classes.jar" >/dev/null
+-mv "$WORK/miniruntime.jar" "$OUT"
+-printf '%s\n' "$STAMP" > "$OUT.inputs"
+-echo "build-java-helpers: wrote $OUT"
++
++# build_jar <source-root> <output-jar> <must-not-contain> <must-contain>
++build_jar() {
++  local src="$1" out="$2" forbidden="$3" required="$4"
++  local -a sources
++  mapfile -d '' -t sources < <(find "$src" -name '*.java' -print0 | sort -z)
++  if [ "${#sources[@]}" -eq 0 ]; then
++    rm -f "$out" "$out.inputs"
++    return 0
++  fi
++  # Hash the script and every source path+content. A removed or renamed source
++  # changes the path list, so stale outputs are rebuilt instead of reused.
++  local stamp
++  stamp="$(sha256sum "$0" "${sources[@]}" | sha256sum | cut -d' ' -f1)"
++  if [[ -f "$out" && -f "$out.inputs" && "$(<"$out.inputs")" == "$stamp" ]]; then
++    return 0
++  fi
++  local work
++  work="$(mktemp -d "$WORK/classes.XXXXXX")"
++  mkdir -p "$work/classes"
++  javac --release 17 -cp "$T/android36.jar" -d "$work/classes" "${sources[@]}"
++  # D8 consumes archives; packing first keeps the command line bounded.
++  jar --create --file "$work/classes.jar" -C "$work/classes" .
++  java -cp "$T/r8.jar" com.android.tools.r8.D8 --min-api 36 --output "$work/out.jar" \
++    "$work/classes.jar" >/dev/null
++  # Read the whole DEX (no grep -q) so pipefail does not see unzip's SIGPIPE.
++  if [ -n "$forbidden" ] && unzip -p "$work/out.jar" classes.dex | grep -aF "$forbidden" >/dev/null; then
++    echo "build-java-helpers: $out unexpectedly contains $forbidden" >&2
++    return 1
++  fi
++  if [ -n "$required" ] && ! unzip -p "$work/out.jar" classes.dex | grep -aF "$required" >/dev/null; then
++    echo "build-java-helpers: $out is missing $required" >&2
++    return 1
++  fi
++  mv "$work/out.jar" "$out"
++  printf '%s\n' "$stamp" > "$out.inputs"
++  echo "build-java-helpers: wrote $out"
++}
++
++# Runtime helper. No com.google.android.gms classes may leak into this DEX.
++build_jar "$SRC_DIR/alr" "$B/miniruntime.jar" \
++  "Lcom/google/android/gms/" "Lalr/MiniRuntime;"
++# Standalone Google client doubles, opt-in through ALR_MICROG.
++build_jar "$SRC_DIR/com" "$B/gms-shims.jar" \
++  "Lalr/MiniRuntime;" "Lcom/google/android/gms/"

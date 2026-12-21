@@ -63,6 +63,46 @@ pub fn fallback_report(top: usize) -> Vec<(u64, u32)> {
     v
 }
 
+static CODE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 4 KiB guest pages that some JIT in this process has translated code from.
+static TRANSLATED_PAGES: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn note_translated(start: u64, end: u64) {
+    let mut s = TRANSLATED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = start >> 12;
+    while p <= (end.max(start + 1) - 1) >> 12 {
+        s.insert(p);
+        p += 1;
+    }
+}
+
+/// Tell every JIT in the process that guest code changed (`ic ivau`): each drops its
+/// translations at its next dispatch.
+pub fn invalidate_code() {
+    TRANSLATED_PAGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CODE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The guest address range `[addr, addr + len)` was unmapped, remapped or (re)protected as
+/// executable. Invalidates translations only if some already-translated code lives there, so
+/// ordinary allocator munmap/mmap traffic costs a set lookup. Returns whether it invalidated.
+pub fn invalidate_code_range(addr: u64, len: u64) -> bool {
+    let lo = addr >> 12;
+    let hi = addr.saturating_add(len.max(1) - 1) >> 12;
+    let hit = TRANSLATED_PAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(lo..=hi)
+        .next()
+        .is_some();
+    if hit {
+        invalidate_code();
+    }
+    hit
+}
+
 /// Helper called from generated code for instructions without a template.
 extern "C" fn jit_step(cpu: *mut Cpu) -> u32 {
     let cpu = unsafe { &mut *cpu };
@@ -73,7 +113,7 @@ extern "C" fn jit_step(cpu: *mut Cpu) -> u32 {
         e.0 += 1;
     }
     match cpu.step() {
-        Ok(()) => cpu.exit.is_some() as u32,
+        Ok(()) => (cpu.exit.is_some() || cpu.flush_jit) as u32,
         Err(f) => {
             FAULT.with(|c| *c.borrow_mut() = Some(f));
             1
@@ -109,6 +149,10 @@ pub struct Jit {
     sse41: bool,
     /// Blocks translated (for tests/profiling).
     pub translated: usize,
+    /// `CODE_EPOCH` value this JIT's translations are valid for.
+    epoch: u64,
+    /// Guest address just past the most recently translated block.
+    last_end: u64,
 }
 
 struct Gen {
@@ -1048,6 +1092,7 @@ impl Gen {
                 self.indirect_exit();
                 Some(true)
             }
+            Insn::Sys { crn: 7, crm: 5, .. } => None, // IC: the interpreter requests a JIT flush
             Insn::Hints { .. } | Insn::MsrImm { .. } | Insn::Sys { .. } => Some(false),
             Insn::Barrier { kind, .. } => match kind {
                 tachyon_a64::BarrierKind::Dmb | tachyon_a64::BarrierKind::Dsb => {
@@ -1579,8 +1624,13 @@ impl Gen {
 
 impl Jit {
     pub fn new() -> Jit {
+        Self::new_with_cache(64 << 20)
+    }
+
+    /// A JIT with a code cache of `capacity` bytes (tests use small caches to exercise flushing).
+    pub fn new_with_cache(capacity: usize) -> Jit {
         Jit {
-            cache: CodeCache::new(64 << 20).expect("code cache"),
+            cache: CodeCache::new(capacity).expect("code cache"),
             blocks: HashMap::new(),
             pending: HashMap::new(),
             chained: 0,
@@ -1588,7 +1638,20 @@ impl Jit {
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             sse41: std::arch::is_x86_feature_detected!("sse4.2"),
             translated: 0,
+            epoch: CODE_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
+            last_end: 0,
         }
+    }
+
+    /// Drop every translation (code mappings changed, or the code cache is nearly full).
+    fn flush_all(&mut self) {
+        self.cache.reset();
+        self.blocks.clear();
+        self.pending.clear();
+        for e in self.ibtc.iter_mut() {
+            *e = [1, 0];
+        }
+        self.chained = 0;
     }
 
     /// Translate (or fetch) the block starting at `pc`. `stop`, if given, ends translation when
@@ -1596,10 +1659,18 @@ impl Jit {
     pub fn block(&mut self, pc: u64, stop: Option<u64>) -> BlockFn {
         // NOTE: a cached block is never split, so `stop` must be a block boundary the guest
         // actually reaches (true for the test harness: stop = end of the code under test).
+        let epoch = CODE_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.flush_all();
+        } else if self.cache.remaining() < (4usize << 20).min(self.cache.capacity() / 8) {
+            self.flush_all(); // retranslate on demand instead of dying with "code cache full"
+        }
         if let Some(f) = self.blocks.get(&pc) {
             return *f;
         }
         let (f, truncated, sites) = self.translate_block(pc, stop);
+        note_translated(pc, self.last_end);
         if !truncated {
             self.blocks.insert(pc, f);
             self.ibtc[((pc >> 2) as usize) & (IBTC_SIZE - 1)] = [pc, f as usize as u64 + PROLOGUE];
@@ -1672,6 +1743,7 @@ impl Jit {
         if !ended {
             g.goto(pc);
         }
+        self.last_end = pc + 4;
         // Shared early-exit path: the interpreter left cpu.pc as it should be.
         let exit = g.exit;
         g.c.bind_label(exit);
@@ -1694,6 +1766,10 @@ impl Jit {
             let f = self.block(cpu.pc, Some(stop_pc));
             let next = unsafe { f(cpu) };
             cpu.pc = next;
+            if cpu.flush_jit {
+                cpu.flush_jit = false;
+                self.flush_all();
+            }
             if let Some(fault) = FAULT.with(|c| c.borrow_mut().take()) {
                 return Err(fault);
             }
@@ -1707,6 +1783,10 @@ impl Jit {
         let f = self.block(cpu.pc, None);
         let next = unsafe { f(cpu) };
         cpu.pc = next;
+        if cpu.flush_jit {
+            cpu.flush_jit = false;
+            self.flush_all();
+        }
         match FAULT.with(|c| c.borrow_mut().take()) {
             Some(fault) => Err(fault),
             None => Ok(()),

@@ -29,6 +29,9 @@ pub struct Cpu {
     pub proc: Option<Arc<Process>>,
     /// Guest address to clear on thread exit (`CLONE_CHILD_CLEARTID` / `set_tid_address`).
     pub clear_child_tid: u64,
+    /// Set when guest code mappings changed (munmap/mprotect/exec mmap, `ic`): the JIT must drop
+    /// its translations before running anything else.
+    pub flush_jit: bool,
 }
 
 impl Default for Cpu {
@@ -49,6 +52,7 @@ impl Default for Cpu {
             exit: None,
             proc: None,
             clear_child_tid: 0,
+            flush_jit: false,
         }
     }
 }

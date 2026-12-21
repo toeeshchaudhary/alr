@@ -66,7 +66,20 @@ pub fn svc(cpu: &mut Cpu) -> SvcOutcome {
         // kill (129) and tgkill (131): signals to our own process are recorded as pending.
         129 => do_kill(cpu, args[0], args[1]),
         131 => do_tgkill(cpu, args[0], args[1], args[2]),
-        _ => tachyon_sys::translate_and_call(nr, args) as i64,
+        _ => {
+            // Guest code mappings changing under translated code: munmap, mremap, mprotect and
+            // executable mmap. Only invalidates when translated pages are involved.
+            let touches_code = match nr {
+                215 | 226 => crate::jit::invalidate_code_range(args[0], args[1]),
+                216 => crate::jit::invalidate_code_range(args[0], args[1]),
+                222 => args[2] & 4 != 0 && crate::jit::invalidate_code_range(args[0], args[1]),
+                _ => false,
+            };
+            if touches_code {
+                cpu.flush_jit = true;
+            }
+            tachyon_sys::translate_and_call(nr, args) as i64
+        }
     };
     cpu.x[0] = r as u64;
     SvcOutcome::Continue
