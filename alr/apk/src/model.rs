@@ -308,10 +308,7 @@ fn parse_manifest(
                 }
             };
             let name = normalize_component_name(&package, &raw_name);
-            // Exported defaults: activities/services/receivers default to false (and true when
-            // they have intent filters on old SDK levels); providers default to true for
-            // pre-API 17 targetSdk. Keep the declared value and note the presence of filters.
-            let exported = comp.attr_bool("exported").unwrap_or(false);
+            let declared_exported = comp.attr_bool("exported");
             let mut actions = Vec::new();
             let mut categories = Vec::new();
             for f in comp.children_named("intent-filter") {
@@ -326,6 +323,10 @@ fn parse_manifest(
                     }
                 }
             }
+            // Exported defaults (PackageParser): an omitted attribute means exported when the
+            // component declares an intent filter, not exported otherwise. Providers default to
+            // not exported for targetSdk >= 17; keep that.
+            let exported = declared_exported.unwrap_or(kind != "provider" && !actions.is_empty());
             let launcher = actions.iter().any(|a| a == "android.intent.action.MAIN")
                 && categories.iter().any(|c| c == "android.intent.category.LAUNCHER");
             let mut meta_data = Vec::new();

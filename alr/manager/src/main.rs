@@ -2674,6 +2674,11 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                 if std::env::var_os("ALR_MICROG_DIR").is_some() {
                     let mut provider = std::process::Command::new(&prog);
                     if qemu == Some(prog.as_str()) { provider.args(&qemu_extra); }
+                    // Same best-effort priority / ashmem shim the app process gets: microG's worker
+                    // threads raise priorities too, and an uncaught SecurityException kills the process.
+                    if let Ok(p) = std::env::var("ALR_TARGET_PRELOAD") {
+                        if !p.is_empty() { provider.env("LD_PRELOAD", p); }
+                    }
                     let child = provider.args(&rest).arg("--microg-service")
                         .env_remove("ALR_PRIVATE_DATA").env_remove("ALR_SPLIT_NAMES")
                         .stdin(std::process::Stdio::null())

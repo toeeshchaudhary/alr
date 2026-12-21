@@ -1602,7 +1602,8 @@ public class MiniRuntime {
                 // Empty replies read as null/0/false on the client: "offline, nothing pending".
                 "alarm", "notification", "clipboard", "wifi",
                 "telephony.registry", "phone", "location", "deviceidle", "usagestats",
-                "accessibility", "vibrator_manager", "account", "trust", "thermalservice", "audio", "media_router", "media_session", "media.camera"
+                "accessibility", "vibrator_manager", "account", "trust", "thermalservice", "audio", "media_router", "media_session", "media.camera",
+                "media.audio_policy", "media.audio_flinger"
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
             final int startActivityTxn;
@@ -1664,6 +1665,33 @@ public class MiniRuntime {
                                         Log.e(TAG, "startActivity launch failed", t);
                                     }
                                 }, "alr-start-activity").start();
+                            } else if (target != null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(target.getAction())) {
+                                // Runtime permission request: there is no permission UI. Deliver a result so the app
+                                // does not wait forever. Denied unless ALR_GRANT_PERMISSIONS=1 (nothing is approved on
+                                // the user's behalf by default).
+                                data.readString();            // resolvedType
+                                data.readStrongBinder();      // resultTo
+                                data.readString();            // resultWho
+                                final int requestCode = data.readInt();
+                                final String[] names = target.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
+                                final boolean grant = "1".equals(System.getenv("ALR_GRANT_PERMISSIONS"));
+                                Log.i(TAG, "permission request code=" + requestCode + " "
+                                        + java.util.Arrays.toString(names) + (grant ? " -> granted" : " -> denied"));
+                                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                                    try {
+                                        Object act = findActivity();
+                                        if (act == null || names == null) return;
+                                        int[] results = new int[names.length];
+                                        java.util.Arrays.fill(results, grant ? 0 : -1);
+                                        Intent result = new Intent();
+                                        result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names);
+                                        result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
+                                        Method m = android.app.Activity.class.getDeclaredMethod("dispatchRequestPermissionsResult",
+                                                int.class, Intent.class);
+                                        m.setAccessible(true);
+                                        m.invoke(act, requestCode, result);
+                                    } catch (Throwable t) { Log.w(TAG, "permission result delivery failed: " + t); }
+                                }, 200);
                             } else {
                                 Log.w(TAG, "startActivity ignored (not an own explicit activity): " + target
                                         + " cls=" + cls + " known=" + hostedActivities.keySet());
@@ -1983,7 +2011,31 @@ public class MiniRuntime {
      *    deliver natural surface callbacks, poll frames -> frame.rgba for Wayland presentation. */
     static volatile boolean everRendered;
 
+    /** ALR_DEBUG_THREADS=1: 90 s after start, log the main looper's queue and every non-idle thread. */
+    static void startThreadDiagnostics() {
+        Log.i(TAG, "thread diagnostics " + ("1".equals(System.getenv("ALR_DEBUG_THREADS")) ? "armed" : "off"));
+        if (!"1".equals(System.getenv("ALR_DEBUG_THREADS"))) return;
+        new Thread(() -> {
+            try {
+                Thread.sleep(60000);
+                android.os.Looper.getMainLooper().dump(new android.util.Printer() {
+                    @Override public void println(String x) { Log.w(TAG, "mainq " + x); }
+                }, "");
+                for (java.util.Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
+                    Thread.State st = en.getKey().getState();
+                    StackTraceElement[] ts = en.getValue();
+                    boolean idlePoll = ts.length > 0 && ts[0].getMethodName().equals("nativePollOnce");
+                    if (idlePoll || st == Thread.State.WAITING || st == Thread.State.TIMED_WAITING && ts.length < 3) continue;
+                    StringBuilder tb = new StringBuilder("thread " + en.getKey().getName() + " " + st);
+                    for (int i = 0; i < Math.min(ts.length, 10); i++) tb.append("\n   at ").append(ts[i]);
+                    Log.w(TAG, tb.toString());
+                }
+            } catch (Throwable t) { Log.w(TAG, "thread diagnostics failed: " + t); }
+        }, "alr-thread-diag").start();
+    }
+
     static void scheduleRender() {
+        startThreadDiagnostics();
         // Watchdog: a blocked main thread leaves no frame and no error; say where it is stuck.
         new Thread(() -> {
             try {

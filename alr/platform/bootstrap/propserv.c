@@ -89,6 +89,8 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.product.cpu.abi", "x86_64");
     addz("ro.product.cpu.abilist", "x86_64,x86");
     addz("ro.zygote", "zygote64");
+    // libcutils ashmem (CursorWindow, SharedMemory) only uses memfd when this is set; there is no /dev/ashmem here.
+    addz("sys.use_memfd", "true");
     addz("ro.debuggable", "1");
     addz("ro.secure", "0");
     addz("ro.dalvik.vm.native.bridge", "0");
