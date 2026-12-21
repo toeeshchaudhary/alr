@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use tachyon_bridge as bridge;
-use tachyon_bridge::executor::{CallInfo, Executor, HostArgs, HostRet};
+use tachyon_bridge::executor::{CallInfo, CallKind, Executor, HostArgs, HostRet};
 use tachyon_core::Machine;
 
 /// Opt-in trace: only writes if /data/tachyon-bridge.log already exists.
@@ -19,16 +19,50 @@ fn trace(msg: &str) {
 
 mod overrides;
 mod overrides_abi;
-mod overrides_cb;
+pub mod overrides_cb;
 
-struct Interp;
+pub(crate) struct Interp;
 
 impl Interp {
+    /// Turn a guest function address into a host-callable SysV thunk.  Used by
+    /// callback wrappers (qsort comparators, pthread start routines, ...).
+    pub(crate) fn make_thunk(entry: u64, name: &str) -> Result<u64, String> {
+        use std::sync::Arc;
+        let ctx = tachyon_bridge::thunk::TrampolineCtx {
+            executor: Arc::new(Interp),
+            handle: std::ptr::null_mut(),
+            entry,
+            name: name.to_string(),
+            shorty: String::new(),
+            len: 0,
+            jni_call_type: tachyon_bridge::abi::JNI_CALL_TYPE_REGULAR,
+            kind: CallKind::NativeMethod,
+        };
+        let p = tachyon_bridge::thunk::make_trampoline(ctx)?;
+        Ok(p as usize as u64)
+    }
+
     fn run(&self, entry: u64, x: [u64; 8], v: [u128; 8], stack: &[u64], what: &str) -> (u64, u128) {
-        let mut m = Machine::new(bridge::is_bridge_function_pointer);
-        match m.call(entry, x, v, stack) {
+        // One Machine (stack, JIT, code cache) per host thread, reused across calls so hot guest
+        // code stays translated and the guest's TLS block is stable. Re-entrant calls (a guest
+        // callback invoked while another guest call is on this thread's stack) take another one
+        // from the pool and share the thread's TLS.
+        let mut m = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| {
+            let mut m = Machine::new(bridge::is_bridge_function_pointer);
+            m.tpidr_el0 = THREAD_TLS.with(|t| t.get());
+            m
+        });
+        let result = m.call(entry, x, v, stack);
+        let steps = m.steps;
+        THREAD_TLS.with(|t| {
+            if t.get() == 0 {
+                t.set(m.tpidr_el0);
+            }
+        });
+        POOL.with(|p| p.borrow_mut().push(m));
+        match result {
             Ok(r) => {
-                trace(&format!("{what}: entry={entry:#x} -> x0={:#x} ({} insns)", r.x0, m.steps));
+                trace(&format!("{what}: entry={entry:#x} -> x0={:#x} ({steps} insns)", r.x0));
                 (r.x0, r.v0)
             }
             Err(fault) => {
@@ -37,6 +71,11 @@ impl Interp {
             }
         }
     }
+}
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<Machine>> = const { std::cell::RefCell::new(Vec::new()) };
+    static THREAD_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Executor for Interp {
