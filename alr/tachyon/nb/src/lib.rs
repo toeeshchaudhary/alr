@@ -84,6 +84,21 @@ thread_local! {
     static THREAD_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+impl Interp {
+    /// YouTube registers its `elements.interfaces.*` natives from `JNI_OnLoad_libelements2` (exported by
+    /// libgoogle3), reached through libelements2.so, which the app's Java code never loads here.
+    /// Run it right after libelements' own `JNI_OnLoad`. ALR_ELEMENTS2=0 disables.
+    fn load_elements2(&self, x: [u64; 8]) {
+        if std::env::var("ALR_ELEMENTS2").as_deref() == Ok("0") {
+            return;
+        }
+        let Some(Ok(h)) = tachyon_bridge::guest_dlopen("libgoogle3.so", 2) else { return };
+        let Some(entry) = tachyon_bridge::guest_dlsym(h, "JNI_OnLoad_libelements2") else { return };
+        let (r, _) = self.run(entry, x, [0; 8], &[0; 6], "JNI_OnLoad_libelements2");
+        trace(&format!("[elements2] JNI_OnLoad_libelements2 -> {r:#x}"));
+    }
+}
+
 impl Executor for Interp {
     fn invoke(&self, call: &CallInfo<'_>, args: &HostArgs) -> HostRet {
         // SysV -> AAPCS64: six integer registers map to x0..x5; SysV stack words continue with
@@ -94,7 +109,9 @@ impl Executor for Interp {
         x[..6].copy_from_slice(&args.gpr);
         x[6] = word(0);
         x[7] = word(1);
-        let extra = [word(2), word(3), word(4), word(5), word(6), word(7)];
+        // JNI methods can take dozens of arguments (jni_zero thunks); forward a generous run of stack words.
+        // Reading past the real arguments is harmless: it is the caller's own stack.
+        let extra: Vec<u64> = (2..34).map(word).collect();
         let mut v = [0u128; 8];
         for i in 0..8 {
             v[i] = args.xmm[i][0] as u128 | ((args.xmm[i][1] as u128) << 64);
@@ -103,6 +120,9 @@ impl Executor for Interp {
         // va_list variants of the JNI calls can be translated.
         jni_va::learn(call.kind == CallKind::JniOnLoad, x[0]);
         let (x0, v0) = self.run(call.entry, x, v, &extra, call.name);
+        if call.kind == CallKind::JniOnLoad && diag::describe(call.entry).starts_with("libelements.so+") {
+            self.load_elements2(x);
+        }
         if call.name == "ANativeActivity_onCreate" {
             wrap_activity_callbacks(x[0]);
         }

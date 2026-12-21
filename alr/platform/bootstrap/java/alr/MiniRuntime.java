@@ -271,6 +271,19 @@ public class MiniRuntime {
         appInfo.compileSdkVersion = 36;
         appInfo.enabled = true;
         appInfo.flags = 4; // FLAG_HAS_CODE
+        // Apps targeting API < 28 style libraries (YouTube still references org.apache.http.*) expect
+        // the legacy Apache HTTP jar via <uses-library>; it is optional and harmless when unused.
+        // LoadedApk.makePaths only takes shared-library entries ending in ".apk", so expose the jar under
+        // that name (it is just a zip with classes.dex).
+        try {
+            File jar = new File("/system/framework/org.apache.http.legacy.jar");
+            File copy = new File("/data/alr-framework/org.apache.http.legacy.apk");
+            if (jar.isFile() && (copy.isFile() || copy.getParentFile().isDirectory())) {
+                if (!copy.isFile() || copy.length() != jar.length())
+                    java.nio.file.Files.copy(jar.toPath(), copy.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                appInfo.sharedLibraryFiles = new String[] { copy.getPath() };
+            }
+        } catch (Throwable t) { Log.w(TAG, "legacy http library unavailable: " + t); }
         setField(appInfo, "versionCode", 1);
         setField(appInfo, "versionName", "1.0");
         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
@@ -373,6 +386,167 @@ public class MiniRuntime {
                 return null;
             }
         }
+    }
+
+    // ---- Connectivity service ---------------------------------------------------------------------
+    // The sandbox shares the host network (or has none); either way apps decide "online / offline" from
+    // ConnectivityManager. Report one connected, validated, unmetered network and answer the AIDL
+    // generically from the interface's own signatures. ALR_OFFLINE=1 reports no network instead.
+    static Object newNetwork() throws Exception {
+        return Class.forName("android.net.Network").getConstructor(int.class).newInstance(100);
+    }
+
+    static Object newNetworkCapabilities() throws Exception {
+        Class<?> c = Class.forName("android.net.NetworkCapabilities");
+        Object nc = c.getConstructor().newInstance();
+        Method addCap = c.getMethod("addCapability", int.class);
+        for (int cap : new int[] { 12, 13, 14, 11, 15, 16, 18, 19, 20, 21 }) // INTERNET, NOT_RESTRICTED, TRUSTED,
+            addCap.invoke(nc, cap);                                          // NOT_METERED, NOT_VPN, VALIDATED, ...
+        c.getMethod("addTransportType", int.class).invoke(nc, 1);            // TRANSPORT_WIFI
+        try { c.getMethod("setLinkDownstreamBandwidthKbps", int.class).invoke(nc, 200000); } catch (Throwable ignored) {}
+        try { c.getMethod("setLinkUpstreamBandwidthKbps", int.class).invoke(nc, 100000); } catch (Throwable ignored) {}
+        return nc;
+    }
+
+    static Object newLinkProperties() throws Exception {
+        Class<?> c = Class.forName("android.net.LinkProperties");
+        Object lp = c.getConstructor().newInstance();
+        try { c.getMethod("setInterfaceName", String.class).invoke(lp, "wlan0"); } catch (Throwable ignored) {}
+        return lp;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static Object newNetworkInfo() throws Exception {
+        Class<?> c = Class.forName("android.net.NetworkInfo");
+        Object ni = c.getConstructor(int.class, int.class, String.class, String.class).newInstance(1, 0, "WIFI", "");
+        Class<?> ds = Class.forName("android.net.NetworkInfo$DetailedState");
+        c.getMethod("setDetailedState", ds, String.class, String.class)
+                .invoke(ni, Enum.valueOf((Class) ds, "CONNECTED"), null, null);
+        try { c.getMethod("setIsAvailable", boolean.class).invoke(ni, true); } catch (Throwable ignored) {}
+        return ni;
+    }
+
+    /** Read one AIDL argument of the given Java type, or throw if the type is not understood. */
+    static Object readAidlArg(Parcel data, Class<?> t) throws Exception {
+        if (t == int.class || t == short.class || t == byte.class) return data.readInt();
+        if (t == long.class) return data.readLong();
+        if (t == boolean.class) return data.readInt() != 0;
+        if (t == float.class) return data.readFloat();
+        if (t == double.class) return data.readDouble();
+        if (t == String.class) return data.readString();
+        if (t == IBinder.class) return data.readStrongBinder();
+        if (t == int[].class) return data.createIntArray();
+        if (t == String[].class) return data.createStringArray();
+        if (android.os.IInterface.class.isAssignableFrom(t)) {
+            IBinder b = data.readStrongBinder();
+            if (b == null) return null;
+            Class<?> st = Class.forName(t.getName() + "$Stub");
+            return st.getMethod("asInterface", IBinder.class).invoke(null, b);
+        }
+        if (android.os.Parcelable.class.isAssignableFrom(t)) {
+            Object creator = t.getField("CREATOR").get(null);
+            return data.readTypedObject((android.os.Parcelable.Creator<?>) creator);
+        }
+        throw new IllegalArgumentException("unsupported AIDL type " + t.getName());
+    }
+
+    static void announceNetwork(final Object callback) {
+        new Thread(() -> {
+            try {
+                Thread.sleep(300);
+                Object net = newNetwork(), nc = newNetworkCapabilities(), lp = newLinkProperties();
+                for (String name : new String[] { "onAvailable", "onCapabilitiesChanged", "onLinkPropertiesChanged" }) {
+                    for (Method m : callback.getClass().getMethods()) {
+                        if (!m.getName().equals(name)) continue;
+                        Class<?>[] pt = m.getParameterTypes();
+                        Object[] args = new Object[pt.length];
+                        for (int i = 0; i < pt.length; i++) {
+                            String n = pt[i].getName();
+                            if (n.equals("android.net.Network")) args[i] = net;
+                            else if (n.equals("android.net.NetworkCapabilities")) args[i] = nc;
+                            else if (n.equals("android.net.LinkProperties")) args[i] = lp;
+                            else if (pt[i] == boolean.class) args[i] = false;
+                            else if (pt[i] == int.class) args[i] = 0;
+                            else if (pt[i] == long.class) args[i] = 0L;
+                            else args[i] = null;
+                        }
+                        try { m.invoke(callback, args); Log.i(TAG, "connectivity callback " + name + " delivered"); }
+                        catch (Throwable t) { Log.w(TAG, "connectivity callback " + name + " failed: " + t); }
+                        break;
+                    }
+                }
+            } catch (Throwable t) { Log.w(TAG, "announceNetwork: " + t); }
+        }, "alr-net-announce").start();
+    }
+
+    static Binder makeConnectivityService() throws Exception {
+        final Class<?> iface = Class.forName("android.net.IConnectivityManager");
+        final Class<?> stub = Class.forName("android.net.IConnectivityManager$Stub");
+        final java.util.Map<Integer, Method> byCode = new java.util.HashMap<>();
+        for (Method m : iface.getDeclaredMethods()) {
+            try { byCode.put((Integer) getStatic(stub, "TRANSACTION_" + m.getName()), m); }
+            catch (Throwable ignored) {}
+        }
+        final boolean offline = "1".equals(System.getenv("ALR_OFFLINE"));
+        final Object network = newNetwork(), caps = newNetworkCapabilities(), link = newLinkProperties(),
+                info = newNetworkInfo();
+        Log.i(TAG, "connectivity service: " + byCode.size() + " methods, " + (offline ? "offline" : "online"));
+        return new Binder() {
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+                Method m = byCode.get(code);
+                String name = m == null ? "?" + code : m.getName();
+                try {
+                    if (m == null) { if (reply != null) reply.writeNoException(); return true; }
+                    data.enforceInterface("android.net.IConnectivityManager");
+                    Class<?>[] pt = m.getParameterTypes();
+                    Object[] args = new Object[pt.length];
+                    boolean parsed = true;
+                    for (int i = 0; i < pt.length; i++) {
+                        try { args[i] = readAidlArg(data, pt[i]); }
+                        catch (Throwable t) { Log.w(TAG, "connectivity " + name + " arg " + i + ": " + t); parsed = false; break; }
+                    }
+                    Log.i(TAG, "connectivity " + name + (parsed ? "" : " (args unparsed)"));
+                    if (parsed && !offline && name.matches("(registerNetworkCallback|requestNetwork|listenForNetwork"
+                            + "|registerDefaultNetworkCallback|registerSystemDefaultNetworkCallback"
+                            + "|registerBestMatchingNetworkCallback)")) {
+                        for (int i = 0; i < pt.length; i++)
+                            if (pt[i].getName().equals("android.net.INetworkCallback") && args[i] != null)
+                                announceNetwork(args[i]);
+                    }
+                    if (reply == null) return true;
+                    reply.writeNoException();
+                    Class<?> rt = m.getReturnType();
+                    if (rt == void.class) return true;
+                    if (rt == boolean.class) {
+                        boolean v = false;
+                        if (!offline && (name.equals("isNetworkSupported") || name.equals("isActiveNetworkMetered") && false))
+                            v = true;
+                        reply.writeInt(v ? 1 : 0);
+                    } else if (rt == int.class) {
+                        reply.writeInt(name.equals("getRestrictBackgroundStatus") ? 1 : 0);
+                    } else if (rt == long.class) reply.writeLong(0);
+                    else if (rt == String.class) reply.writeString(null);
+                    else if (rt.getName().equals("android.net.Network")) reply.writeTypedObject(offline ? null : (android.os.Parcelable) network, 0);
+                    else if (rt.getName().equals("android.net.NetworkInfo")) reply.writeTypedObject(offline ? null : (android.os.Parcelable) info, 0);
+                    else if (rt.getName().equals("android.net.NetworkCapabilities")) reply.writeTypedObject(offline ? null : (android.os.Parcelable) caps, 0);
+                    else if (rt.getName().equals("android.net.LinkProperties")) reply.writeTypedObject(offline ? null : (android.os.Parcelable) link, 0);
+                    else if (rt.getName().equals("android.net.Network[]")) reply.writeTypedArray(offline ? new android.os.Parcelable[0] : new android.os.Parcelable[] { (android.os.Parcelable) network }, 0);
+                    else if (rt.getName().equals("android.net.NetworkInfo[]")) reply.writeTypedArray(offline ? new android.os.Parcelable[0] : new android.os.Parcelable[] { (android.os.Parcelable) info }, 0);
+                    else if (android.os.Parcelable.class.isAssignableFrom(rt)) {
+                        // e.g. requestNetwork/listenForNetwork return the NetworkRequest they were given
+                        Object echo = null;
+                        for (Object a : args) if (a != null && rt.isInstance(a)) { echo = a; break; }
+                        reply.writeTypedObject((android.os.Parcelable) echo, 0);
+                    } else if (rt.isArray()) reply.writeInt(-1);
+                    else reply.writeInt(0);
+                } catch (Throwable t) {
+                    Log.w(TAG, "connectivity " + name + " failed: " + t);
+                    if (reply != null) reply.writeNoException();
+                }
+                return true;
+            }
+        };
     }
 
     // ---- Signature spoofing (what microG requires of the OS) ------------------------------------
@@ -770,6 +944,7 @@ public class MiniRuntime {
             if (es != null && !es.isEmpty()) exitMs = Long.parseLong(es) * 1000L;
         } catch (Throwable ignored) {}
         final long exitMsFinal = exitMs;
+        Log.i(TAG, "exit timer " + exitMs + " ms (ALR_EXIT_SECONDS=" + System.getenv("ALR_EXIT_SECONDS") + ")");
         new Thread(() -> {
             File closed = new File("/dev/alr-frames/window.closed");
             boolean interactive = new File("/dev/alr-frames/input.events").isFile();
@@ -1018,6 +1193,12 @@ public class MiniRuntime {
             add.invoke(null, "activity", activity);
             add.invoke(null, "package", pkgSvc);
             final Object displayInfo = makeDisplayInfo();
+            int wifiDisplayTxn = -1;
+            try {
+                wifiDisplayTxn = (Integer) getStatic(Class.forName("android.hardware.display.IDisplayManager$Stub"),
+                        "TRANSACTION_getWifiDisplayStatus");
+            } catch (Throwable ignored) {}
+            final int wifiDisplayCode = wifiDisplayTxn;
             Binder displaySvc = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
@@ -1034,6 +1215,14 @@ public class MiniRuntime {
                         data.readInt();
                         reply.writeNoException();
                         reply.writeIntArray(new int[] { 0 });
+                        return true;
+                    }
+                    if (code == wifiDisplayCode) { // getWifiDisplayStatus: feature unavailable
+                        reply.writeNoException();
+                        try {
+                            reply.writeTypedObject((android.os.Parcelable) Class
+                                    .forName("android.hardware.display.WifiDisplayStatus").getConstructor().newInstance(), 0);
+                        } catch (Throwable t) { Log.w(TAG, "WifiDisplayStatus: " + t); reply.writeTypedObject(null, 0); }
                         return true;
                     }
                     if (code == 41) { // getPreferredWideGamutColorSpaceId
@@ -1215,9 +1404,9 @@ public class MiniRuntime {
                 "window", "netstats", "permissionmgr",
                 "input", "input_method", "power", "overlay", "graphicsstats",
                 // Empty replies read as null/0/false on the client: "offline, nothing pending".
-                "connectivity", "alarm", "notification", "clipboard", "wifi",
+                "alarm", "notification", "clipboard", "wifi",
                 "telephony.registry", "phone", "location", "deviceidle", "usagestats",
-                "accessibility", "vibrator_manager", "account", "trust", "thermalservice"
+                "accessibility", "vibrator_manager", "account", "trust", "thermalservice", "audio", "media_router", "media_session", "media.camera"
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
             final int startActivityTxn;
@@ -1229,11 +1418,28 @@ public class MiniRuntime {
                 } catch (Throwable ignored) {}
                 startActivityTxn = t;
             }
+            int cfgInfoTxn = -1;
+            try {
+                cfgInfoTxn = (Integer) getStatic(Class.forName("android.app.IActivityTaskManager$Stub"),
+                        "TRANSACTION_getDeviceConfigurationInfo");
+            } catch (Throwable ignored) {}
+            final int deviceConfigInfoTxn = cfgInfoTxn;
             add.invoke(null, "activity_task", new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
                     Log.i(TAG, "activity_task txn code=" + code);
                     if (reply == null) return true;
+                    if (code == deviceConfigInfoTxn) {
+                        // GLES 3.2, touchscreen, no keyboard/navigation: what a phone reports.
+                        reply.writeNoException();
+                        android.content.pm.ConfigurationInfo ci = new android.content.pm.ConfigurationInfo();
+                        ci.reqGlEsVersion = 0x00030002;
+                        ci.reqTouchScreen = Configuration.TOUCHSCREEN_FINGER;
+                        ci.reqKeyboardType = Configuration.KEYBOARD_NOKEYS;
+                        ci.reqNavigation = Configuration.NAVIGATION_NONAV;
+                        reply.writeTypedObject(ci, 0);
+                        return true;
+                    }
                     if (code == startActivityTxn) {
                         try {
                             data.enforceInterface("android.app.IActivityTaskManager");
@@ -1275,6 +1481,7 @@ public class MiniRuntime {
                     return true;
                 }
             });
+            add.invoke(null, "connectivity", makeConnectivityService());
             for (final String dn : dummyNames) {
                 Binder d = new Binder() {
                     @Override
@@ -1481,6 +1688,31 @@ public class MiniRuntime {
             if (m.getName().equals("scheduleTransaction")) { sched = m; break; }
         }
         if (sched == null) throw new RuntimeException("scheduleTransaction method not found");
+        if ("1".equals(System.getenv("ALR_DEBUG_SERVICES"))) {
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                android.content.Context c = (android.content.Context) at.getMethod("currentApplication").invoke(null);
+                if (c == null) c = (android.content.Context) at.getMethod("getSystemContext")
+                        .invoke(at.getMethod("currentActivityThread").invoke(null));
+                try {
+                    Field mf2 = Class.forName("android.app.SystemServiceRegistry").getDeclaredField("SYSTEM_SERVICE_FETCHERS");
+                    mf2.setAccessible(true);
+                    Object wf = ((java.util.Map<?, ?>) mf2.get(null)).get("wifi");
+                    Log.i(TAG, "wifi fetcher " + wf.getClass().getName());
+                    for (Method m : wf.getClass().getDeclaredMethods()) Log.i(TAG, "  fetcher method " + m);
+                    Object direct = wf.getClass().getMethod("getService", Class.forName("android.app.ContextImpl")).invoke(wf, c);
+                    Log.i(TAG, "wifi direct getService -> " + direct);
+                } catch (Throwable t) { Log.w(TAG, "wifi introspection " + t, t); }
+                try {
+                    for (java.lang.reflect.Constructor<?> k : Class.forName("android.net.wifi.WifiManager").getDeclaredConstructors())
+                        Log.i(TAG, "  WifiManager ctor " + k);
+                } catch (Throwable t) { Log.w(TAG, "WifiManager class " + t); }
+                for (String n : new String[]{"wifi", "connectivity", "phone", "location", "power"}) {
+                    try { Log.i(TAG, "svc " + n + " -> " + (c == null ? "no-app" : c.getSystemService(n))); }
+                    catch (Throwable t) { Log.w(TAG, "svc " + n + " threw " + t, t); }
+                }
+            } catch (Throwable t) { Log.w(TAG, "svc probe failed " + t); }
+        }
         Log.i(TAG, "calling scheduleTransaction");
         sched.invoke(proxy, ct);
         Log.i(TAG, "scheduleTransaction sent");
@@ -1537,12 +1769,22 @@ public class MiniRuntime {
         // Watchdog: a blocked main thread leaves no frame and no error; say where it is stuck.
         new Thread(() -> {
             try {
-                for (int waited = 0; waited < 40 && !everRendered; waited++) Thread.sleep(500);
-                if (!everRendered) {
-                    StringBuilder sb = new StringBuilder("no frame rendered after 20s; main thread stack:");
-                    for (StackTraceElement e : android.os.Looper.getMainLooper().getThread().getStackTrace())
-                        sb.append("\n   at ").append(e);
+                for (int round = 0; round < 60 && !everRendered; round++) {
+                    for (int waited = 0; waited < (round == 0 ? 40 : 60) && !everRendered; waited++) Thread.sleep(500);
+                    if (everRendered) break;
+                    StringBuilder sb = new StringBuilder("no frame rendered after " + (round == 0 ? 20 : 20 + 30 * round)
+                            + "s; main thread stack:");
+                    StackTraceElement[] st = android.os.Looper.getMainLooper().getThread().getStackTrace();
+                    for (int i = 0; i < Math.min(st.length, 14); i++) sb.append("\n   at ").append(st[i]);
                     Log.w(TAG, sb.toString());
+                    if (round == 2) { // 80s in: dump every thread once, to find who holds what the main thread waits on
+                        for (java.util.Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
+                            StringBuilder tb = new StringBuilder("thread " + en.getKey().getName() + " " + en.getKey().getState());
+                            StackTraceElement[] ts = en.getValue();
+                            for (int i = 0; i < Math.min(ts.length, 12); i++) tb.append("\n   at ").append(ts[i]);
+                            Log.w(TAG, tb.toString());
+                        }
+                    }
                 }
             } catch (InterruptedException ignored) {}
         }, "alr-render-watchdog").start();
@@ -1654,7 +1896,7 @@ public class MiniRuntime {
         sb.append(v.getClass().getSimpleName()).append(' ').append(v.getWidth()).append('x').append(v.getHeight())
                 .append(" vis=").append(v.getVisibility());
         Log.i(TAG, "VIEW " + sb);
-        if (v instanceof android.view.ViewGroup && depth < 12) {
+        if (v instanceof android.view.ViewGroup && depth < 40) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) dumpViews(g.getChildAt(i), depth + 1);
         }
@@ -1721,6 +1963,35 @@ public class MiniRuntime {
                     });
             fetchers.put(android.content.Context.SENSOR_SERVICE, fetcher);
             Log.i(TAG, "no-sensor SensorManager installed");
+            // The wifi module's fetcher yields null here; build the manager over the dummy "wifi" binder
+            // (an offline, empty-reply service) so apps that null-check getSystemService("wifi") proceed.
+            try {
+                Class<?> wmC = Class.forName("android.net.wifi.WifiManager");
+                Class<?> iwmC = Class.forName("android.net.wifi.IWifiManager");
+                Class<?> iwmStub = Class.forName("android.net.wifi.IWifiManager$Stub");
+                Method asIface = iwmStub.getMethod("asInterface", IBinder.class);
+                java.lang.reflect.Constructor<?> wmCtor = wmC.getConstructor(android.content.Context.class, iwmC);
+                final Object[] cache = new Object[1];
+                Object wifiFetcher = java.lang.reflect.Proxy.newProxyInstance(fetcherC.getClassLoader(),
+                        new Class<?>[]{fetcherC}, (proxy, method, args) -> {
+                            if (!method.getName().equals("getService")) return null;
+                            synchronized (cache) {
+                                if (cache[0] == null) {
+                                    IBinder b = (IBinder) Class.forName("android.os.ServiceManager")
+                                            .getMethod("getService", String.class).invoke(null, "wifi");
+                                    android.content.Context ctx = (android.content.Context) args[0];
+                                    android.content.Context app = ctx.getApplicationContext();
+                                    cache[0] = wmCtor.newInstance(app != null ? app : ctx, asIface.invoke(null, b));
+                                }
+                                return cache[0];
+                            }
+                        });
+                fetchers.put("wifi", wifiFetcher);
+            } catch (Throwable t) {
+                Log.w(TAG, "wifi fetcher install failed: " + t);
+            }
+            Log.i(TAG, "service fetchers: " + fetchers.size() + " wifi=" + fetchers.containsKey("wifi")
+                    + " connectivity=" + fetchers.containsKey("connectivity"));
         } catch (Throwable t) {
             Log.e(TAG, "sensor stub failed", t);
         }
@@ -1925,7 +2196,7 @@ public class MiniRuntime {
                     View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
             decor.layout(0, 0, w, h);
         }
-        if ("1".equals(System.getenv("ALR_DUMP_VIEWS"))) dumpViews(decor, 0);
+        if ("1".equals(System.getenv("ALR_DUMP_VIEWS")) && (pngTick == 0 || pngTick % 300 == 0)) dumpViews(decor, 0);
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
         decor.draw(canvas);

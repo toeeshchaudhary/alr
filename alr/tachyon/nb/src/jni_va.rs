@@ -224,10 +224,11 @@ fn hook(cpu: &mut Cpu) -> bool {
             } else {
                 let (methods, n) = (cpu.x[2], cpu.x[3] as i32);
                 let mut names = Vec::new();
-                for i in 0..n.clamp(0, 64) as u64 {
+                for i in 0..n.clamp(0, 512) as u64 {
                     // JNINativeMethod { const char* name; const char* signature; void* fnPtr; }
                     let name = unsafe { *((methods + i * 24) as *const u64) };
-                    names.push(text(name));
+                    let fnp = unsafe { *((methods + i * 24 + 16) as *const u64) };
+                    names.push(format!("{}@{}", text(name), crate::diag::describe(fnp)));
                 }
                 crate::trace(&format!("[jni] RegisterNatives(clazz={:#x}, n={n}) -> {} {:?}", cpu.x[1], rax as i32, names));
             }

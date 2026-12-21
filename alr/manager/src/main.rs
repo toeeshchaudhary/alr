@@ -3312,7 +3312,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_APP_PKG", &pkg);
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
-    if activity == "android.app.NativeActivity" || open_window {
+    if activity == "android.app.NativeActivity" || open_window || rest.iter().any(|arg| arg == "--seconds") {
         // Installed interactive apps need time for first-run downloads and setup.
         if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") {
             window_seconds = 1800.0;
