@@ -3254,8 +3254,12 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let abi = abi_owned.as_deref().unwrap_or(if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" });
     std::env::remove_var("ALR_MICROG_DIR");
     std::env::remove_var("ALR_MICROG_PID");
-    if std::env::var("ALR_BEST_EFFORT_PRIORITY").as_deref() == Ok("1")
+    // Apps raise thread priorities (HandlerThread, WorkManager, audio) and the unprivileged sandbox
+    // gets EACCES -> SecurityException; the helper makes those best-effort. Default on when built;
+    // ALR_BEST_EFFORT_PRIORITY=0 opts out.
+    if std::env::var("ALR_BEST_EFFORT_PRIORITY").as_deref() != Ok("0")
         && std::env::var_os("ALR_TARGET_PRELOAD").is_none()
+        && bootstrap_arch_dir(sysroot).join("libalr_priority.so").exists()
     {
         fs::copy(bootstrap_arch_dir(sysroot).join("libalr_priority.so"), fwdir.join("libalr_priority.so"))
             .map_err(|e| format!("stage priority helper: {e}"))?;

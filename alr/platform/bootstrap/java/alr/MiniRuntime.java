@@ -222,11 +222,11 @@ public class MiniRuntime {
         };
     }
 
-    static Object makeProviderInfoList() throws Exception {
+    static Object makeProviderInfoList(java.util.List<ProviderInfo> providers) throws Exception {
         Class<?> c = Class.forName("android.content.pm.ProviderInfoList");
         Constructor<?> ctor = c.getDeclaredConstructor(java.util.List.class);
         ctor.setAccessible(true);
-        return ctor.newInstance(new java.util.ArrayList<Object>());
+        return ctor.newInstance(new java.util.ArrayList<ProviderInfo>(providers));
     }
 
     static Object makeActivityWindowInfo() throws Exception {
@@ -235,6 +235,21 @@ public class MiniRuntime {
     }
 
     private static volatile Bundle hostedMetadata;
+    private static volatile int hostedAppTheme;
+    /** Manifest activities of the hosted app by class name (for in-app startActivity). */
+    private static final java.util.Map<String, ActivityInfo> hostedActivities =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    // Launch context captured at bind time so later startActivity() calls can reuse it.
+    private static volatile Object launchProxy;
+    private static volatile Class<?> launchProxyCls;
+    private static volatile ApplicationInfo launchAppInfo;
+    private static volatile Configuration launchConfig;
+    private static volatile String launchPkg;
+    /** Token of the most recently launched activity: that is the one on screen. */
+    static volatile IBinder latestToken;
+    /** Manifest providers of the hosted app by class name (served to PackageManager.getProviderInfo). */
+    private static final java.util.Map<String, ProviderInfo> hostedProviders =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     static ApplicationInfo makeAppInfo(String pkg, String apk) {
         ApplicationInfo appInfo = new ApplicationInfo();
@@ -749,6 +764,13 @@ public class MiniRuntime {
                         "TRANSACTION_getPackageInstaller");
             } catch (Throwable ignored) {}
             final int installerTxn = installerTxn0;
+            int providerInfoTxn0 = -1;
+            try {
+                providerInfoTxn0 = (Integer) getStatic(
+                        Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_getProviderInfo");
+            } catch (Throwable ignored) {}
+            final int providerInfoTxn = providerInfoTxn0;
             // Empty IPackageInstaller: apps that merely construct a PackageInstaller (F-Droid) can start.
             final Binder installerBinder = new Binder() {
                 @Override
@@ -787,6 +809,13 @@ public class MiniRuntime {
                         throws RemoteException {
                     Log.i(TAG, "package txn code=" + code);
                     data.enforceInterface("android.content.pm.IPackageManager");
+                    if (providerInfoTxn >= 0 && code == providerInfoTxn) {
+                        android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
+                        ProviderInfo found = cn == null ? null : hostedProviders.get(cn.getClassName());
+                        reply.writeNoException();
+                        reply.writeTypedObject(found, 0);
+                        return true;
+                    }
                     if (installerTxn >= 0 && code == installerTxn) {
                         reply.writeNoException();
                         reply.writeStrongBinder(installerBinder);
@@ -1006,6 +1035,14 @@ public class MiniRuntime {
                         reply.writeBoolean(false);
                         return true;
                     }
+                    if (name != null && name.startsWith("checkOperation")) {
+                        // Queries must not throw (apps poll these at startup); the answer stays a
+                        // denial: MODE_IGNORED. Nothing is ever approved here.
+                        reply.writeNoException();
+                        reply.writeInt(1);
+                        return true;
+                    }
+                    Log.w(TAG, "appops unsupported: " + name);
                     throw new SecurityException("Unsupported AppOps operation " + name);
                 }
             });
@@ -1065,13 +1102,62 @@ public class MiniRuntime {
                 }
             });
             String[] dummyNames = new String[] {
-                "activity_task", "window", "netstats", "permissionmgr",
+                "window", "netstats", "permissionmgr",
                 "input", "input_method", "power", "overlay", "graphicsstats",
                 // Empty replies read as null/0/false on the client: "offline, nothing pending".
                 "connectivity", "alarm", "notification", "clipboard", "wifi",
                 "telephony.registry", "phone", "location", "deviceidle", "usagestats",
-                "accessibility", "vibrator_manager"
+                "accessibility", "vibrator_manager", "account"
             };
+            // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
+            final int startActivityTxn;
+            {
+                int t = -1;
+                try {
+                    t = (Integer) getStatic(Class.forName("android.app.IActivityTaskManager$Stub"),
+                            "TRANSACTION_startActivity");
+                } catch (Throwable ignored) {}
+                startActivityTxn = t;
+            }
+            add.invoke(null, "activity_task", new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+                    Log.i(TAG, "activity_task txn code=" + code);
+                    if (reply == null) return true;
+                    if (code == startActivityTxn) {
+                        try {
+                            data.enforceInterface("android.app.IActivityTaskManager");
+                            data.readStrongBinder(); // caller app thread
+                            data.readString();       // calling package
+                            data.readString();       // calling feature
+                            final Intent target = data.readTypedObject(Intent.CREATOR);
+                            String cls = target == null || target.getComponent() == null
+                                    ? null : target.getComponent().getClassName();
+                            if (cls != null && cls.startsWith(".")) cls = launchPkg + cls;
+                            if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
+                            if (cls != null && hostedActivities.containsKey(cls)) {
+                                Log.i(TAG, "startActivity -> " + cls);
+                                final String clsFinal = cls;
+                                new Thread(() -> {
+                                    try {
+                                        launchActivity(clsFinal, target);
+                                    } catch (Throwable t) {
+                                        Log.e(TAG, "startActivity launch failed", t);
+                                    }
+                                }, "alr-start-activity").start();
+                            } else {
+                                Log.w(TAG, "startActivity ignored (not an own explicit activity): " + target
+                                        + " cls=" + cls + " known=" + hostedActivities.keySet());
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "startActivity parse failed", t);
+                        }
+                        reply.writeNoException();
+                        reply.writeInt(0); // START_SUCCESS
+                    }
+                    return true;
+                }
+            });
             for (final String dn : dummyNames) {
                 Binder d = new Binder() {
                     @Override
@@ -1103,8 +1189,12 @@ public class MiniRuntime {
         Constructor<?> pc = proxyCls.getDeclaredConstructor(IBinder.class);
         pc.setAccessible(true);
         Object proxy = pc.newInstance(appThread);
+        // Before any app code can schedule a frame: run the shim on the main thread, ahead of bind.
+        new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(
+                () -> { installChoreographerShim(); installWindowSessionStub(); });
 
         ActivityInfo parsedActivity = null;
+        final java.util.List<ProviderInfo> parsedProviders = new java.util.ArrayList<>();
         // Parse only after ActivityThread is attached. Package manager queries
         // during archive parsing must not recursively parse the same APK.
         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
@@ -1112,16 +1202,24 @@ public class MiniRuntime {
             if (pm != null) {
                 PackageInfo parsed = pm.getPackageArchiveInfo(apk,
                         android.content.pm.PackageManager.GET_META_DATA
-                                | android.content.pm.PackageManager.GET_ACTIVITIES);
-                if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null)
+                                | android.content.pm.PackageManager.GET_ACTIVITIES
+                                | android.content.pm.PackageManager.GET_PROVIDERS);
+                if (parsed != null && parsed.providers != null) {
+                    for (ProviderInfo p : parsed.providers) {
+                        if (p != null && p.authority != null && p.enabled) parsedProviders.add(new ProviderInfo(p));
+                    }
+                }
+                if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null) {
                     hostedMetadata = parsed.applicationInfo.metaData;
+                    hostedAppTheme = parsed.applicationInfo.theme;
+                }
                 // Keep the manifest's own ActivityInfo (theme, orientation, configChanges, ...):
                 // AppCompat activities refuse to start without their declared theme.
                 if (parsed != null && parsed.activities != null) {
                     for (ActivityInfo a : parsed.activities) {
+                        if (a != null && a.name != null) hostedActivities.put(a.name, a);
                         if (a != null && (act.equals(a.name) || (pkg + act).equals(a.name))) {
                             parsedActivity = a;
-                            break;
                         }
                     }
                 }
@@ -1141,7 +1239,14 @@ public class MiniRuntime {
 
         Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
         Object compat = getStatic(compatCls, "DEFAULT_COMPATIBILITY_INFO");
-        Object providerList = makeProviderInfoList();
+        // The app's manifest ContentProviders (androidx.startup, compose-resources, ...) are
+        // instantiated by ActivityThread.handleBindApplication from this list.
+        for (ProviderInfo p : parsedProviders) {
+            p.applicationInfo = appInfo;
+            p.processName = appInfo.processName;
+            hostedProviders.put(p.name, p);
+        }
+        Object providerList = makeProviderInfoList(parsedProviders);
 
         Method bind = null;
         for (Method m : proxyCls.getMethods()) {
@@ -1166,8 +1271,26 @@ public class MiniRuntime {
         }
         HOST_BOUND.countDown();
 
-        ActivityInfo ai = parsedActivity != null ? new ActivityInfo(parsedActivity) : new ActivityInfo();
+        launchProxy = proxy;
+        launchProxyCls = proxyCls;
+        launchAppInfo = appInfo;
+        launchConfig = config;
+        launchPkg = pkg;
+        launchActivity(act, null);
+        scheduleRender();
+    }
+
+    /** Launch `act` of the hosted app through the app thread (LaunchActivityItem). */
+    static void launchActivity(String act, Intent fromIntent) throws Exception {
+        final Object proxy = launchProxy;
+        final Class<?> proxyCls = launchProxyCls;
+        final ApplicationInfo appInfo = launchAppInfo;
+        final Configuration config = launchConfig;
+        final String pkg = launchPkg;
+        ActivityInfo declared = hostedActivities.get(act);
+        ActivityInfo ai = declared != null ? new ActivityInfo(declared) : new ActivityInfo();
         ai.name = act;
+        if (ai.theme == 0 && hostedAppTheme != 0) ai.theme = hostedAppTheme; // inherit <application android:theme>
         // The runtime renders in software (no RenderThread/Choreographer): never request HWUI.
         ai.flags &= ~ActivityInfo.FLAG_HARDWARE_ACCELERATED;
         ai.applicationInfo = appInfo;
@@ -1177,11 +1300,12 @@ public class MiniRuntime {
         ai.launchMode = 0;
         setField(ai, "packageName", pkg);
 
-        Intent intent = new Intent();
+        Intent intent = fromIntent != null ? new Intent(fromIntent) : new Intent();
         intent.setClassName(pkg, act);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
         IBinder token = new Binder();
+        latestToken = token;
         IBinder assist = new Binder();
         IBinder shareable = new Binder();
         IBinder initialCaller = new Binder();
@@ -1232,7 +1356,6 @@ public class MiniRuntime {
         Log.i(TAG, "calling scheduleTransaction");
         sched.invoke(proxy, ct);
         Log.i(TAG, "scheduleTransaction sent");
-        scheduleRender();
     }
 
     static Object findActivity() throws Exception {
@@ -1243,6 +1366,17 @@ public class MiniRuntime {
         f.setAccessible(true);
         Object map = f.get(at);
         Object first = null;
+        if (map instanceof java.util.Map && latestToken != null) {
+            Object rec = ((java.util.Map<?, ?>) map).get(latestToken);
+            if (rec != null) {
+                try {
+                    Field af = rec.getClass().getDeclaredField("activity");
+                    af.setAccessible(true);
+                    Object a = af.get(rec);
+                    if (a != null) return a;
+                } catch (Throwable ignored) {}
+            }
+        }
         if (map instanceof java.util.Map) {
             for (Object rec : ((java.util.Map<?, ?>) map).values()) {
                 try {
@@ -1283,11 +1417,35 @@ public class MiniRuntime {
                         final Object actObj = activity;
                         android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
                         handler.post(() -> {
-                            try {
-                                renderJavaDecor((android.app.Activity) actObj);
-                            } catch (Throwable t) {
-                                Log.e(TAG, "render failed", t);
-                            }
+                            // Render now, then keep refreshing so the last frame is the settled UI.
+                            // The on-screen activity can change (splash -> main): re-resolve every tick
+                            // and run Start/Resume once for each new Java activity (LaunchActivityItem
+                            // alone stops at onCreate; content loaders and Compose need resume).
+                            final int[] left = {25};
+                            final java.util.Set<Object> resumed = new java.util.HashSet<>();
+                            Runnable[] again = new Runnable[1];
+                            again[0] = () -> {
+                                try {
+                                    Object cur = findActivity();
+                                    if (cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)) {
+                                        android.app.Activity a = (android.app.Activity) cur;
+                                        if (resumed.add(a)) {
+                                            try {
+                                                android.app.Instrumentation ins = new android.app.Instrumentation();
+                                                ins.callActivityOnStart(a);
+                                                ins.callActivityOnResume(a);
+                                            } catch (Throwable t) {
+                                                Log.e(TAG, "java lifecycle failed", t);
+                                            }
+                                        }
+                                        renderJavaDecor(a);
+                                    }
+                                } catch (Throwable t) {
+                                    Log.e(TAG, "render failed", t);
+                                }
+                                if (--left[0] > 0) handler.postDelayed(again[0], 1000);
+                            };
+                            again[0].run();
                         });
                     }
                 }
@@ -1321,6 +1479,79 @@ public class MiniRuntime {
     /** There is no SurfaceFlinger vsync source, and API 36's Choreographer.doFrame dereferences its
      *  (null) DisplayEventReceiver unconditionally. Intercept MSG_DO_FRAME on the Choreographer's own
      *  handler and run the pending frame callbacks on a synthetic vsync instead. Main thread only. */
+    static void dumpViews(View v, int depth) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i++) sb.append("  ");
+        sb.append(v.getClass().getSimpleName()).append(' ').append(v.getWidth()).append('x').append(v.getHeight())
+                .append(" vis=").append(v.getVisibility());
+        Log.i(TAG, "VIEW " + sb);
+        if (v instanceof android.view.ViewGroup && depth < 12) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) dumpViews(g.getChildAt(i), depth + 1);
+        }
+    }
+
+    static final boolean TRACE_WINDOW = "1".equals(System.getenv("ALR_TRACE_WINDOW"));
+    static boolean windowSessionStubbed;
+    /** No WindowManagerService: give WindowManagerGlobal an inert IWindowSession so ViewRootImpl
+     *  (decor attach, Dialog/PopupWindow/Toast windows) can be created and setView()'d. */
+    static synchronized void installWindowSessionStub() {
+        if (windowSessionStubbed) return;
+        windowSessionStubbed = true;
+        try {
+            Class<?> sessionC = Class.forName("android.view.IWindowSession");
+            Object session = java.lang.reflect.Proxy.newProxyInstance(sessionC.getClassLoader(),
+                    new Class<?>[]{sessionC}, (proxy, method, args) -> {
+                        String n = method.getName();
+                        if (n.equals("asBinder")) return new android.os.Binder();
+                        if (TRACE_WINDOW) Log.i(TAG, "windowsession " + n);
+                        if (n.startsWith("addToDisplay") && args != null) {
+                            // ViewRootImpl.setView wraps the out channel in an InputEventReceiver:
+                            // hand it a real (never fed) client channel.
+                            try {
+                                Class<?> icC = Class.forName("android.view.InputChannel");
+                                for (Object a : args) {
+                                    if (icC.isInstance(a)) {
+                                        Object[] pair = (Object[]) icC.getMethod("openInputChannelPair", String.class)
+                                                .invoke(null, "alr-stub");
+                                        // transferTo moves ownership of the native channel into the out parameter.
+                                        java.lang.reflect.Method mv = null;
+                                        for (java.lang.reflect.Method m : icC.getDeclaredMethods()) {
+                                            if ((m.getName().equals("copyTo") || m.getName().equals("transferTo"))
+                                                    && m.getParameterCount() == 1) { mv = m; break; }
+                                        }
+                                        if (mv == null) {
+                                            StringBuilder sb = new StringBuilder();
+                                            for (java.lang.reflect.Method m : icC.getDeclaredMethods()) sb.append(m.getName()).append(' ');
+                                            Log.w(TAG, "InputChannel methods: " + sb);
+                                        } else {
+                                            mv.setAccessible(true);
+                                            mv.invoke(pair[1], a);
+                                        }
+                                    }
+                                }
+                            } catch (Throwable t) {
+                                Log.w(TAG, "stub input channel failed: " + t);
+                            }
+                            return 0; // ADD_OKAY
+                        }
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) return false;
+                        if (rt == int.class) return 0;
+                        if (rt == long.class) return 0L;
+                        if (rt == float.class) return 0f;
+                        return null;
+                    });
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            java.lang.reflect.Field fs = wmg.getDeclaredField("sWindowSession");
+            fs.setAccessible(true);
+            fs.set(null, session);
+            Log.i(TAG, "window session stub installed");
+        } catch (Throwable t) {
+            Log.e(TAG, "window session stub failed", t);
+        }
+    }
+
     static boolean choreographerShimmed;
     static void installChoreographerShim() {
         if (choreographerShimmed) return;
@@ -1377,6 +1608,10 @@ public class MiniRuntime {
 
     static void attachDecor(android.app.Activity activity, View decor) {
         if (decor.isAttachedToWindow()) return;
+        if (decor instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g0 = (android.view.ViewGroup) decor;
+            if (g0.getChildCount() > 0 && g0.getChildAt(0).isAttachedToWindow()) return; // already done
+        }
         try {
             Class<?> ai = Class.forName("android.view.View$AttachInfo");
             Class<?> cbs = Class.forName("android.view.View$AttachInfo$Callbacks");
@@ -1396,23 +1631,9 @@ public class MiniRuntime {
                         if (rt == int.class) return 0;
                         return null;
                     });
+            installWindowSessionStub();
             Object vri = null;
             try {
-                // A real ViewRootImpl (never setView()'d) over an inert IWindowSession.
-                Object session = java.lang.reflect.Proxy.newProxyInstance(sessionC.getClassLoader(),
-                        new Class<?>[]{sessionC}, (proxy, method, args) -> {
-                            if (method.getName().equals("asBinder")) return new android.os.Binder();
-                            Class<?> rt = method.getReturnType();
-                            if (rt == boolean.class) return false;
-                            if (rt == int.class) return 0;
-                            if (rt == long.class) return 0L;
-                            if (rt == float.class) return 0f;
-                            return null;
-                        });
-                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-                java.lang.reflect.Field fs = wmg.getDeclaredField("sWindowSession");
-                fs.setAccessible(true);
-                fs.set(null, session);
                 java.lang.reflect.Constructor<?> vc = vriC.getDeclaredConstructor(android.content.Context.class,
                         android.view.Display.class);
                 vc.setAccessible(true);
@@ -1444,12 +1665,16 @@ public class MiniRuntime {
         decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, w, h);
+        if ("1".equals(System.getenv("ALR_DUMP_VIEWS"))) dumpViews(decor, 0);
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
         decor.draw(canvas);
-        FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png");
+        // Periodic refreshes can be cut off by process exit: write temp + rename so readers never see
+        // a torn frame.
+        FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png.tmp");
         bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
         fos.close();
+        new File("/data/alr-framework/frame.png.tmp").renameTo(new File("/data/alr-framework/frame.png"));
         int[] pixels = new int[w * h];
         bmp.getPixels(pixels, 0, w, 0, 0, w, h);
         ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
@@ -1459,9 +1684,10 @@ public class MiniRuntime {
             raw.put((byte) (px & 0xff));
             raw.put((byte) ((px >>> 24) & 0xff));
         }
-        FileOutputStream rfo = new FileOutputStream("/dev/alr-frames/frame.rgba");
+        FileOutputStream rfo = new FileOutputStream("/dev/alr-frames/frame.rgba.tmp");
         rfo.write(raw.array());
         rfo.close();
+        new File("/dev/alr-frames/frame.rgba.tmp").renameTo(new File("/dev/alr-frames/frame.rgba"));
         Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
     }
 
