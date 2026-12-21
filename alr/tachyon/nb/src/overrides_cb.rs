@@ -233,6 +233,23 @@ extern "C" fn cb_lfind(
 // Exit and TLS destructors
 // ---------------------------------------------------------------------------
 
+type PropCb = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32);
+
+extern "C" {
+    fn __system_property_read_callback(pi: *const c_void, cb: Option<PropCb>, cookie: *mut c_void);
+    fn __system_property_foreach(cb: Option<unsafe extern "C" fn(*const c_void, *mut c_void)>, cookie: *mut c_void) -> c_int;
+}
+
+extern "C" fn cb_property_read_callback(pi: *const c_void, cb: u64, cookie: *mut c_void) {
+    let f: Option<PropCb> = cb_fn(cb, "property read callback");
+    unsafe { __system_property_read_callback(pi, f, cookie) }
+}
+
+extern "C" fn cb_property_foreach(cb: u64, cookie: *mut c_void) -> c_int {
+    let f: Option<unsafe extern "C" fn(*const c_void, *mut c_void)> = cb_fn(cb, "property foreach callback");
+    unsafe { __system_property_foreach(f, cookie) }
+}
+
 extern "C" fn cb_atexit(func: u64) -> c_int {
     let f: Option<VoidArgFn> = cb_fn(func, "atexit function");
     // atexit is a thin wrapper around __cxa_atexit; Bionic does not export an
@@ -1178,6 +1195,8 @@ pub fn lookup(name: &str) -> Option<u64> {
         "lsearch" => cb_lsearch as *const () as usize,
         "lfind" => cb_lfind as *const () as usize,
 
+        "__system_property_read_callback" => cb_property_read_callback as *const () as usize,
+        "__system_property_foreach" => cb_property_foreach as *const () as usize,
         "atexit" => cb_atexit as *const () as usize,
         "at_quick_exit" => cb_at_quick_exit as *const () as usize,
         "__cxa_atexit" => cb_cxa_atexit as *const () as usize,

@@ -87,6 +87,14 @@ pub extern "C" fn traced_dlopen(name: *const std::ffi::c_char, flags: i32) -> *m
 }
 
 pub extern "C" fn traced_dlsym(handle: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void {
+    // Guest dlsym of a symbol the bridge overrides (callback wrappers, ABI adapters) must yield
+    // the override, exactly as a relocation against that name would.
+    if !name.is_null() {
+        if let Some(a) = crate::overrides::lookup(&cstr(name)) {
+            crate::trace(&format!("[diag] dlsym({}) -> override", cstr(name)));
+            return a as usize as *mut c_void;
+        }
+    }
     let p = unsafe { dlsym(handle, name) };
     crate::trace(&format!("[diag] dlsym({handle:p}, {}) = {p:p}", cstr(name)));
     p
