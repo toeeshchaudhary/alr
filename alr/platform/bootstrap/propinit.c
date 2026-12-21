@@ -37,23 +37,18 @@ static void load_props(const char* path) {
     }
     fclose(f);
 }
+#include "identity.h"
 int JNI_OnLoad(JavaVM_* vm, void* reserved) {
     (void)vm; (void)reserved;
     logfd = open("/data/propinit.log", 1 | 64 | 512, 0644);
     int rc = __system_property_area_init();
     char b[128]; int k = snprintf(b, sizeof b, "area_init -> %d\n", rc); write(logfd, b, k);
     // overrides / essentials first
-    addz("ro.product.cpu.abilist64", "x86_64");
-    addz("ro.product.cpu.abilist32", "x86");
-    addz("ro.product.cpu.abi", "x86_64");
-    addz("ro.product.cpu.abilist", "x86_64,x86");
+    alr_identity(addz); // ABI list + device identity (identity.h); before build.prop
     addz("ro.zygote", "zygote64");
     // libcutils ashmem (CursorWindow, SharedMemory) only uses memfd when this is set; there is no /dev/ashmem here.
     addz("sys.use_memfd", "true");
-    addz("ro.debuggable", "1");
-    addz("ro.secure", "0");
     addz("ro.dalvik.vm.native.bridge", "0");
-    addz("ro.kernel.qemu", "1");
     // Tell libc to use the mmap property-area protocol (version 2) instead of talking
     // to init's /dev/socket/property_service, which is absent in a standalone chroot.
     addz("ro.property_service.version", "2");

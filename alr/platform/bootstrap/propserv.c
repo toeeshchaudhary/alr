@@ -44,6 +44,7 @@ static void addz(const char* n, const char* v) {
     int r = __system_property_add(n, slen(n), v, slen(v));
     if (r != 0) slog2("addfail", n, r);
 }
+#include "identity.h"
 static void load_props(const char* path) {
     void* f = fopen(path, "re");
     if (!f) { slog("no "); slog(path); slog("\n"); return; }
@@ -84,17 +85,11 @@ int JNI_OnLoad(void* vm, void* reserved) {
     logfd = open("/data/propserv.log", 0x241, 0644);
     int rc = __system_property_area_init();
     slog2("area_init", "propserv", rc);
-    addz("ro.product.cpu.abilist64", "x86_64");
-    addz("ro.product.cpu.abilist32", "x86");
-    addz("ro.product.cpu.abi", "x86_64");
-    addz("ro.product.cpu.abilist", "x86_64,x86");
+    alr_identity(addz); // ABI list + device identity (identity.h); before build.prop
     addz("ro.zygote", "zygote64");
     // libcutils ashmem (CursorWindow, SharedMemory) only uses memfd when this is set; there is no /dev/ashmem here.
     addz("sys.use_memfd", "true");
-    addz("ro.debuggable", "1");
-    addz("ro.secure", "0");
     addz("ro.dalvik.vm.native.bridge", "0");
-    addz("ro.kernel.qemu", "1");
     addz("ro.property_service.version", "2");
     // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
     {

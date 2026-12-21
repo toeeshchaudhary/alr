@@ -239,10 +239,10 @@ public class MiniRuntime {
     private static volatile Bundle hostedMetadata;
     private static volatile int hostedAppTheme;
     /** Manifest activities of the hosted app by class name (for in-app startActivity). */
-    private static final java.util.Map<String, ActivityInfo> hostedActivities =
+    static final java.util.Map<String, ActivityInfo> hostedActivities =
             new java.util.concurrent.ConcurrentHashMap<>();
     // Launch context captured at bind time so later startActivity() calls can reuse it.
-    private static volatile Object launchProxy;
+    static volatile Object launchProxy;
     private static volatile Class<?> launchProxyCls;
     private static volatile ApplicationInfo launchAppInfo;
     private static volatile Configuration launchConfig;
@@ -254,9 +254,9 @@ public class MiniRuntime {
             new java.util.concurrent.ConcurrentHashMap<>();
     /** Manifest services / receivers of the hosted app by class name (PackageManager.getServiceInfo / getReceiverInfo).
      *  Firebase's ComponentDiscovery, WorkManager, FCM and friends read their own components' meta-data. */
-    private static final java.util.Map<String, android.content.pm.ServiceInfo> hostedServices =
+    static final java.util.Map<String, android.content.pm.ServiceInfo> hostedServices =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.Map<String, ActivityInfo> hostedReceivers =
+    static final java.util.Map<String, ActivityInfo> hostedReceivers =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     static ApplicationInfo makeAppInfo(String pkg, String apk) {
@@ -417,6 +417,7 @@ public class MiniRuntime {
                         | android.content.pm.PackageManager.GET_META_DATA
                         | android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
                         | android.content.pm.PackageManager.GET_SIGNATURES
+                        | android.content.pm.PackageManager.GET_PERMISSIONS
                         | android.content.pm.PackageManager.GET_PROVIDERS;
                 PackageInfo parsed = pm.getPackageArchiveInfo(MICROG_APK, flags);
                 if (parsed == null) return null;
@@ -825,7 +826,8 @@ public class MiniRuntime {
                 if (pm == null) return null;
                 PackageInfo parsed = pm.getPackageArchiveInfo(apk,
                         android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
-                                | android.content.pm.PackageManager.GET_SIGNATURES);
+                                | android.content.pm.PackageManager.GET_SIGNATURES
+                                | android.content.pm.PackageManager.GET_PERMISSIONS);
                 if (parsed == null) return null;
                 hostedArchive = parsed;
                 Log.i(TAG, "hosted package " + parsed.packageName + " version " + parsed.versionName + " ("
@@ -1121,13 +1123,16 @@ public class MiniRuntime {
             final Binder settingsProvider = makeSettingsProvider(apk);
             final Object settingsHolder = makeProviderHolder(settingsProvider);
 
+            SystemStubs.init(pkg, apk, act);
             final ServiceBinding services = new ServiceBinding();
             final Binder activity = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
-                    Log.i(TAG, "activity txn code=" + code);
+                    Log.i(TAG, "activity txn code=" + code + " " + SystemStubs.methodName("android.app.IActivityManager", code));
                     if (services.activityTransaction(code,data,reply)) return true;
+                    if (SystemStubs.dispatch("activity", SystemStubs.AM, code, data, reply, false,
+                            SystemStubs::activityCall)) return true;
                     if (code == ATTACH) {
                         final boolean provider = services.providerCaller();
                         if (!provider && Binder.getCallingPid() != android.os.Process.myPid())
@@ -1188,6 +1193,7 @@ public class MiniRuntime {
                         }
                         return true;
                     }
+                    SystemStubs.unhandled("activity", SystemStubs.AM, code);
                     return true;
                 }
             };
@@ -1245,7 +1251,7 @@ public class MiniRuntime {
             final Binder installerBinder = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-                    Log.i(TAG, "packageinstaller txn code=" + code);
+                    Log.i(TAG, "packageinstaller txn code=" + code + " " + SystemStubs.methodName("android.content.pm.IPackageInstaller", code));
                     if (reply == null) return true;
                     String name = null;
                     try {
@@ -1277,8 +1283,10 @@ public class MiniRuntime {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
-                    Log.i(TAG, "package txn code=" + code);
+                    Log.i(TAG, "package txn code=" + code + " " + SystemStubs.methodName("android.content.pm.IPackageManager", code));
                     data.enforceInterface("android.content.pm.IPackageManager");
+                    if (SystemStubs.dispatch("package", SystemStubs.PM, code, data, reply, true,
+                            SystemStubs::packageCall)) return true;
                     if (resolveProviderTxn >= 0 && code == resolveProviderTxn) {
                         // FileProvider (androidx) looks its own <meta-data> up through the authority.
                         String authority = data.readString();
@@ -1360,31 +1368,6 @@ public class MiniRuntime {
                         writePackageList(reply, packages);
                         return true;
                     }
-                    if (code == 11) {
-                        data.readTypedObject(android.content.ComponentName.CREATOR);
-                        data.readLong();
-                        data.readInt();
-                        ActivityInfo ai = new ActivityInfo();
-                        ai.name = act;
-                        ai.applicationInfo = makeAppInfo(pkg, apk);
-                        ai.exported = true;
-                        ai.enabled = true;
-                        ai.taskAffinity = pkg;
-                        setField(ai, "packageName", pkg);
-                        Bundle meta = new Bundle();
-                        String libName = System.getenv("ALR_APP_LIB_NAME");
-                        if (libName != null && !libName.isEmpty()) {
-                            meta.putString("android.app.lib_name", libName);
-                        }
-                        String funcName = System.getenv("ALR_APP_FUNC_NAME");
-                        if (funcName != null && !funcName.isEmpty()) {
-                            meta.putString("android.app.func_name", funcName);
-                        }
-                        setField(ai, "metaData", meta);
-                        reply.writeNoException();
-                        reply.writeTypedObject(ai, 0);
-                        return true;
-                    }
                     if (code == 20) {
                         int uid = data.readInt();
                         // The staged GMS archive has its own dedicated service uid.
@@ -1393,13 +1376,7 @@ public class MiniRuntime {
                         reply.writeStringArray(names);
                         return true;
                     }
-                    if (code == 105) {
-                        data.readString();
-                        data.readInt();
-                        reply.writeNoException();
-                        reply.writeInt(0);
-                        return true;
-                    }
+                    SystemStubs.unhandled("package", SystemStubs.PM, code);
                     return true;
                 }
             };
@@ -1427,7 +1404,7 @@ public class MiniRuntime {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
-                    Log.i(TAG, "display txn code=" + code);
+                    Log.i(TAG, "display txn code=" + code + " " + SystemStubs.methodName("android.hardware.display.IDisplayManager", code));
                     data.enforceInterface("android.hardware.display.IDisplayManager");
                     if (code == 1) { // getDisplayInfo(int)
                         data.readInt();
@@ -1459,6 +1436,7 @@ public class MiniRuntime {
                         reply.writeTypedObject(null, 0);
                         return true;
                     }
+                    SystemStubs.unhandled("display", "android.hardware.display.IDisplayManager", code);
                     reply.writeNoException();
                     return true;
                 }
@@ -1468,7 +1446,7 @@ public class MiniRuntime {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
-                    Log.i(TAG, "user txn code=" + code);
+                    Log.i(TAG, "user txn code=" + code + " " + SystemStubs.methodName("android.os.IUserManager", code));
                     data.enforceInterface("android.os.IUserManager");
                     reply.writeNoException();
                     if (code == 78 || code == 89 || code == 90 || code == 91 || code == 92
@@ -1493,8 +1471,10 @@ public class MiniRuntime {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
-                    Log.i(TAG, "mount txn code=" + code);
+                    Log.i(TAG, "mount txn code=" + code + " " + SystemStubs.methodName("android.os.storage.IStorageManager", code));
                     data.enforceInterface("android.os.storage.IStorageManager");
+                    if (SystemStubs.dispatch("mount", "android.os.storage.IStorageManager", code, data, reply,
+                            true, SystemStubs::storageCall)) return true;
                     if (code == volumeList) { // getVolumeList(int userId, String callingPackage, int flags)
                         data.readInt();
                         data.readString();
@@ -1503,33 +1483,14 @@ public class MiniRuntime {
                         reply.writeTypedArray(volumes, 0);
                         return true;
                     }
+                    SystemStubs.unhandled("mount", "android.os.storage.IStorageManager", code);
                     reply.writeNoException();
                     return true;
                 }
             };
             add.invoke(null, "mount", mountSvc);
-            // There are no posted notifications to cancel in the mini runtime.
-            Method notificationName = Class.forName("android.app.INotificationManager$Stub")
-                    .getMethod("getDefaultTransactionName", int.class);
-            add.invoke(null, "notification", new Binder() {
-                { attachInterface(null, "android.app.INotificationManager"); }
-                @Override
-                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                        throws RemoteException {
-                    String name;
-                    try {
-                        name = (String) notificationName.invoke(null, code);
-                    } catch (ReflectiveOperationException e) {
-                        return false;
-                    }
-                    if ("cancelNotificationWithTag".equals(name) || "cancelAllNotifications".equals(name)) {
-                        data.enforceInterface("android.app.INotificationManager");
-                        if (reply != null) reply.writeNoException();
-                        return true;
-                    }
-                    return super.onTransact(code, data, reply, flags);
-                }
-            });
+            // Name-dispatched framework services (permissions, audio, power, window, notification, ...).
+            SystemStubs.register(add);
             // No tracked operations can become active yet. Accept subscriptions
             // without retaining remote callbacks. Never approve an operation.
             Method opName = Class.forName("com.android.internal.app.IAppOpsService$Stub")
@@ -1637,12 +1598,7 @@ public class MiniRuntime {
                 }
             });
             String[] dummyNames = new String[] {
-                "window", "netstats", "permissionmgr",
-                "input", "input_method", "power", "overlay", "graphicsstats",
-                // Empty replies read as null/0/false on the client: "offline, nothing pending".
-                "alarm", "notification", "clipboard", "wifi",
-                "telephony.registry", "phone", "location", "deviceidle", "usagestats",
-                "accessibility", "vibrator_manager", "account", "trust", "thermalservice", "audio", "media_router", "media_session", "media.camera",
+                // Native (C++ AIDL) services with no Java stub; everything else is in SystemStubs.
                 "media.audio_policy", "media.audio_flinger"
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
@@ -1664,7 +1620,7 @@ public class MiniRuntime {
             add.invoke(null, "activity_task", new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-                    Log.i(TAG, "activity_task txn code=" + code);
+                    Log.i(TAG, "activity_task txn code=" + code + " " + SystemStubs.methodName("android.app.IActivityTaskManager", code));
                     if (reply == null) return true;
                     if (code == deviceConfigInfoTxn) {
                         // GLES 3.2, touchscreen, no keyboard/navigation: what a phone reports.
@@ -1741,6 +1697,8 @@ public class MiniRuntime {
                         }
                         reply.writeNoException();
                         reply.writeInt(0); // START_SUCCESS
+                    } else {
+                        SystemStubs.unhandled("activity_task", "android.app.IActivityTaskManager", code);
                     }
                     return true;
                 }
@@ -1987,7 +1945,7 @@ public class MiniRuntime {
             @Override
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
-                Log.i(TAG, "activityClient txn code=" + code);
+                Log.i(TAG, "activityClient txn code=" + code + " " + SystemStubs.methodName("android.app.IActivityClientController", code));
                 if (code == T_GET_DISPLAY_ID) {
                     data.enforceInterface("android.app.IActivityClientController");
                     data.readStrongBinder();
@@ -1995,6 +1953,7 @@ public class MiniRuntime {
                     reply.writeInt(0);
                     return true;
                 }
+                SystemStubs.unhandled("activityClient", "android.app.IActivityClientController", code);
                 return true;
             }
         };

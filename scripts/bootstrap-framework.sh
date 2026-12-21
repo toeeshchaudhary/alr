@@ -91,7 +91,7 @@ EXPECT_ARCH="X86-64"
 [ "$ARM" = true ] && EXPECT_ARCH="AArch64"
 build_so() { # src out extra-ldflags...
   local src="$1" out="$2"; shift 2
-  if ! elf_has_arch "$out" "$EXPECT_ARCH" || [ "$0" -nt "$out" ] || [ "$src" -nt "$out" ] || [ "${src%.c}.map" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ]; then
+  if ! elf_has_arch "$out" "$EXPECT_ARCH" || [ "$0" -nt "$out" ] || [ "$src" -nt "$out" ] || [ "${src%.c}.map" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/selinux_shim.map" -nt "$out" ] || [ "$ROOT/alr/platform/bootstrap/identity.h" -nt "$out" ]; then
     local tmp
     tmp="$(mktemp "${out}.tmp.XXXXXX")"
     if [ "$CC" = gcc ]; then
