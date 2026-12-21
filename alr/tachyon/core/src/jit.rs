@@ -567,6 +567,37 @@ impl Gen {
                 self.st(RDX, rd);
                 Some(false)
             }
+            Insn::LoadStoreImm { fp: true, size, kind, mode, offset, rn, rt } => {
+                if !matches!(kind, MemKind::Load | MemKind::Store) {
+                    return None;
+                }
+                let wb = self.addr_imm(mode, offset, rn);
+                self.fp_xfer(size, kind == MemKind::Load, 0, rt);
+                if wb {
+                    self.st_sp(RAX, rn);
+                }
+                Some(false)
+            }
+            Insn::LoadStorePair { fp: true, size, load, signed: false, mode, offset, rt, rt2, rn } => {
+                let sz = match size {
+                    MemSize::W => 4,
+                    MemSize::X => 8,
+                    MemSize::Q => 16,
+                    _ => return None,
+                };
+                let wb = self.addr_imm(mode, offset, rn);
+                self.fp_xfer(size, load, 0, rt);
+                self.fp_xfer(size, load, sz, rt2);
+                if wb {
+                    self.st_sp(RAX, rn);
+                }
+                Some(false)
+            }
+            Insn::LoadStoreLiteral { fp: true, size, kind: MemKind::Load, offset, rt } => {
+                self.imm64(RSI, pc.wrapping_add(offset as i64 as u64));
+                self.fp_xfer(size, true, 0, rt);
+                Some(false)
+            }
             Insn::LoadStoreImm { fp: false, size, kind, mode, offset, rn, rt } => {
                 if size == MemSize::Q || kind == MemKind::Prefetch {
                     return if kind == MemKind::Prefetch { Some(false) } else { None };
@@ -734,6 +765,66 @@ impl Gen {
                 }
             }
             _ => None,
+        }
+    }
+
+
+    /// Move an FP/SIMD register to/from memory at `[RSI + disp]` using GPR temporaries
+    /// (RDX, RCX). Narrow loads zero the rest of the 128-bit register.
+    fn fp_xfer(&mut self, size: MemSize, load: bool, disp: i32, rt: u8) {
+        let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rt as i32);
+        let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rt as i32 + 8);
+        let m = Mem::base_disp(R64(RSI), disp);
+        let m8 = Mem::base_disp(R64(RSI), disp + 8);
+        if load {
+            match size {
+                MemSize::B => self.c.movzx_r32_m8(R32(RDX), m),
+                MemSize::H => self.c.movzx_r32_m16(R32(RDX), m),
+                MemSize::W => self.c.mov_rm(R32(RDX), m),
+                _ => self.c.mov_rm(R64(RDX), m),
+            }
+            if size == MemSize::Q {
+                self.c.mov_rm(R64(RCX), m8);
+            } else {
+                self.c.xor_rr(R32(RCX), R32(RCX));
+            }
+            self.c.mov_mr(lo, R64(RDX));
+            self.c.mov_mr(hi, R64(RCX));
+        } else {
+            self.c.mov_rm(R64(RDX), lo);
+            match size {
+                MemSize::B => self.c.mov_mr(m, R8(RDX)),
+                MemSize::H => self.c.mov_mr(m, R16(RDX)),
+                MemSize::W => self.c.mov_mr(m, R32(RDX)),
+                MemSize::X => self.c.mov_mr(m, R64(RDX)),
+                MemSize::Q => {
+                    self.c.mov_rm(R64(RCX), hi);
+                    self.c.mov_mr(m, R64(RDX));
+                    self.c.mov_mr(m8, R64(RCX));
+                }
+            }
+        }
+    }
+
+    /// Compute base (RAX) and effective address (RSI) for immediate-offset forms; returns whether
+    /// the base register is written back.
+    fn addr_imm(&mut self, mode: AddrMode, offset: i32, rn: u8) -> bool {
+        self.ld_sp(RAX, rn);
+        match mode {
+            AddrMode::PreIndex => {
+                self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset));
+                self.c.mov_rr(R64(RAX), R64(RSI));
+                true
+            }
+            AddrMode::PostIndex => {
+                self.c.mov_rr(R64(RSI), R64(RAX));
+                self.c.lea_r64(R64(RAX), Mem::base_disp(R64(RAX), offset));
+                true
+            }
+            _ => {
+                self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RAX), offset));
+                false
+            }
         }
     }
 
