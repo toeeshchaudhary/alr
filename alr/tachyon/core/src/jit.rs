@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind, SimdPermuteOp,
 };
 use tachyon_rt::CodeCache;
@@ -678,6 +678,44 @@ impl Gen {
                 self.ld(RCX, rm);
                 if signed { self.c.imul1_r(R64(RCX)) } else { self.c.mul_r(R64(RCX)) }
                 self.st(RDX, rd);
+                Some(false)
+            }
+            Insn::SimdThreeSameFp { scalar: false, q, ftype, op, rm, rn, rd }
+                if matches!(ftype, FpType::S | FpType::D)
+                    && matches!(op, SimdThreeFpOp::Fadd | SimdThreeFpOp::Fsub | SimdThreeFpOp::Fmul | SimdThreeFpOp::Fdiv)
+                    // Narrow forms leave zeros in the dead lanes (0/0 would be NaN): no divide there.
+                    && (q || op != SimdThreeFpOp::Fdiv)
+                    // 1D is not a vector arrangement of this encoding.
+                    && (q || ftype == FpType::S) =>
+            {
+                let d = ftype == FpType::D;
+                self.fp_with_slow(pc, |g, slow| {
+                    let (x0, x1, x2) = (Xmm(0), Xmm(1), Xmm(2));
+                    if q {
+                        g.c.movdqu_rm(x0, Self::vmem(rn));
+                        g.c.movdqu_rm(x1, Self::vmem(rm));
+                    } else {
+                        g.c.movq_xmm_m(x0, Self::vlo(rn));
+                        g.c.movq_xmm_m(x1, Self::vlo(rm));
+                    }
+                    match (op, d) {
+                        (SimdThreeFpOp::Fadd, false) => g.c.addps_rr(x0, x1),
+                        (SimdThreeFpOp::Fadd, true) => g.c.addpd_rr(x0, x1),
+                        (SimdThreeFpOp::Fsub, false) => g.c.subps_rr(x0, x1),
+                        (SimdThreeFpOp::Fsub, true) => g.c.subpd_rr(x0, x1),
+                        (SimdThreeFpOp::Fmul, false) => g.c.mulps_rr(x0, x1),
+                        (SimdThreeFpOp::Fmul, true) => g.c.mulpd_rr(x0, x1),
+                        (_, false) => g.c.divps_rr(x0, x1),
+                        (_, true) => g.c.divpd_rr(x0, x1),
+                    }
+                    // Any NaN lane (x86 default NaN / propagation differs from ARM): interpret instead.
+                    g.c.movdqu_rr(x2, x0);
+                    if d { g.c.cmppd_rr_imm(x2, x0, 3) } else { g.c.cmpps_rr_imm(x2, x0, 3) }
+                    if d { g.c.movmskpd_r32(R32(RAX), x2) } else { g.c.movmskps_r32(R32(RAX), x2) }
+                    g.c.test_rr(R32(RAX), R32(RAX));
+                    g.c.jcc_label(X::NE, slow);
+                    g.c.movdqu_mr(Self::vmem(rd), x0);
+                });
                 Some(false)
             }
             Insn::FpBinary { .. } | Insn::FpUnary { .. } | Insn::FpCompare { .. } | Insn::FpFromInt { .. } | Insn::FpToInt { .. } | Insn::FpCvt { .. } => self.fp_scalar(insn, pc),

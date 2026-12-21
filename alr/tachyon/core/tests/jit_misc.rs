@@ -111,3 +111,26 @@ fn fmov_immediate() {
         0x1f0a,
     );
 }
+
+#[test]
+fn vector_fp_arith() {
+    check(
+        &[
+            &["fadd v1.4s, v2.4s, v3.4s"],
+            &["fsub v1.2d, v2.2d, v3.2d"],
+            &["fmul v4.4s, v5.4s, v6.4s"],
+            &["fmul v4.2d, v5.2d, v6.2d"],
+            &["fdiv v7.4s, v8.4s, v9.4s"],
+            &["fdiv v7.2d, v8.2d, v9.2d"],
+            &["fadd v10.2s, v11.2s, v12.2s"],
+            &["fmul v10.2s, v10.2s, v10.2s"],
+            &["fsub v13.2s, v14.2s, v15.2s"],
+            &["movi v1.4s, #0x80, lsl #24", "fmul v2.4s, v2.4s, v1.4s", "fadd v3.4s, v2.4s, v3.4s"],
+            // Inf - Inf, 0 * Inf and denormal inputs go through the slow path/exception flags.
+            &["fmov v1.4s, #1.0", "fdiv v2.4s, v1.4s, v0.4s", "fsub v3.4s, v2.4s, v2.4s"],
+            &["movi v5.2d, #0xffffffff00000000", "fmul v6.4s, v5.4s, v5.4s"],
+        ],
+        300,
+        0x5e11,
+    );
+}
