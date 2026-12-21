@@ -163,6 +163,14 @@ unsafe fn finish_int(r: isize) -> i32 {
 // libc errno access
 // ---------------------------------------------------------------------------
 
+/// libc `syscall(number, ...)` called with an ARM64 syscall number: translate it to the host
+/// kernel's (futex, clone, openat, ... all differ between arm64 and x86-64) and run it.
+pub unsafe extern "C" fn abi_syscall(nr: i64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    // a5 arrives as the first SysV stack word (guest x6).
+    let r = tachyon_sys::translate_and_call(nr as _, [a0, a1, a2, a3, a4, a5]);
+    finish_i64(r)
+}
+
 pub unsafe extern "C" fn abi_errno() -> *mut i32 {
     errno_ptr()
 }
@@ -1310,6 +1318,7 @@ macro_rules! sym {
 
 pub fn lookup(name: &str) -> Option<u64> {
     let f: u64 = match name {
+        "syscall" => sym!(abi_syscall),
         "__errno" => sym!(abi_errno),
         "__errno_location" => sym!(abi_errno_location),
         "stat" | "stat64" | "__stat" | "__stat64" => sym!(abi_stat),

@@ -17,6 +17,7 @@ fn trace(msg: &str) {
     }
 }
 
+mod diag;
 mod overrides;
 mod overrides_abi;
 pub mod overrides_cb;
@@ -47,8 +48,12 @@ impl Interp {
         // code stays translated and the guest's TLS block is stable. Re-entrant calls (a guest
         // callback invoked while another guest call is on this thread's stack) take another one
         // from the pool and share the thread's TLS.
+        crash::ensure_altstack();
         let mut m = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| {
             let mut m = Machine::new(bridge::is_bridge_function_pointer);
+            if std::path::Path::new("/data/tachyon-nojit").exists() {
+                m.use_interpreter(true);
+            }
             m.tpidr_el0 = THREAD_TLS.with(|t| t.get());
             m
         });
@@ -94,6 +99,9 @@ impl Executor for Interp {
             v[i] = args.xmm[i][0] as u128 | ((args.xmm[i][1] as u128) << 64);
         }
         let (x0, v0) = self.run(call.entry, x, v, &extra, call.name);
+        if call.name == "ANativeActivity_onCreate" {
+            wrap_activity_callbacks(x[0]);
+        }
         HostRet { rax: x0, xmm0: [v0 as u64, (v0 >> 64) as u64] }
     }
 
@@ -103,7 +111,197 @@ impl Executor for Interp {
     }
 }
 
+/// Crash reporter: logs the fault and the last guest CPU state of the crashing thread to the
+/// bridge log (async-signal-safe: raw write(2), no allocation).
+mod crash {
+    use std::ffi::c_void;
+    static mut FD: i32 = -1;
+
+    extern "C" {
+        fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+        fn open(path: *const u8, flags: i32, ...) -> i32;
+        fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+        fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn dlsym(h: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    #[repr(C)]
+    struct SigAction {
+        handler: usize,
+        mask: [u64; 16],
+        flags: i32,
+        restorer: usize,
+    }
+
+    fn put(s: &[u8]) {
+        unsafe { write(FD, s.as_ptr() as *const c_void, s.len()) };
+    }
+    fn hex(v: u64) {
+        let mut b = [0u8; 18];
+        b[0] = b'0';
+        b[1] = b'x';
+        for i in 0..16 {
+            let n = ((v >> (60 - 4 * i)) & 0xF) as u8;
+            b[2 + i] = if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        }
+        put(&b);
+    }
+
+    /// Print the /proc/self/maps line containing `addr` (crash diagnostics; not signal-safe but
+    /// we are dying anyway).
+    unsafe fn print_map_for(addr: u64) {
+        let fd = open(b"/proc/self/maps\0".as_ptr(), 0);
+        if fd < 0 {
+            return;
+        }
+        static mut BUF: [u8; 1 << 20] = [0; 1 << 20];
+        let mut n = 0usize;
+        loop {
+            let r = read(fd, (&raw mut BUF as *mut u8).add(n) as *mut c_void, (1 << 20) - n);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        close(fd);
+        let buf = std::slice::from_raw_parts(&raw const BUF as *const u8, n);
+        for line in buf.split(|&b| b == b'\n') {
+            let mut parts = line.split(|&b| b == b' ');
+            let Some(range) = parts.next() else { continue };
+            let mut it = range.split(|&b| b == b'-');
+            let (Some(a), Some(b)) = (it.next(), it.next()) else { continue };
+            let p = |h: &[u8]| h.iter().fold(0u64, |acc, &c| acc * 16 + (c as char).to_digit(16).unwrap_or(0) as u64);
+            if p(a) <= addr && addr < p(b) {
+                put(b"[tachyon-crash] map: ");
+                put(line);
+                put(b"\n");
+                return;
+            }
+        }
+        put(b"[tachyon-crash] map: <unmapped>\n");
+    }
+
+    extern "C" fn handler(sig: i32, info: *const u64, uc: *const u64) -> bool {
+        unsafe {
+            put(b"[tachyon-crash] rip ");
+            let rip = *uc.add(21); // ucontext: flags,link,stack(3) = 5 words; gregs[16] = RIP
+            hex(rip);
+            put(b" rsp ");
+            hex(*uc.add(20));
+            put(b"\n");
+            print_map_for(rip);
+            put(b"[tachyon-crash] signal ");
+            hex(sig as u64);
+            put(b" addr ");
+            hex(*info.add(2)); // si_addr
+            put(b"\n");
+            let cpu = tachyon_core::jit::last_cpu();
+            if !cpu.is_null() {
+                let c = &*cpu;
+                put(b"[tachyon-crash] guest pc ");
+                hex(c.pc);
+                put(b" sp ");
+                hex(c.sp);
+                put(b"\n");
+                for i in 0..31 {
+                    put(b"  x");
+                    hex(i as u64);
+                    put(b" = ");
+                    hex(c.x[i]);
+                    put(b"\n");
+                }
+            }
+        }
+        false // not handled: let ART / the default action proceed
+    }
+
+    #[repr(C)]
+    struct StackT {
+        sp: *mut c_void,
+        flags: i32,
+        size: usize,
+    }
+    extern "C" {
+        fn sigaltstack(ss: *const StackT, old: *mut StackT) -> i32;
+    }
+
+    /// Give the calling thread an alternate signal stack (once) so the crash reporter can run
+    /// even after a stack overflow.
+    pub fn ensure_altstack() {
+        thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if DONE.with(|d| d.replace(true)) {
+            return;
+        }
+        unsafe {
+            let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
+            if sigaltstack(std::ptr::null(), &mut old) == 0 && old.flags & 2 == 0 && !old.sp.is_null() {
+                return; // already has one (e.g. a Java thread)
+            }
+            const SZ: usize = 128 << 10;
+            let mem = Box::leak(vec![0u8; SZ].into_boxed_slice());
+            let ss = StackT { sp: mem.as_mut_ptr() as *mut c_void, flags: 0, size: SZ };
+            sigaltstack(&ss, std::ptr::null_mut());
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            FD = open(b"/data/tachyon-bridge.log\0".as_ptr(), 0o2001 | 0o2000, 0o666); // O_WRONLY|O_APPEND
+            if FD < 0 {
+                return;
+            }
+            // Register with ART's libsigchain as a *special* handler so it runs before the
+            // default action (plain sigaction from here bypasses sigchain).
+            #[repr(C)]
+            struct SigchainAction {
+                f: extern "C" fn(i32, *const u64, *const u64) -> bool,
+                mask: u64,
+                flags: u64,
+            }
+            let add = dlsym(std::ptr::null_mut(), b"AddSpecialSignalHandlerFn\0".as_ptr());
+            if add.is_null() {
+                put(b"[tachyon-crash] libsigchain AddSpecialSignalHandlerFn not found\n");
+                return;
+            }
+            let add: extern "C" fn(i32, *const SigchainAction) = std::mem::transmute(add);
+            let act = SigchainAction { f: handler, mask: 0, flags: 0 };
+            for sig in [11, 7, 4, 8, 6] {
+                add(sig, &act);
+            }
+        }
+    }
+}
+
+/// `ANativeActivity_onCreate` fills `activity->callbacks` (an `ANativeActivityCallbacks` of 16
+/// function pointers) with guest addresses that host libandroid later calls directly. Replace
+/// each guest pointer with a host-callable thunk that runs it on the translator.
+fn wrap_activity_callbacks(activity: u64) {
+    if activity == 0 {
+        return;
+    }
+    unsafe {
+        let callbacks = *(activity as *const *mut u64);
+        if callbacks.is_null() {
+            return;
+        }
+        for i in 0..16 {
+            let p = *callbacks.add(i);
+            if p != 0 && bridge::is_bridge_function_pointer(p) {
+                let t = overrides_cb::thunk_for(p, "ANativeActivity callback");
+                if t != 0 {
+                    *callbacks.add(i) = t;
+                }
+            }
+        }
+    }
+    trace("wrapped ANativeActivity callbacks");
+}
+
 extern "C" fn install() {
+    if std::path::Path::new("/data/tachyon-bridge.log").exists() {
+        crash::install();
+        trace("crash reporter installed");
+    }
     bridge::set_executor(Interp);
     bridge::set_symbol_override(overrides::lookup);
     trace("installed interpreter executor");

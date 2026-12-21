@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// Return (and cache) a host-callable thunk for guest code at `guest`.
 /// Address 0 (NULL callback) maps to 0.
-fn thunk_for(guest: u64, what: &'static str) -> u64 {
+pub(crate) fn thunk_for(guest: u64, what: &'static str) -> u64 {
     if guest == 0 {
         return 0;
     }
@@ -1122,8 +1122,47 @@ extern "C" fn cb_nftw(
 // dl_iterate_phdr
 // ---------------------------------------------------------------------------
 
+/// Bionic/glibc `struct dl_phdr_info` (identical 64-bit layout).
+#[repr(C)]
+struct DlPhdrInfo {
+    addr: u64,
+    name: *const std::ffi::c_char,
+    phdr: u64,
+    phnum: u16,
+    adds: u64,
+    subs: u64,
+    tls_modid: usize,
+    tls_data: *mut c_void,
+}
+
 extern "C" fn cb_dl_iterate_phdr(callback: u64, data: *mut c_void) -> c_int {
     let cb: Option<PhdrCb> = cb_fn(callback, "dl_iterate_phdr callback");
+    // The guest's own unwinder/loader code must see the guest (AArch64) modules loaded by the
+    // bridge; the host's dl_iterate_phdr only knows about host libraries.
+    if let Some(f) = cb {
+        let mods = tachyon_bridge::elf::guest_modules();
+        let names: Vec<std::ffi::CString> = mods
+            .iter()
+            .map(|m| std::ffi::CString::new(m.path.clone()).unwrap_or_default())
+            .collect();
+        let n = mods.len() as u64;
+        for (i, m) in mods.iter().enumerate() {
+            let mut info = DlPhdrInfo {
+                addr: m.base,
+                name: names[i].as_ptr(),
+                phdr: m.phdr,
+                phnum: m.phnum,
+                adds: n,
+                subs: 0,
+                tls_modid: 0,
+                tls_data: std::ptr::null_mut(),
+            };
+            let r = unsafe { f(&mut info as *mut DlPhdrInfo as *mut c_void, std::mem::size_of::<DlPhdrInfo>(), data) };
+            if r != 0 {
+                return r;
+            }
+        }
+    }
     unsafe { dl_iterate_phdr(cb, data) }
 }
 
