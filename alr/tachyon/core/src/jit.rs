@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, AddrMode, Arrangement, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind,
 };
 use tachyon_rt::CodeCache;
@@ -89,6 +89,8 @@ struct Gen {
     /// Address of the indirect-branch lookup table.
     ibtc: u64,
     sse41: bool,
+    /// Fast FP ops have run since the last MXCSR -> FPSR sync (compile-time state).
+    fp_dirty: bool,
 }
 
 macro_rules! w2 {
@@ -269,6 +271,7 @@ impl Gen {
     }
 
     fn goto(&mut self, target: u64) {
+        self.sync_fpsr();
         // Patchable: at least 5 bytes long so a `jmp rel32` can overwrite the start.
         self.exits.push((self.c.offset(), target));
         self.imm64(RAX, target);
@@ -290,6 +293,8 @@ impl Gen {
     /// Fallback: run one instruction on the interpreter. Returns after the helper; if the helper
     /// reports an exit/fault the block returns immediately with pc as the interpreter left it.
     fn fallback(&mut self, pc: u64) {
+        self.sync_fpsr();
+        self.fp_dirty = false;
         self.imm64(RAX, pc);
         self.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
         self.c.mov_rr(R64::RDI, R64::RBX);
@@ -569,6 +574,7 @@ impl Gen {
                 self.st(RDX, rd);
                 Some(false)
             }
+            Insn::FpBinary { .. } | Insn::FpUnary { .. } | Insn::FpCompare { .. } | Insn::FpFromInt { .. } | Insn::FpToInt { .. } | Insn::FpCvt { .. } => self.fp_scalar(insn, pc),
             Insn::SimdThreeSame { arr, op, rm, rn, rd } => self.simd_three_same(arr, op, rm, rn, rd),
             Insn::LoadStoreImm { fp: true, size, kind, mode, offset, rn, rt } => {
                 if !matches!(kind, MemKind::Load | MemKind::Store) {
@@ -750,6 +756,7 @@ impl Gen {
                 Some(true)
             }
             Insn::BranchReg { kind, rn } => {
+                self.sync_fpsr();
                 self.ld(RAX, rn);
                 if kind == RegBranchKind::Blr {
                     self.imm64(RDX, pc + 4);
@@ -880,6 +887,257 @@ impl Gen {
         }
         self.c.movdqu_mr(Self::vmem(rd), res);
         Some(false)
+    }
+
+
+    // ---------------------------------------------------------------------------------------
+    // Scalar floating point on SSE.
+    //
+    // Fast path conditions (everything else re-executes the instruction on the interpreter,
+    // which uses the exact soft-float):  FPCR == 0 (round-nearest, no FZ/DN/AH), result is not a
+    // NaN, result is not +-MIN_NORMAL (ARM detects tininess before rounding, x86 after).
+    // x86 sticky exception flags accumulate in MXCSR and are folded into FPSR at every block
+    // exit and before every interpreter fallback (`sync_fpsr`).
+    // ---------------------------------------------------------------------------------------
+
+    /// Fold MXCSR exception flags into cpu.fpsr and clear them. Clobbers RAX, RCX.
+    fn sync_fpsr(&mut self) {
+        if !self.fp_dirty {
+            return;
+        }
+        let clean = self.c.new_label();
+        let tmp = Mem::base_disp(R64::RSP, -8);
+        self.c.raw(&[0x0F, 0xAE, 0x5C, 0x24, 0xF8]); // stmxcsr [rsp-8]
+        self.c.mov_rm(R32(RAX), tmp);
+        self.c.and_ri(R32(RAX), 0x3D);
+        self.c.jcc_label(X::E, clean);
+        // IE->IOC(0)  ZE(2)->DZC(1)  OE(3)->OFC(2)  UE(4)->UFC(3)  PE(5)->IXC(4); DE ignored.
+        self.c.mov_rr(R32(RCX), R32(RAX));
+        self.c.and_ri(R32(RCX), 1);
+        self.c.shr_ri(R32(RAX), 1);
+        self.c.and_ri(R32(RAX), 0x1E);
+        self.c.or_rr(R32(RAX), R32(RCX));
+        self.c.or_mr(cpu_mem(offset_of!(Cpu, fpsr) as i32), R64(RAX));
+        self.c.mov_ri(R32(RAX), 0x1F80);
+        self.c.mov_mr(tmp, R32(RAX));
+        self.c.raw(&[0x0F, 0xAE, 0x54, 0x24, 0xF8]); // ldmxcsr [rsp-8]
+        self.c.bind_label(clean);
+    }
+
+    /// Jump to `slow` unless FPCR == 0. Clobbers RAX.
+    fn guard_fpcr(&mut self, slow: Label) {
+        self.c.mov_rm(R64(RAX), cpu_mem(offset_of!(Cpu, fpcr) as i32));
+        self.c.test_rr(R64(RAX), R64(RAX));
+        self.c.jcc_label(X::NE, slow);
+    }
+
+    fn vlo(r: u8) -> Mem {
+        cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32)
+    }
+    fn vhi(r: u8) -> Mem {
+        cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32 + 8)
+    }
+
+    fn fp_load(&mut self, x: Xmm, ft: FpType, r: u8) {
+        if ft == FpType::D { self.c.movsd_rm(x, Self::vlo(r)) } else { self.c.movss_rm(x, Self::vlo(r)) }
+    }
+
+    /// Store xmm0's scalar to v[rd], zeroing the rest of the register. Clobbers RCX, RDX.
+    fn fp_store0(&mut self, ft: FpType, rd: u8) {
+        if ft == FpType::D {
+            self.c.movq_r64_xmm(R64(RCX), Xmm(0));
+        } else {
+            self.c.movd_r32_xmm(R32(RCX), Xmm(0));
+        }
+        self.c.xor_rr(R32(RDX), R32(RDX));
+        self.c.mov_mr(Self::vlo(rd), R64(RCX));
+        self.c.mov_mr(Self::vhi(rd), R64(RDX));
+    }
+
+    /// Result checks for the fast path: NaN -> `slow`; with `tiny_guard` also +-MIN_NORMAL (cvtsd2ss
+    /// differs from ARM on tininess at that boundary; add/sub/mul/div/sqrt were verified to agree). Clobbers RCX, RDX.
+    fn fp_check_result(&mut self, ft: FpType, slow: Label, tiny_guard: bool) {
+        if ft == FpType::D {
+            self.c.ucomisd_rr(Xmm(0), Xmm(0));
+        } else {
+            self.c.ucomiss_rr(Xmm(0), Xmm(0));
+        }
+        self.c.jcc_label(X::P, slow);
+        if !tiny_guard {
+            return;
+        }
+        if ft == FpType::D {
+            self.c.movq_r64_xmm(R64(RCX), Xmm(0));
+            self.c.shl_ri(R64(RCX), 1);
+            self.c.mov_ri(R64(RDX), 0x0020_0000_0000_0000);
+            self.c.cmp_rr(R64(RCX), R64(RDX));
+        } else {
+            self.c.movd_r32_xmm(R32(RCX), Xmm(0));
+            self.c.shl_ri(R32(RCX), 1);
+            self.c.cmp_ri(R32(RCX), 0x0100_0000);
+        }
+        self.c.jcc_label(X::E, slow);
+    }
+
+    /// Run `body` as the fast path with the interpreter as the slow path.
+    fn fp_with_slow(&mut self, pc: u64, body: impl FnOnce(&mut Gen, Label)) {
+        let slow = self.c.new_label();
+        let done = self.c.new_label();
+        self.guard_fpcr(slow);
+        body(self, slow);
+        self.c.jmp_label(done);
+        self.c.bind_label(slow);
+        // The slow path syncs whatever the aborted attempt flagged, then interprets.
+        self.fp_dirty = true;
+        self.fallback(pc);
+        self.c.bind_label(done);
+        self.fp_dirty = true;
+    }
+
+    fn fp_scalar(&mut self, insn: &Insn, pc: u64) -> Option<bool> {
+        match *insn {
+            Insn::FpBinary { ftype, op, rm, rn, rd } if ftype != FpType::H => {
+                if !matches!(op, FpBinaryOp::Fadd | FpBinaryOp::Fsub | FpBinaryOp::Fmul | FpBinaryOp::Fdiv) {
+                    return None;
+                }
+                let d = ftype == FpType::D;
+                self.fp_with_slow(pc, |g, slow| {
+                    g.fp_load(Xmm(0), ftype, rn);
+                    g.fp_load(Xmm(1), ftype, rm);
+                    match (op, d) {
+                        (FpBinaryOp::Fadd, true) => g.c.addsd_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fadd, false) => g.c.addss_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fsub, true) => g.c.subsd_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fsub, false) => g.c.subss_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fmul, true) => g.c.mulsd_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fmul, false) => g.c.mulss_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fdiv, true) => g.c.divsd_rr(Xmm(0), Xmm(1)),
+                        _ => g.c.divss_rr(Xmm(0), Xmm(1)),
+                    }
+                    g.fp_check_result(ftype, slow, false);
+                    g.fp_store0(ftype, rd);
+                });
+                Some(false)
+            }
+            Insn::FpUnary { ftype, op, rn, rd } if ftype != FpType::H => {
+                let d = ftype == FpType::D;
+                match op {
+                    FpUnaryOp::Fsqrt => {
+                        self.fp_with_slow(pc, |g, slow| {
+                            g.fp_load(Xmm(0), ftype, rn);
+                            if d { g.c.sqrtsd_rr(Xmm(0), Xmm(0)) } else { g.c.sqrtss_rr(Xmm(0), Xmm(0)) }
+                            g.fp_check_result(ftype, slow, false);
+                            g.fp_store0(ftype, rd);
+                        });
+                        Some(false)
+                    }
+                    FpUnaryOp::Fmov | FpUnaryOp::Fabs | FpUnaryOp::Fneg => {
+                        // Pure bit manipulation: no FPCR dependence, no flags.
+                        if d {
+                            self.c.mov_rm(R64(RCX), Self::vlo(rn));
+                        } else {
+                            self.c.mov_rm(R32(RCX), Self::vlo(rn));
+                        }
+                        match op {
+                            FpUnaryOp::Fabs => {
+                                self.c.mov_ri(R64(RAX), if d { i64::MAX } else { 0x7FFF_FFFF });
+                                self.c.and_rr(R64(RCX), R64(RAX));
+                            }
+                            FpUnaryOp::Fneg => {
+                                self.c.mov_ri(R64(RAX), if d { i64::MIN } else { 0x8000_0000 });
+                                self.c.xor_rr(R64(RCX), R64(RAX));
+                            }
+                            _ => {}
+                        }
+                        self.c.xor_rr(R32(RDX), R32(RDX));
+                        self.c.mov_mr(Self::vlo(rd), R64(RCX));
+                        self.c.mov_mr(Self::vhi(rd), R64(RDX));
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            }
+            Insn::FpCompare { ftype, signal, with_zero, rm, rn } if ftype != FpType::H => {
+                let d = ftype == FpType::D;
+                let slow = self.c.new_label();
+                let done = self.c.new_label();
+                self.guard_fpcr(slow);
+                self.fp_load(Xmm(0), ftype, rn);
+                if with_zero {
+                    self.c.xorps_rr(Xmm(1), Xmm(1));
+                } else {
+                    self.fp_load(Xmm(1), ftype, rm);
+                }
+                match (d, signal) {
+                    (true, false) => self.c.ucomisd_rr(Xmm(0), Xmm(1)),
+                    (true, true) => self.c.comisd_rr(Xmm(0), Xmm(1)),
+                    (false, false) => self.c.ucomiss_rr(Xmm(0), Xmm(1)),
+                    (false, true) => self.c.comiss_rr(Xmm(0), Xmm(1)),
+                }
+                // x86 ZF/PF/CF -> ARM NZCV: eq 0110, lt 1000, gt 0010, unordered 0011.
+                self.c.mov_ri(R32(RAX), 0x6000_0000);
+                self.c.mov_ri(R32(RCX), 0x2000_0000);
+                self.c.cmov_rr(X::A, R32(RAX), R32(RCX));
+                self.c.mov_ri(R32(RCX), 0x8000_0000u32 as i32 as i64);
+                self.c.cmov_rr(X::B, R32(RAX), R32(RCX));
+                self.c.mov_ri(R32(RCX), 0x3000_0000);
+                self.c.cmov_rr(X::P, R32(RAX), R32(RCX));
+                self.c.mov_mr(cpu_mem(off_nzcv()), R32(RAX));
+                self.c.jmp_label(done);
+                self.c.bind_label(slow);
+                self.fp_dirty = true;
+                self.fallback(pc);
+                self.c.bind_label(done);
+                self.fp_dirty = true;
+                Some(false)
+            }
+            Insn::FpFromInt { ftype, unsigned, int64, frac_bits: 0, rn, rd } if ftype != FpType::H => {
+                if unsigned && int64 {
+                    return None;
+                }
+                let d = ftype == FpType::D;
+                self.fp_with_slow(pc, |g, _slow| {
+                    g.ld(RAX, rn);
+                    if unsigned {
+                        g.c.mov_rr(R32(RAX), R32(RAX)); // zero-extend, then convert as signed 64
+                    }
+                    let wide = int64 || unsigned;
+                    // cvtsi2sd/ss xmm0, rax|eax
+                    let pre: u8 = if d { 0xF2 } else { 0xF3 };
+                    if wide { g.c.raw(&[pre, 0x48, 0x0F, 0x2A, 0xC0]) } else { g.c.raw(&[pre, 0x0F, 0x2A, 0xC0]) }
+                    g.fp_store0(ftype, rd);
+                });
+                Some(false)
+            }
+            Insn::FpToInt { ftype, unsigned: false, int64, rmode: tachyon_a64::FpRound::Z, frac_bits: 0, rn, rd } if ftype != FpType::H => {
+                let d = ftype == FpType::D;
+                self.fp_with_slow(pc, |g, slow| {
+                    g.fp_load(Xmm(0), ftype, rn);
+                    let pre: u8 = if d { 0xF2 } else { 0xF3 };
+                    if int64 { g.c.raw(&[pre, 0x48, 0x0F, 0x2C, 0xC0]) } else { g.c.raw(&[pre, 0x0F, 0x2C, 0xC0]) }
+                    // "integer indefinite" means NaN/overflow: ARM saturates and flags IOC -> interpreter.
+                    if int64 {
+                        g.c.mov_ri(R64(RCX), i64::MIN);
+                        g.c.cmp_rr(R64(RAX), R64(RCX));
+                    } else {
+                        g.c.cmp_ri(R32(RAX), i32::MIN as i64);
+                    }
+                    g.c.jcc_label(X::E, slow);
+                    g.st(RAX, rd);
+                });
+                Some(false)
+            }
+            Insn::FpCvt { src, dst, rn, rd } if src != FpType::H && dst != FpType::H && src != dst => {
+                self.fp_with_slow(pc, |g, slow| {
+                    g.fp_load(Xmm(0), src, rn);
+                    if src == FpType::S { g.c.cvtss2sd_rr(Xmm(0), Xmm(0)) } else { g.c.cvtsd2ss_rr(Xmm(0), Xmm(0)) }
+                    g.fp_check_result(dst, slow, src == FpType::D);
+                    g.fp_store0(dst, rd);
+                });
+                Some(false)
+            }
+            _ => None,
+        }
     }
 
     /// Move an FP/SIMD register to/from memory at `[RSI + disp]` using GPR temporaries
@@ -1039,7 +1297,7 @@ impl Jit {
         let exit = c.new_label();
         c.push_r64(R64::RBX);
         c.mov_rr(R64::RBX, R64::RDI);
-        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, ibtc: self.ibtc.as_ptr() as u64 };
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, fp_dirty: false, ibtc: self.ibtc.as_ptr() as u64 };
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;
