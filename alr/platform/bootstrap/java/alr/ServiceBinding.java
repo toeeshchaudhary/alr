@@ -140,6 +140,15 @@ final class ServiceBinding {
         } catch (Exception e) {
             synchronized (bindings) { bindings.remove(b.token); }
             Log.w(TAG,"service scheduling failed",e);
+            try {
+                java.io.File[] fds = new java.io.File("/proc/self/fd").listFiles();
+                StringBuilder sb = new StringBuilder("open fds (" + (fds == null ? -1 : fds.length) + "):");
+                if (fds != null) for (java.io.File f : fds) {
+                    String t; try { t = java.nio.file.Files.readSymbolicLink(f.toPath()).toString(); } catch (Throwable x) { t = "?"; }
+                    if (t.contains("binder") || f.getName().equals("52") || t.contains("socket")) sb.append(" ").append(f.getName()).append("->").append(t);
+                }
+                Log.w(TAG, sb.toString());
+            } catch (Throwable ignored) {}
             return false;
         }
     }

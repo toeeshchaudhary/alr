@@ -3,9 +3,9 @@
 extern long syscall(long, ...);
 extern int *__errno(void);
 #ifdef __aarch64__
-enum { SETPRIORITY = 140, TGKILL = 131, GETPID = 172, MEMFD_CREATE = 279, FTRUNCATE = 46, FCNTL = 25, LSEEK = 62 };
+enum { GETTID = 178, SETPRIORITY = 140, TGKILL = 131, GETPID = 172, MEMFD_CREATE = 279, READLINKAT = 78, OPENAT = 56, READ = 63, WRITE = 64, CLOSE_SYS = 57, FTRUNCATE = 46, FCNTL = 25, LSEEK = 62 };
 #elif defined(__x86_64__)
-enum { SETPRIORITY = 141, TGKILL = 234, GETPID = 39, MEMFD_CREATE = 319, FTRUNCATE = 77, FCNTL = 72, LSEEK = 8 };
+enum { GETTID = 186, SETPRIORITY = 141, TGKILL = 234, GETPID = 39, MEMFD_CREATE = 319, READLINKAT = 267, OPENAT = 257, READ = 0, WRITE = 1, CLOSE_SYS = 3, FTRUNCATE = 77, FCNTL = 72, LSEEK = 8 };
 #else
 #error Unsupported guest ABI
 #endif
@@ -58,4 +58,75 @@ int ashmem_get_size_region(int fd) {
     long end = syscall(LSEEK, fd, 0L, 2 /* SEEK_END */);
     if (end >= 0) syscall(LSEEK, fd, 0L, 0 /* SEEK_SET */);
     return (int)end;
+}
+
+/* ALR_DEBUG_CLOSE=1: log (to /data/close-debug.log) the caller of any close() of the binder fd.
+ * Used to find who tears down a process's /dev/binder descriptor. */
+extern void *dlsym(void *, const char *);
+extern char *getenv(const char *);
+static int close_debug = -1;
+static void dbg_hex(unsigned long v, char *out) {
+    for (int i = 15; i >= 0; i--) { out[i] = "0123456789abcdef"[v & 15]; v >>= 4; }
+    out[16] = 0;
+}
+static unsigned long dbg_parse(const char *p, const char **end) {
+    unsigned long v = 0;
+    for (;; p++) {
+        char c = *p; int d;
+        if (c >= '0' && c <= '9') d = c - '0'; else if (c >= 'a' && c <= 'f') d = c - 'a' + 10; else break;
+        v = (v << 4) | d;
+    }
+    *end = p; return v;
+}
+static void dbg_report(int fd, void *ra) {
+    long out = syscall(OPENAT, -100, "/data/close-debug.log", 0x441 /*WRONLY|CREAT|APPEND*/, 0644);
+    if (out < 0) return;
+    { char pl[24] = "pid="; int n = 4; long pid = syscall(GETPID), tid = syscall(GETTID);
+      char t[12]; int k = 0; do { t[k++] = '0' + pid % 10; pid /= 10; } while (pid); while (k) pl[n++] = t[--k];
+      pl[n++] = ' '; pl[n++] = 't'; pl[n++] = '='; do { t[k++] = '0' + tid % 10; tid /= 10; } while (tid); while (k) pl[n++] = t[--k];
+      pl[n++] = ' '; syscall(WRITE, out, pl, n); }
+    char head[96] = "close(binder fd) caller="; char hx[17];
+    dbg_hex((unsigned long)ra, hx);
+    int n = 24; for (int i = 0; hx[i]; i++) head[n++] = hx[i];
+    head[n++] = ' '; head[n++] = 'f'; head[n++] = 'd'; head[n++] = '=';
+    head[n++] = '0' + (fd / 100) % 10; head[n++] = '0' + (fd / 10) % 10; head[n++] = '0' + fd % 10; head[n++] = ' ';
+    syscall(WRITE, out, head, n);
+    long m = syscall(OPENAT, -100, "/proc/self/maps", 0, 0);
+    if (m >= 0) {
+        static char buf[1 << 22];
+        long got, off = 0;
+        while ((got = syscall(READ, m, buf + off, sizeof buf - 1 - off)) > 0 && off + got < (long)sizeof buf - 1) off += got;
+        buf[off] = 0;
+        char *line = buf;
+        while (*line) {
+            char *nl = line; while (*nl && *nl != '\n') nl++;
+            const char *e; unsigned long lo = dbg_parse(line, &e);
+            if (*e == '-') {
+                unsigned long hi = dbg_parse(e + 1, &e);
+                if ((unsigned long)ra >= lo && (unsigned long)ra < hi) {
+                    syscall(WRITE, out, line, nl - line);
+                    break;
+                }
+            }
+            line = *nl ? nl + 1 : nl;
+        }
+        syscall(CLOSE_SYS, m);
+    }
+    syscall(WRITE, out, "\n", 1);
+    syscall(CLOSE_SYS, out);
+}
+int close(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym((void *)-1L, "close");
+    if (close_debug < 0) close_debug = getenv("ALR_DEBUG_CLOSE") != 0;
+    if (close_debug && fd >= 0) {
+        char path[24] = "/proc/self/fd/", link[32];
+        int n = 14; char t[8]; int k = 0, v = fd;
+        do { t[k++] = '0' + v % 10; v /= 10; } while (v);
+        while (k) path[n++] = t[--k];
+        path[n] = 0;
+        long r = syscall(READLINKAT, -100, path, link, 31);
+        if (r == 11 && link[5] == 'b' && link[6] == 'i' && link[7] == 'n') dbg_report(fd, __builtin_return_address(0));
+    }
+    return real(fd);
 }

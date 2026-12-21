@@ -249,7 +249,7 @@ public class MiniRuntime {
     private static volatile String launchPkg;
     /** Token of the most recently launched activity: that is the one on screen. */
     static volatile IBinder latestToken;
-    /** Manifest providers of the hosted app by class name (served to PackageManager.getProviderInfo). */
+    /** Manifest providers of every hosted package, keyed "package/class" (served to PackageManager.getProviderInfo). */
     private static final java.util.Map<String, ProviderInfo> hostedProviders =
             new java.util.concurrent.ConcurrentHashMap<>();
     /** Manifest services / receivers of the hosted app by class name (PackageManager.getServiceInfo / getReceiverInfo).
@@ -1011,6 +1011,23 @@ public class MiniRuntime {
         };
     }
 
+    /**
+     * Legacy "SurfaceFlinger" (ISurfaceComposer) service. libgui's ComposerService blocks forever until it exists, and every
+     * SurfaceView / SurfaceControl.Transaction.apply() goes through it. There is no compositor here, so transactions are
+     * accepted and dropped; synchronous callers get NO_ERROR.
+     */
+    static Binder makeLegacyComposer() {
+        return new Binder() {
+            { attachInterface(null, "android.ui.ISurfaceComposer"); }
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                if (reply != null) reply.writeInt(0); // status_t NO_ERROR
+                return true;
+            }
+        };
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && "--graphics-service".equals(args[0])) {
             Class<?> sm = Class.forName("android.os.ServiceManager");
@@ -1021,6 +1038,7 @@ public class MiniRuntime {
             hints.attachInterface(null, "android.os.IHintManager");
             add.invoke(null, "performance_hint", hints);
             add.invoke(null, "SurfaceFlingerAIDL", makeSurfaceComposer());
+            add.invoke(null, "SurfaceFlinger", makeLegacyComposer());
             add.invoke(null, ALLOCATOR, makeAllocatorService());
             Log.i(TAG, "graphics service ready");
             new java.util.concurrent.CountDownLatch(1).await();
@@ -1206,6 +1224,13 @@ public class MiniRuntime {
                         "TRANSACTION_getProviderInfo");
             } catch (Throwable ignored) {}
             final int providerInfoTxn = providerInfoTxn0;
+            int resolveProviderTxn0 = -1;
+            try {
+                resolveProviderTxn0 = (Integer) getStatic(
+                        Class.forName("android.content.pm.IPackageManager$Stub"),
+                        "TRANSACTION_resolveContentProvider");
+            } catch (Throwable ignored) {}
+            final int resolveProviderTxn = resolveProviderTxn0;
             int serviceInfoTxn0 = -1, receiverInfoTxn0 = -1;
             try {
                 serviceInfoTxn0 = (Integer) getStatic(Class.forName("android.content.pm.IPackageManager$Stub"),
@@ -1254,9 +1279,24 @@ public class MiniRuntime {
                         throws RemoteException {
                     Log.i(TAG, "package txn code=" + code);
                     data.enforceInterface("android.content.pm.IPackageManager");
+                    if (resolveProviderTxn >= 0 && code == resolveProviderTxn) {
+                        // FileProvider (androidx) looks its own <meta-data> up through the authority.
+                        String authority = data.readString();
+                        ProviderInfo found = null;
+                        if (authority != null)
+                            for (ProviderInfo hp : hostedProviders.values()) {
+                                if (hp.authority == null) continue;
+                                for (String a : hp.authority.split(";"))
+                                    if (a.equals(authority)) { found = hp; break; }
+                                if (found != null) break;
+                            }
+                        reply.writeNoException();
+                        reply.writeTypedObject(found, 0);
+                        return true;
+                    }
                     if (providerInfoTxn >= 0 && code == providerInfoTxn) {
                         android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
-                        ProviderInfo found = cn == null ? null : hostedProviders.get(cn.getClassName());
+                        ProviderInfo found = cn == null ? null : hostedProviders.get(cn.getPackageName() + "/" + cn.getClassName());
                         reply.writeNoException();
                         reply.writeTypedObject(found, 0);
                         return true;
@@ -1728,7 +1768,34 @@ public class MiniRuntime {
             Method main = at.getMethod("main", String[].class);
             main.invoke(null, (Object) new String[0]);
         } catch (Throwable t) {
-            Log.e(TAG, "MiniRuntime failed", t);
+            Log.e(TAG, "MiniRuntime failed (pid " + android.os.Process.myPid() + ", args=" + java.util.Arrays.toString(args)
+                    + ", app=" + System.getenv("ALR_APP_PKG") + ")", t);
+            if (System.getenv("ALR_DEBUG_PROVIDERS") != null) {
+                try {
+                    Class<?> at2 = Class.forName("android.app.ActivityThread");
+                    Object thread = at2.getMethod("currentActivityThread").invoke(null);
+                    java.lang.reflect.Field bf = at2.getDeclaredField("mBoundApplication");
+                    bf.setAccessible(true);
+                    Object bound = bf.get(thread);
+                    java.lang.reflect.Field pf = bound.getClass().getDeclaredField("providers");
+                    pf.setAccessible(true);
+                    android.app.Application app = (android.app.Application) at2.getMethod("currentApplication").invoke(null);
+                    for (ProviderInfo p : (java.util.List<ProviderInfo>) pf.get(bound)) {
+                        Log.i(TAG, "bound provider " + p.name + " meta=" + p.metaData + " keys="
+                                + (p.metaData == null ? "-" : p.metaData.keySet()) + " pkg=" + p.packageName);
+                        if (p.metaData != null && p.metaData.containsKey("android.support.FILE_PROVIDER_PATHS")) {
+                            try {
+                                int rid = p.metaData.getInt("android.support.FILE_PROVIDER_PATHS");
+                                android.content.pm.PackageManager apm = app.getPackageManager();
+                                Log.i(TAG, "app pm=" + apm + " appInfo=" + p.applicationInfo.packageName + " uid=" + p.applicationInfo.uid);
+                                Log.i(TAG, "app pm getResourcesForApplication=" + apm.getResourcesForApplication(p.applicationInfo));
+                                Log.i(TAG, "app pm getXml=" + apm.getXml(p.packageName, rid, p.applicationInfo));
+                                Log.i(TAG, "loadXmlMetaData=" + p.loadXmlMetaData(apm, "android.support.FILE_PROVIDER_PATHS"));
+                            } catch (Throwable t3) { Log.w(TAG, "app pm probe failed", t3); }
+                        }
+                    }
+                } catch (Throwable t2) { Log.w(TAG, "bound-provider dump failed: " + t2); }
+            }
         }
     }
 
@@ -1825,7 +1892,29 @@ public class MiniRuntime {
         for (ProviderInfo p : parsedProviders) {
             p.applicationInfo = providerApp;
             p.processName = appInfo.processName;
-            hostedProviders.put(p.name, p);
+            hostedProviders.put(pkg + "/" + p.name, p); // several packages (app + microG) share this map: class names collide
+            if (System.getenv("ALR_DEBUG_PROVIDERS") != null && p.metaData != null
+                    && p.metaData.containsKey("android.support.FILE_PROVIDER_PATHS")) {
+                try {
+                    android.content.pm.PackageManager dpm = packageManagerForArchive();
+                    int rid = p.metaData.getInt("android.support.FILE_PROVIDER_PATHS");
+                    Log.i(TAG, "xml probe: pkg=" + p.packageName + " src=" + providerApp.sourceDir + " splits="
+                            + java.util.Arrays.toString(providerApp.splitSourceDirs));
+                    android.content.res.Resources r = dpm.getResourcesForApplication(providerApp);
+                    Log.i(TAG, "xml probe: resources=" + r + " name=" + r.getResourceName(rid));
+                    Log.i(TAG, "xml probe: pm.getXml=" + dpm.getXml(p.packageName, rid, providerApp));
+                    Parcel rt = Parcel.obtain();
+                    p.writeToParcel(rt, 0); rt.setDataPosition(0);
+                    ProviderInfo back = ProviderInfo.CREATOR.createFromParcel(rt); rt.recycle();
+                    Log.i(TAG, "xml probe: roundtrip meta=" + back.metaData + " pkg=" + back.packageName
+                            + " uid=" + back.applicationInfo.uid + " myUid=" + android.os.Process.myUid()
+                            + " public=" + back.applicationInfo.publicSourceDir + " src=" + back.applicationInfo.sourceDir
+                            + " splitsPub=" + java.util.Arrays.toString(back.applicationInfo.splitPublicSourceDirs));
+                } catch (Throwable t) { Log.w(TAG, "xml probe failed", t); }
+            }
+            if (System.getenv("ALR_DEBUG_PROVIDERS") != null)
+                Log.i(TAG, "provider " + p.name + " authority=" + p.authority + " metaData="
+                        + (p.metaData == null ? "null" : p.metaData.keySet() + " " + p.metaData));
         }
         Object providerList = makeProviderInfoList(parsedProviders);
 
@@ -2034,7 +2123,51 @@ public class MiniRuntime {
         }, "alr-thread-diag").start();
     }
 
+    /** ALR_DEBUG_BINDERFD=1: poll the process's /dev/binder descriptor; when it stops being binder, dump every thread. */
+    static void startBinderFdWatch() {
+        if (!"1".equals(System.getenv("ALR_DEBUG_BINDERFD"))) return;
+        Thread t = new Thread(() -> {
+            try {
+                String fd = null;
+                while (fd == null) {
+                    java.io.File[] fds = new java.io.File("/proc/self/fd").listFiles();
+                    if (fds != null) for (java.io.File f : fds) {
+                        try { if (java.nio.file.Files.readSymbolicLink(f.toPath()).toString().equals("/dev/binder")) fd = f.getName(); }
+                        catch (Throwable ignored) {}
+                    }
+                    if (fd == null) Thread.sleep(20);
+                }
+                Log.i(TAG, "binder fd watch: fd " + fd);
+                java.nio.file.Path link = java.nio.file.Paths.get("/proc/self/fd/" + fd);
+                while (true) {
+                    String now;
+                    try { now = java.nio.file.Files.readSymbolicLink(link).toString(); } catch (Throwable x) { now = "<closed>"; }
+                    if (!now.equals("/dev/binder")) {
+                        StringBuilder near = new StringBuilder();
+                        for (int n = Integer.parseInt(fd) - 3; n <= Integer.parseInt(fd) + 4; n++) {
+                            String tgt; try { tgt = java.nio.file.Files.readSymbolicLink(java.nio.file.Paths.get("/proc/self/fd/" + n)).toString(); } catch (Throwable x) { tgt = "-"; }
+                            near.append(' ').append(n).append("->").append(tgt);
+                        }
+                        Log.w(TAG, "binder fd " + fd + " is now " + now + " (recheck "
+                                + (new java.io.File("/proc/self/fd/" + fd).exists()) + ") neighbours:" + near + "; threads:");
+                        for (java.util.Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
+                            StackTraceElement[] ts = en.getValue();
+                            StringBuilder tb = new StringBuilder(" thread " + en.getKey().getName() + " " + en.getKey().getState());
+                            for (int i = 0; i < Math.min(ts.length, 6); i++) tb.append("\n   at ").append(ts[i]);
+                            Log.w(TAG, tb.toString());
+                        }
+                        return;
+                    }
+                    Thread.sleep(1);
+                }
+            } catch (Throwable x) { Log.w(TAG, "binder fd watch failed: " + x); }
+        }, "alr-binderfd-watch");
+        t.setDaemon(true);
+        t.start();
+    }
+
     static void scheduleRender() {
+        startBinderFdWatch();
         startThreadDiagnostics();
         // Watchdog: a blocked main thread leaves no frame and no error; say where it is stuck.
         new Thread(() -> {
