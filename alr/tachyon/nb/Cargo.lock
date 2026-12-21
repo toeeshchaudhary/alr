@@ -15,8 +15,15 @@ name = "tachyon-core"
 version = "0.1.0"
 dependencies = [
  "tachyon-a64",
+ "tachyon-fp",
+ "tachyon-rt",
  "tachyon-sys",
+ "tachyon-x86emit",
 ]
+
+[[package]]
+name = "tachyon-fp"
+version = "0.1.0"
 
 [[package]]
 name = "tachyon-nb"
@@ -27,5 +34,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-rt"
+version = "0.1.0"
+
+[[package]]
 name = "tachyon-sys"
+version = "0.1.0"
+
+[[package]]
+name = "tachyon-x86emit"
 version = "0.1.0"

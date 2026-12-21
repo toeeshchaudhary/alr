@@ -1,5 +1,8 @@
 //! Guest (AArch64) architectural state.
 
+use crate::threads::Process;
+use std::sync::Arc;
+
 /// Architectural register state of one guest thread.
 ///
 /// `nzcv` uses PSTATE bit positions: N = bit 31, Z = bit 30, C = bit 29, V = bit 28.
@@ -17,6 +20,11 @@ pub struct Cpu {
     pub excl: Option<(u64, u8, u128)>,
     /// Set when the thread executed exit/exit_group; the run loop stops.
     pub exit: Option<i32>,
+    /// Shared per-process state (is_guest predicate, guest signal-handler table, exit
+    /// status). Set by `Machine` and inherited by guest threads created with `clone`.
+    pub proc: Option<Arc<Process>>,
+    /// Guest address to clear on thread exit (`CLONE_CHILD_CLEARTID` / `set_tid_address`).
+    pub clear_child_tid: u64,
 }
 
 impl Default for Cpu {
@@ -32,6 +40,8 @@ impl Default for Cpu {
             tpidr_el0: 0,
             excl: None,
             exit: None,
+            proc: None,
+            clear_child_tid: 0,
         }
     }
 }
