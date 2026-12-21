@@ -1201,6 +1201,7 @@ public class MiniRuntime {
                 () -> {
                     installChoreographerShim();
                     installWindowSessionStub();
+                    installNoSensorManager();
                     // Apps (ACRA, Crashlytics, ...) replace the default handler and may swallow the
                     // trace: log first, then delegate to whatever was there.
                     final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
@@ -1385,6 +1386,11 @@ public class MiniRuntime {
         Object first = null;
         if (map instanceof java.util.Map && latestToken != null) {
             Object rec = ((java.util.Map<?, ?>) map).get(latestToken);
+            if (rec == null && "1".equals(System.getenv("ALR_DEBUG_ACTIVITIES"))) {
+                StringBuilder sb = new StringBuilder("latest=" + latestToken + " keys:");
+                for (Object k : ((java.util.Map<?, ?>) map).keySet()) sb.append(' ').append(k);
+                Log.i(TAG, sb.toString());
+            }
             if (rec != null) {
                 try {
                     Field af = rec.getClass().getDeclaredField("activity");
@@ -1415,7 +1421,21 @@ public class MiniRuntime {
      *  - Java views: measure/layout/draw DecorView into ARGB Bitmap -> frame.png/frame.rgba.
      *  - NativeActivity: create an ImageReader Surface (generic Android BufferQueue/ANativeWindow),
      *    deliver natural surface callbacks, poll frames -> frame.rgba for Wayland presentation. */
+    static volatile boolean everRendered;
+
     static void scheduleRender() {
+        // Watchdog: a blocked main thread leaves no frame and no error; say where it is stuck.
+        new Thread(() -> {
+            try {
+                for (int waited = 0; waited < 40 && !everRendered; waited++) Thread.sleep(500);
+                if (!everRendered) {
+                    StringBuilder sb = new StringBuilder("no frame rendered after 20s; main thread stack:");
+                    for (StackTraceElement e : android.os.Looper.getMainLooper().getThread().getStackTrace())
+                        sb.append("\n   at ").append(e);
+                    Log.w(TAG, sb.toString());
+                }
+            } catch (InterruptedException ignored) {}
+        }, "alr-render-watchdog").start();
         new Thread(() -> {
             try {
                 Object nativeActivity = null;
@@ -1438,7 +1458,9 @@ public class MiniRuntime {
                             // The on-screen activity can change (splash -> main): re-resolve every tick
                             // and run Start/Resume once for each new Java activity (LaunchActivityItem
                             // alone stops at onCreate; content loaders and Compose need resume).
-                            final int[] left = {25};
+                            final boolean live = new File("/dev/alr-frames/input.events").isFile();
+                            final int[] left = {live ? Integer.MAX_VALUE : 25};
+                            if (live) startJavaInput(handler);
                             final java.util.Set<Object> resumed = new java.util.HashSet<>();
                             Runnable[] again = new Runnable[1];
                             again[0] = () -> {
@@ -1447,6 +1469,7 @@ public class MiniRuntime {
                                     if (cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)) {
                                         android.app.Activity a = (android.app.Activity) cur;
                                         if (resumed.add(a)) {
+                                            Log.i(TAG, "on screen: " + a.getClass().getName());
                                             try {
                                                 android.app.Instrumentation ins = new android.app.Instrumentation();
                                                 ins.callActivityOnStart(a);
@@ -1460,7 +1483,7 @@ public class MiniRuntime {
                                 } catch (Throwable t) {
                                     Log.e(TAG, "render failed", t);
                                 }
-                                if (--left[0] > 0) handler.postDelayed(again[0], 1000);
+                                if (--left[0] > 0) handler.postDelayed(again[0], live ? 100 : 1000);
                             };
                             again[0].run();
                         });
@@ -1496,6 +1519,24 @@ public class MiniRuntime {
     /** There is no SurfaceFlinger vsync source, and API 36's Choreographer.doFrame dereferences its
      *  (null) DisplayEventReceiver unconditionally. Intercept MSG_DO_FRAME on the Choreographer's own
      *  handler and run the pending frame callbacks on a synthetic vsync instead. Main thread only. */
+    /** Fire a ViewTreeObserver dispatch method on the (attached) content tree's observer. Returns
+     *  the boolean result for dispatchOnPreDraw (true = a listener cancelled the draw). */
+    static boolean dispatchTreeObserver(View decor, String method) {
+        try {
+            View target = decor;
+            if (decor instanceof android.view.ViewGroup && ((android.view.ViewGroup) decor).getChildCount() > 0)
+                target = ((android.view.ViewGroup) decor).getChildAt(0);
+            Object vto = target.getViewTreeObserver();
+            Method m = vto.getClass().getMethod(method);
+            m.setAccessible(true);
+            Object r = m.invoke(vto);
+            return r instanceof Boolean && (Boolean) r;
+        } catch (Throwable t) {
+            Log.w(TAG, "tree observer " + method + " failed: " + t);
+            return false;
+        }
+    }
+
     static void dumpViews(View v, int depth) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < depth; i++) sb.append("  ");
@@ -1509,6 +1550,71 @@ public class MiniRuntime {
     }
 
     static final boolean TRACE_WINDOW = "1".equals(System.getenv("ALR_TRACE_WINDOW"));
+    static Field fieldInHierarchy(Class<?> c, String name) throws NoSuchFieldException {
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            try { return k.getDeclaredField(name); } catch (NoSuchFieldException ignored) {}
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    static boolean sensorStubbed;
+    /** There is no sensorservice and SystemSensorManager's native constructor blocks forever
+     *  waiting for it. Serve a SensorManager that reports no sensors (what apps on sensor-less
+     *  devices already handle). Built without running its constructor. */
+    static synchronized void installNoSensorManager() {
+        if (sensorStubbed) return;
+        sensorStubbed = true;
+        try {
+            Class<?> ssm = Class.forName("android.hardware.SystemSensorManager");
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+            final Object mgr = unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, ssm);
+            // The constructor never ran: give every collection field an empty instance.
+            for (Class<?> k = ssm; k != null && k != Object.class; k = k.getSuperclass()) {
+                for (Field fl : k.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(fl.getModifiers())) continue;
+                    Class<?> t = fl.getType();
+                    Object empty = null;
+                    try {
+                        if (t == java.util.HashMap.class || t == java.util.Map.class) empty = new java.util.HashMap<Object, Object>();
+                        else if (t == java.util.ArrayList.class || t == java.util.List.class) empty = new java.util.ArrayList<Object>();
+                        else if (t == android.util.SparseArray.class) empty = new android.util.SparseArray<Object>();
+                        else if (t == java.util.concurrent.CopyOnWriteArrayList.class) empty = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+                        if (empty != null) { fl.setAccessible(true); if (fl.get(mgr) == null) fl.set(mgr, empty); }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if ("1".equals(System.getenv("ALR_DEBUG_ACTIVITIES"))) {
+                for (Class<?> k = ssm; k != null && k != Object.class; k = k.getSuperclass())
+                    for (Field fl : k.getDeclaredFields()) Log.i(TAG, "SM field " + k.getSimpleName() + "." + fl.getName() + " : " + fl.getType().getSimpleName());
+            }
+            Class<?> reg = Class.forName("android.app.SystemServiceRegistry");
+            Field mf = reg.getDeclaredField("SYSTEM_SERVICE_FETCHERS");
+            mf.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> fetchers = (java.util.Map<String, Object>) mf.get(null);
+            Class<?> fetcherC = Class.forName("android.app.SystemServiceRegistry$ServiceFetcher");
+            Object fetcher = java.lang.reflect.Proxy.newProxyInstance(fetcherC.getClassLoader(),
+                    new Class<?>[]{fetcherC}, (proxy, method, args) -> {
+                        if (!method.getName().equals("getService")) return null;
+                        try { // the fetcher is handed the requesting context
+                            Field cf = fieldInHierarchy(ssm, "mContext");
+                            cf.setAccessible(true);
+                            if (cf.get(mgr) == null && args != null && args.length > 0) cf.set(mgr, args[0]);
+                            Field lf = fieldInHierarchy(ssm, "mMainLooper");
+                            lf.setAccessible(true);
+                            lf.set(mgr, android.os.Looper.getMainLooper());
+                        } catch (Throwable ignored) {}
+                        return mgr;
+                    });
+            fetchers.put(android.content.Context.SENSOR_SERVICE, fetcher);
+            Log.i(TAG, "no-sensor SensorManager installed");
+        } catch (Throwable t) {
+            Log.e(TAG, "sensor stub failed", t);
+        }
+    }
+
     static boolean windowSessionStubbed;
     /** No WindowManagerService: give WindowManagerGlobal an inert IWindowSession so ViewRootImpl
      *  (decor attach, Dialog/PopupWindow/Toast windows) can be created and setView()'d. */
@@ -1682,16 +1788,29 @@ public class MiniRuntime {
         decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, w, h);
+        // ViewRootImpl.performTraversals normally fires these; listeners (androidx splash-screen
+        // compat, layout-dependent setup) gate content on them.
+        dispatchTreeObserver(decor, "dispatchOnGlobalLayout");
+        boolean drawOk = dispatchTreeObserver(decor, "dispatchOnPreDraw");
+        if (drawOk) { // a listener asked for another pass (content changed): lay out again
+            decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+            decor.layout(0, 0, w, h);
+        }
         if ("1".equals(System.getenv("ALR_DUMP_VIEWS"))) dumpViews(decor, 0);
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
         decor.draw(canvas);
         // Periodic refreshes can be cut off by process exit: write temp + rename so readers never see
         // a torn frame.
-        FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png.tmp");
-        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-        fos.close();
-        new File("/data/alr-framework/frame.png.tmp").renameTo(new File("/data/alr-framework/frame.png"));
+        // The PNG is only for headless inspection: when streaming live, refresh it about once a second.
+        boolean live = new File("/dev/alr-frames/input.events").isFile();
+        if (!live || (++pngTick % 10) == 1) {
+            FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png.tmp");
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            fos.close();
+            new File("/data/alr-framework/frame.png.tmp").renameTo(new File("/data/alr-framework/frame.png"));
+        }
         int[] pixels = new int[w * h];
         bmp.getPixels(pixels, 0, w, 0, 0, w, h);
         ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
@@ -1705,7 +1824,71 @@ public class MiniRuntime {
         rfo.write(raw.array());
         rfo.close();
         new File("/dev/alr-frames/frame.rgba.tmp").renameTo(new File("/dev/alr-frames/frame.rgba"));
+        everRendered = true;
         Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
+    }
+
+    private static int pngTick;
+
+    /** Feed host window input (6-byte records: kind, action, a, b; kind 1 = key scan/keycode,
+     *  kind 2 = touch x/y in frame pixels) to whichever Java activity is on screen. Main looper. */
+    static void startJavaInput(final android.os.Handler handler) {
+        try {
+            final RandomAccessFile input = new RandomAccessFile("/dev/alr-frames/input.events", "r");
+            final long[] touchStart = {-1};
+            final java.util.Map<Integer, HeldKey> down = new java.util.HashMap<>();
+            final boolean trace = System.getenv("ALR_INPUT_TRACE") != null;
+            Runnable[] pump = new Runnable[1];
+            pump[0] = () -> {
+                try {
+                    Object cur = findActivity();
+                    android.app.Activity act = cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)
+                            ? (android.app.Activity) cur : null;
+                    long available = input.length() - input.getFilePointer();
+                    for (int i = 0; i < 64 && available >= 6; ++i, available -= 6) {
+                        int kind = input.readUnsignedByte();
+                        int action = input.readUnsignedByte();
+                        int a = input.readUnsignedShort();
+                        int b = input.readUnsignedShort();
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (trace) Log.i(TAG, "java input kind=" + kind + " action=" + action + " a=" + a + " b=" + b);
+                        if (act == null) continue;
+                        if (kind == 2) {
+                            if (action == android.view.MotionEvent.ACTION_DOWN) touchStart[0] = now;
+                            if (touchStart[0] < 0 || action > android.view.MotionEvent.ACTION_CANCEL) continue;
+                            android.view.MotionEvent ev = android.view.MotionEvent.obtain(
+                                    touchStart[0], now, action, (float) a, (float) b, 0);
+                            ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            try {
+                                boolean handled = act.dispatchTouchEvent(ev);
+                                if (trace) Log.i(TAG, "touch dispatched to " + act.getClass().getSimpleName() + " handled=" + handled);
+                            } finally { ev.recycle(); }
+                            if (action == android.view.MotionEvent.ACTION_UP
+                                    || action == android.view.MotionEvent.ACTION_CANCEL) touchStart[0] = -1;
+                        } else if (kind == 1 && action <= 1) {
+                            int scan = a, code = b;
+                            boolean pressed = action == android.view.KeyEvent.ACTION_DOWN;
+                            HeldKey held = pressed ? down.get(scan) : down.remove(scan);
+                            long start = held != null ? held.downTime : now;
+                            int repeat = 0;
+                            if (pressed) {
+                                if (held != null) repeat = ++held.repeat; else down.put(scan, new HeldKey(now, code));
+                            }
+                            act.dispatchKeyEvent(new android.view.KeyEvent(start, now,
+                                    pressed ? android.view.KeyEvent.ACTION_DOWN : android.view.KeyEvent.ACTION_UP,
+                                    code, repeat, 0, -1, scan, 0, android.view.InputDevice.SOURCE_KEYBOARD));
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "java input delivery failed", t);
+                }
+                handler.postDelayed(pump[0], 16);
+            };
+            handler.post(pump[0]);
+            Log.i(TAG, "java input pump started");
+        } catch (Throwable t) {
+            Log.e(TAG, "java input unavailable", t);
+        }
     }
 
     private static final class HeldKey {

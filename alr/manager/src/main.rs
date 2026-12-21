@@ -3312,7 +3312,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_APP_PKG", &pkg);
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
-    if activity == "android.app.NativeActivity" {
+    if activity == "android.app.NativeActivity" || open_window {
         // Installed interactive apps need time for first-run downloads and setup.
         if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") {
             window_seconds = 1800.0;
@@ -3333,13 +3333,17 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         }
     }
     let native_activity = activity == "android.app.NativeActivity";
-    if native_activity {
-        // Native activities call onInputQueueCreated only when the runtime
-        // exposes an input stream. Keep the empty stream present headlessly too.
+    // Native activities call onInputQueueCreated only when the runtime exposes an input stream, so
+    // keep it present headlessly too. Java activities consume it when a window is open (live
+    // presentation + input forwarding); ALR_FORCE_INTERACTIVE=1 enables it headlessly (tests).
+    let force_interactive = std::env::var("ALR_FORCE_INTERACTIVE").as_deref() == Ok("1");
+    if native_activity || open_window || force_interactive {
         fs::write(frame_host_dir.join("input.events"), b"")
             .map_err(|e| format!("initialize input stream: {e}"))?;
     }
-    let native_window = open_window && native_activity;
+    // Live presentation (frames streamed while the guest runs, input sent back) for every
+    // activity type, not only NativeActivity.
+    let native_window = open_window;
     let mut window_report = None;
     if native_window {
         let path = frame_host_dir.join("frame.rgba");
