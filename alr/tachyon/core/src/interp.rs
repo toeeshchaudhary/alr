@@ -623,8 +623,55 @@ impl Cpu {
                     }
                 }
             }
-            Insn::Cas { .. } | Insn::Casp { .. } | Insn::Ldapr { .. } => {
-                return Err(self.unimpl(word, pc, "cas/casp/ldapr"));
+            Insn::Cas { size, rs, rn, rt, .. } => {
+                let addr = self.rsp(rn);
+                let sz = size_bytes(size) as u8;
+                let m = mask_of(sz);
+                let expected = (self.rx(rs) as u128) & m;
+                let new = (self.rx(rt) as u128) & m;
+                let old = unsafe {
+                    loop {
+                        let cur = load_raw(addr, size);
+                        if cur != expected {
+                            // x86 CAS failure would give the same value; a plain load is a fine observation.
+                            break cur;
+                        }
+                        if cas_raw(addr, sz, expected, new) {
+                            break cur;
+                        }
+                    }
+                };
+                self.wx(rs, old as u64);
+            }
+            Insn::Casp { size, rs, rn, rt, .. } => {
+                let addr = self.rsp(rn);
+                if size == MemSize::W {
+                    // Two 32-bit registers form one naturally aligned 64-bit word (Rs low, Rs+1 high).
+                    let exp = (self.rx(rs) & 0xFFFF_FFFF) | (self.rx(rs + 1 & 31) & 0xFFFF_FFFF) << 32;
+                    let new = (self.rx(rt) & 0xFFFF_FFFF) | (self.rx(rt + 1 & 31) & 0xFFFF_FFFF) << 32;
+                    let old = unsafe {
+                        loop {
+                            let cur = rd::<u64>(addr);
+                            if cur != exp || cas_raw(addr, 8, exp as u128, new as u128) {
+                                break cur;
+                            }
+                        }
+                    };
+                    self.wx(rs, old & 0xFFFF_FFFF);
+                    self.wx(rs + 1 & 31, old >> 32);
+                } else {
+                    let exp = (self.rx(rs), self.rx(rs + 1 & 31));
+                    let new = (self.rx(rt), self.rx(rt + 1 & 31));
+                    let old = unsafe { cmpxchg16b(addr, exp, new) };
+                    self.wx(rs, old.0);
+                    self.wx(rs + 1 & 31, old.1);
+                }
+            }
+            Insn::Ldapr { size, rt, rn } => {
+                // x86 loads are already acquire-ordered.
+                let addr = self.rsp(rn);
+                let v = unsafe { load_raw(addr, size) } as u64;
+                self.wx(rt, v);
             }
             Insn::Mrs { sysreg, rt } => {
                 let v = self.read_sysreg(sysreg).ok_or_else(|| self.unimpl(word, pc, "mrs"))?;
@@ -775,6 +822,25 @@ fn mask_of(sz: u8) -> u128 {
 fn sext(v: u128, sz: u8) -> i128 {
     let bits = 8 * sz as u32;
     ((v << (128 - bits)) as i128) >> (128 - bits)
+}
+
+/// 16-byte compare-and-swap (`lock cmpxchg16b`): returns the value observed at `addr`
+/// (equal to `expected` iff the swap happened). `addr` must be 16-byte aligned.
+unsafe fn cmpxchg16b(addr: u64, expected: (u64, u64), new: (u64, u64)) -> (u64, u64) {
+    let (mut lo, mut hi) = expected;
+    // rbx is reserved by LLVM: swap the new low half in and out around the instruction.
+    std::arch::asm!(
+        "xchg {nl}, rbx",
+        "lock cmpxchg16b [{p}]",
+        "mov rbx, {nl}",
+        p = in(reg) addr,
+        nl = inout(reg) new.0 => _,
+        in("rcx") new.1,
+        inout("rax") lo,
+        inout("rdx") hi,
+        options(nostack),
+    );
+    (lo, hi)
 }
 
 /// Atomic compare-and-swap of 1/2/4/8 bytes at `addr`.

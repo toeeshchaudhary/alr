@@ -181,3 +181,28 @@ fn cache_maintenance_sequence_does_not_fault() {
         assert!((ctr & 0xF) >= 2 && ((ctr >> 16) & 0xF) >= 2 && ctr != 0, "CTR_EL0 = {ctr:#x}");
     }
 }
+
+#[test]
+fn lse_cas_casp_ldapr() {
+    // x9 = scratch (16-byte aligned); seed memory, then compare-and-swap with random expected/new values,
+    // sometimes with the expected value equal to memory so both outcomes occur.
+    let setup = ["movz x9, #0x60, lsl #16", "ldr x10, [x9]", "ldr x11, [x9, #8]"];
+    let mut cases: Vec<Vec<&str>> = Vec::new();
+    for body in [
+        &["casb w1, w2, [x9]"][..], &["cash w1, w2, [x9]"], &["cas w1, w2, [x9]"], &["cas x1, x2, [x9]"],
+        &["casab w1, w2, [x9]"], &["casalh w1, w2, [x9]"], &["casl x1, x2, [x9]"], &["casal w1, w2, [x9]"],
+        &["mov x1, x10", "cas x1, x2, [x9]"],                 // expected == memory: swap succeeds
+        &["mov w1, w10", "cas w1, w2, [x9]"],
+        &["mov x4, x10", "mov x5, x11", "casp x4, x5, x2, x3, [x9]"],        // success
+        &["casp x4, x5, x2, x3, [x9]"],                                       // (almost surely) failure
+        &["mov w4, w10", "lsr x12, x10, #32", "mov w5, w12", "casp w4, w5, w2, w3, [x9]"],
+        &["caspal x6, x7, x2, x3, [x9]"],
+        &["ldaprb w1, [x9]"], &["add x13, x9, #2", "ldaprh w1, [x13]"], &["add x13, x9, #4", "ldapr w1, [x13]"], &["ldapr x1, [x9]"],
+    ] {
+        let mut v: Vec<&str> = setup.to_vec();
+        v.extend_from_slice(body);
+        cases.push(v);
+    }
+    let refs: Vec<&[&str]> = cases.iter().map(|v| v.as_slice()).collect();
+    check(&refs, 100, 0xca5);
+}
