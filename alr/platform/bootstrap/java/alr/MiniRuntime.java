@@ -1137,6 +1137,13 @@ public class MiniRuntime {
                             if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
                             if (cls != null && hostedActivities.containsKey(cls)) {
                                 Log.i(TAG, "startActivity -> " + cls);
+                                if (cls.contains("Crash") && target.getExtras() != null) {
+                                    // Crash-reporter activities carry the stack trace: surface it.
+                                    for (String k : target.getExtras().keySet()) {
+                                        Object v = target.getExtras().get(k);
+                                        Log.w(TAG, "crash-report extra " + k + " = " + String.valueOf(v));
+                                    }
+                                }
                                 final String clsFinal = cls;
                                 new Thread(() -> {
                                     try {
@@ -1191,7 +1198,17 @@ public class MiniRuntime {
         Object proxy = pc.newInstance(appThread);
         // Before any app code can schedule a frame: run the shim on the main thread, ahead of bind.
         new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(
-                () -> { installChoreographerShim(); installWindowSessionStub(); });
+                () -> {
+                    installChoreographerShim();
+                    installWindowSessionStub();
+                    // Apps (ACRA, Crashlytics, ...) replace the default handler and may swallow the
+                    // trace: log first, then delegate to whatever was there.
+                    final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                    Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                        Log.e(TAG, "uncaught exception in " + t.getName(), e);
+                        if (prev != null) prev.uncaughtException(t, e);
+                    });
+                });
 
         ActivityInfo parsedActivity = null;
         final java.util.List<ProviderInfo> parsedProviders = new java.util.ArrayList<>();
