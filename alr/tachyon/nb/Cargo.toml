@@ -10,5 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 tachyon-bridge = { path = "../bridge" }
 tachyon-core = { path = "../core" }
+tachyon-sys = { path = "../sys" }
 
 [workspace]
