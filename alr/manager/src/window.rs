@@ -1163,9 +1163,18 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let paced = std::env::var("ALR_WINDOW_PACE").as_deref() == Ok("1");
     let mut last_commit = Instant::now();
     let mut frames = 0u32;
+    // ALR_FPS_LOG=1: print the presented frame rate once a second (stderr, "alr-fps: N").
+    let fps_log = std::env::var("ALR_FPS_LOG").as_deref() == Ok("1");
+    let (mut fps_t, mut fps_f) = (Instant::now(), 0u32);
     let mut teardown_error: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
     while Instant::now() < deadline && !state.close_requested {
+        if fps_log && fps_t.elapsed() >= Duration::from_secs(1) {
+            let dt = fps_t.elapsed().as_secs_f32();
+            eprintln!("alr-fps: {:.1}", (frames - fps_f) as f32 / dt);
+            fps_t = Instant::now();
+            fps_f = frames;
+        }
         if let Some(done) = guest_done {
             if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) { break; }
         }

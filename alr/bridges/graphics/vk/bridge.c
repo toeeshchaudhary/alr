@@ -211,7 +211,7 @@ static void *begin(unsigned op,size_t size){
         // Reserve an aligned prefix for the reply header. Receive output calls
         // in one operation without consuming the fd tag following vkMapMemory.
         extern char *getenv(const char*);
-        coalesce=getenv("ALR_VK_COALESCE")!=0;
+        coalesce=getenv("ALR_VK_COALESCE")!=0; // opt-in: set ALR_VK_COALESCE=1 on the guest and host
         batch_io=coalesce || getenv("ALR_VK_BATCH_IO") || getenv("ALR_VK_BATCH_RELEASES");
         guest_profile=getenv("ALR_VK_GUEST_PROFILE")!=0;
         spin_tries=spin_parse();
@@ -506,7 +506,7 @@ void *vk_icdGetInstanceProcAddr(void *instance,const char *name){
 #else
 // Optional, aggregated host timings. The gap between requests includes
 // guest computation and transport time, not just idle CPU time.
-static uint64_t costs[NOPS], calls[NOPS];
+static uint64_t costs[NOPS], calls[NOPS], blocking[NOPS];
 // Separate host wall and thread CPU time. A blocking driver call can also
 // spend time off CPU for reasons unrelated to GPU execution.
 static struct { uint64_t count, wall, cpu, peak; } waits[2];
@@ -532,6 +532,16 @@ static void report(uint64_t elapsed) {
         costs[top]=0;
     }
     fprintf(stderr," reads=%lu replies=%lu bytes=%lu\n",reads,replies,received);
+    // Which calls make the guest wait for an answer? (top 10 by blocking-reply count)
+    fprintf(stderr,"alr-vk-blocking:");
+    for(unsigned k=0;k<10;k++) {
+        size_t top=0;
+        for(size_t i=1;i<NOPS;i++) if(blocking[i]>blocking[top])top=i;
+        if(!top||!blocking[top])break;
+        fprintf(stderr," %s=%lu",entries[top].name,blocking[top]);
+        blocking[top]=0;
+    }
+    fprintf(stderr,"\n");
     for(int i=0;i<2;i++)if(waits[i].count)
         fprintf(stderr,"alr-fence: end_ns=%lu source=%s count=%lu wall_ms=%.3f cpu_ms=%.3f peak_ms=%.3f\n",
             now_ns(),i?"present":"other",waits[i].count,waits[i].wall/1e6,
@@ -540,6 +550,7 @@ static void report(uint64_t elapsed) {
     reads=replies=received=0;
     memset(costs,0,sizeof(costs));
     memset(calls,0,sizeof(calls));
+    memset(blocking,0,sizeof(blocking));
 }
 int main(int argc,char **argv){
     if(argc!=2)return 2;
@@ -601,6 +612,7 @@ int main(int argc,char **argv){
         if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld\n",current,header.result);
         if(!strcmp(current,"vkQueueSubmit")&&!header.result&&++submits%100==1)
             fprintf(stderr,"alr-vk: %u queue submissions\n",submits);
+        blocking[header.command]++;
         reply();
         if(map_fd>=0)send_map_fd();
     }

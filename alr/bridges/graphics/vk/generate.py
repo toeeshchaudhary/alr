@@ -133,11 +133,20 @@ for i,c in enumerate(sorted(core),1):
     # Descriptor updates can affect pending work under update-after-bind.
     coalesce = (ret == 'void' and not deferred and not release and
                 c.startswith('vkDestroy') and c not in ('vkDestroyDevice', 'vkDestroyInstance'))
+    # VkResult calls with no outputs that fail only on device loss / OOM: answer VK_SUCCESS
+    # immediately and stream the packet without a reply (the host logs a failure, and the next
+    # synchronous call or fence wait observes any lost device). Removes ~100 blocking round-trips
+    # per frame in a typical game.
+    assume_ok = ret == 'VkResult' and c in {
+        'vkBeginCommandBuffer', 'vkEndCommandBuffer', 'vkResetCommandBuffer', 'vkResetCommandPool',
+        'vkBindBufferMemory', 'vkBindImageMemory', 'vkBindBufferMemory2', 'vkBindImageMemory2',
+        'vkResetFences'}
     if release: assert ret == 'void'
     if coalesce: assert ret == 'void'
     if deferred: action = 'record()'
     elif release: action = 'release_packet()'
     elif coalesce: action = 'if(coalesce)release_packet();else transact()'
+    elif assume_ok: action = 'if(coalesce){release_packet();if(header.copy_back==NO_REPLY)header.result=0;}else transact()'
     else: action = 'transact()'
     print(f'visit_{c}(a); {action};')
     if c=='vkMapMemory':print('if(!header.result) *ppData=mirror((uint64_t)memory,(uint64_t)*ppData);')
