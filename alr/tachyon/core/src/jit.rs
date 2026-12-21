@@ -11,11 +11,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
-    decode, AddrMode, BitfieldOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
+    decode, AddrMode, Arrangement, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind,
 };
 use tachyon_rt::CodeCache;
-use tachyon_x86emit::{Code, Cond as X, Label, Mem, R16, R32, R64, R8};
+use tachyon_x86emit::{Code, Cond as X, Label, Mem, Xmm, R16, R32, R64, R8};
 
 type BlockFn = unsafe extern "C" fn(*mut Cpu) -> u64;
 
@@ -75,6 +75,7 @@ pub struct Jit {
     /// Direct-mapped (guest pc, host entry past the prologue) pairs for indirect branches.
     ibtc: Box<[[u64; 2]]>,
     lzcnt: bool,
+    sse41: bool,
     /// Blocks translated (for tests/profiling).
     pub translated: usize,
 }
@@ -87,6 +88,7 @@ struct Gen {
     lzcnt: bool,
     /// Address of the indirect-branch lookup table.
     ibtc: u64,
+    sse41: bool,
 }
 
 macro_rules! w2 {
@@ -567,6 +569,7 @@ impl Gen {
                 self.st(RDX, rd);
                 Some(false)
             }
+            Insn::SimdThreeSame { arr, op, rm, rn, rd } => self.simd_three_same(arr, op, rm, rn, rd),
             Insn::LoadStoreImm { fp: true, size, kind, mode, offset, rn, rt } => {
                 if !matches!(kind, MemKind::Load | MemKind::Store) {
                     return None;
@@ -769,6 +772,116 @@ impl Gen {
     }
 
 
+
+    fn vmem(r: u8) -> Mem {
+        cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32)
+    }
+
+    /// NEON integer three-same ops with exact SSE equivalents. None = not handled.
+    fn simd_three_same(&mut self, arr: Arrangement, op: SimdThreeOp, rm: u8, rn: u8, rd: u8) -> Option<bool> {
+        use Arrangement::*;
+        // lane size class: 0=b 1=h 2=s 3=d, and whether only the low 64 bits are live
+        let (lane, wide) = match arr {
+            B8 => (0, false),
+            B16 => (0, true),
+            H4 => (1, false),
+            H8 => (1, true),
+            S2 => (2, false),
+            S4 => (2, true),
+            D1 => (3, false),
+            D2 => (3, true),
+            _ => return None,
+        };
+        let (x0, x1, x2) = (Xmm(0), Xmm(1), Xmm(2));
+        let sse41 = self.sse41;
+        // Decide support before emitting anything.
+        let ok = match op {
+            SimdThreeOp::And | SimdThreeOp::Bic | SimdThreeOp::Orr | SimdThreeOp::Orn | SimdThreeOp::Eor
+            | SimdThreeOp::Bsl => true,
+            SimdThreeOp::Add | SimdThreeOp::Sub | SimdThreeOp::Cmeq | SimdThreeOp::Cmgt | SimdThreeOp::Cmge => {
+                lane < 3 || sse41
+            }
+            SimdThreeOp::Mul => (lane == 1) || (lane == 2 && sse41),
+            SimdThreeOp::Smax | SimdThreeOp::Smin | SimdThreeOp::Umax | SimdThreeOp::Umin => lane < 3 && (sse41 || matches!((op, lane), (SimdThreeOp::Smax | SimdThreeOp::Smin, 1) | (SimdThreeOp::Umax | SimdThreeOp::Umin, 0))),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        self.c.movdqu_rm(x0, Self::vmem(rn));
+        self.c.movdqu_rm(x1, Self::vmem(rm));
+        let mut res = x0;
+        match op {
+            SimdThreeOp::And => self.c.pand_rr(x0, x1),
+            SimdThreeOp::Orr => self.c.por_rr(x0, x1),
+            SimdThreeOp::Eor => self.c.pxor_rr(x0, x1),
+            SimdThreeOp::Bic => {
+                self.c.pandn_rr(x1, x0);
+                res = x1;
+            }
+            SimdThreeOp::Orn => {
+                self.c.pcmpeqd_rr(x2, x2);
+                self.c.pxor_rr(x1, x2);
+                self.c.por_rr(x0, x1);
+            }
+            SimdThreeOp::Bsl => {
+                self.c.movdqu_rm(x2, Self::vmem(rd));
+                self.c.pand_rr(x0, x2);
+                self.c.pandn_rr(x2, x1);
+                self.c.por_rr(x0, x2);
+            }
+            SimdThreeOp::Add => match lane {
+                0 => self.c.paddb_rr(x0, x1),
+                1 => self.c.paddw_rr(x0, x1),
+                2 => self.c.paddd_rr(x0, x1),
+                _ => self.c.paddq_rr(x0, x1),
+            },
+            SimdThreeOp::Sub => match lane {
+                0 => self.c.psubb_rr(x0, x1),
+                1 => self.c.psubw_rr(x0, x1),
+                2 => self.c.psubd_rr(x0, x1),
+                _ => self.c.psubq_rr(x0, x1),
+            },
+            SimdThreeOp::Cmeq => match lane {
+                0 => self.c.pcmpeqb_rr(x0, x1),
+                1 => self.c.pcmpeqw_rr(x0, x1),
+                2 => self.c.pcmpeqd_rr(x0, x1),
+                _ => self.c.pcmpeqq_rr(x0, x1),
+            },
+            SimdThreeOp::Cmgt => match lane {
+                0 => self.c.pcmpgtb_rr(x0, x1),
+                1 => self.c.pcmpgtw_rr(x0, x1),
+                2 => self.c.pcmpgtd_rr(x0, x1),
+                _ => self.c.pcmpgtq_rr(x0, x1),
+            },
+            SimdThreeOp::Cmge => {
+                // rn >= rm  ==  !(rm > rn)
+                match lane {
+                    0 => self.c.pcmpgtb_rr(x1, x0),
+                    1 => self.c.pcmpgtw_rr(x1, x0),
+                    2 => self.c.pcmpgtd_rr(x1, x0),
+                    _ => self.c.pcmpgtq_rr(x1, x0),
+                }
+                self.c.pcmpeqd_rr(x2, x2);
+                self.c.pxor_rr(x1, x2);
+                res = x1;
+            }
+            SimdThreeOp::Mul => {
+                if lane == 1 { self.c.pmullw_rr(x0, x1) } else { self.c.pmulld_rr(x0, x1) }
+            }
+            SimdThreeOp::Smax => match lane { 0 => self.c.pmaxsb_rr(x0, x1), 1 => self.c.pmaxsw_rr(x0, x1), _ => self.c.pmaxsd_rr(x0, x1) },
+            SimdThreeOp::Smin => match lane { 0 => self.c.pminsb_rr(x0, x1), 1 => self.c.pminsw_rr(x0, x1), _ => self.c.pminsd_rr(x0, x1) },
+            SimdThreeOp::Umax => match lane { 0 => self.c.pmaxub_rr(x0, x1), 1 => self.c.pmaxuw_rr(x0, x1), _ => self.c.pmaxud_rr(x0, x1) },
+            SimdThreeOp::Umin => match lane { 0 => self.c.pminub_rr(x0, x1), 1 => self.c.pminuw_rr(x0, x1), _ => self.c.pminud_rr(x0, x1) },
+            _ => unreachable!(),
+        }
+        if !wide {
+            self.c.movq_xmm_xmm(res, res); // zero the upper 64 bits
+        }
+        self.c.movdqu_mr(Self::vmem(rd), res);
+        Some(false)
+    }
+
     /// Move an FP/SIMD register to/from memory at `[RSI + disp]` using GPR temporaries
     /// (RDX, RCX). Narrow loads zero the rest of the 128-bit register.
     fn fp_xfer(&mut self, size: MemSize, load: bool, disp: i32, rt: u8) {
@@ -875,6 +988,7 @@ impl Jit {
             chained: 0,
             ibtc: vec![[1u64, 0u64]; IBTC_SIZE].into_boxed_slice(),
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
+            sse41: std::arch::is_x86_feature_detected!("sse4.2"),
             translated: 0,
         }
     }
@@ -925,7 +1039,7 @@ impl Jit {
         let exit = c.new_label();
         c.push_r64(R64::RBX);
         c.mov_rr(R64::RBX, R64::RDI);
-        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, ibtc: self.ibtc.as_ptr() as u64 };
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, ibtc: self.ibtc.as_ptr() as u64 };
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;
