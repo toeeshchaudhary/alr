@@ -718,6 +718,22 @@ impl Gen {
                 });
                 Some(false)
             }
+            Insn::FpSelect { ftype, cond, rm, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
+                // FCSEL: pure data movement, no FP exceptions. Result is the scalar, upper bits zeroed.
+                if ftype == FpType::D {
+                    self.c.mov_rm(R64(RDX), Self::vlo(rn));
+                    self.c.mov_rm(R64(RCX), Self::vlo(rm));
+                } else {
+                    self.c.mov_rm(R32(RDX), Self::vlo(rn));
+                    self.c.mov_rm(R32(RCX), Self::vlo(rm));
+                }
+                self.cond_bool(cond);
+                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.cmov_rr(X::E, R64(RDX), R64(RCX));
+                self.c.mov_mr(Self::vlo(rd), R64(RDX));
+                self.c.mov_mi(Self::vhi(rd), tachyon_x86emit::Width::Q, 0);
+                Some(false)
+            }
             Insn::SimdScalarPair { ftype, op: SimdScalarPairOp::Faddp, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
                 let d = ftype == FpType::D;
                 self.fp_with_slow(pc, |g, slow| {
