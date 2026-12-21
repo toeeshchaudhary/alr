@@ -57,3 +57,27 @@ fn modified_immediate() {
         52,
     );
 }
+
+#[test]
+fn zip_2d_permutes_and_scalar_addp() {
+    check(
+        &[
+            &["zip1 v1.16b, v2.16b, v3.16b"],
+            &["zip2 v1.16b, v2.16b, v3.16b"],
+            &["zip1 v4.8h, v5.8h, v6.8h"],
+            &["zip2 v4.8h, v5.8h, v6.8h"],
+            &["zip1 v7.4s, v8.4s, v9.4s"],
+            &["zip2 v7.4s, v8.4s, v9.4s"],
+            &["zip1 v10.2d, v11.2d, v12.2d", "zip2 v13.2d, v10.2d, v10.2d"],
+            &["zip1 v2.4s, v2.4s, v3.4s"],
+            &["uzp1 v14.2d, v15.2d, v16.2d"],
+            &["uzp2 v14.2d, v15.2d, v16.2d"],
+            &["trn1 v14.2d, v15.2d, v16.2d"],
+            &["trn2 v14.2d, v15.2d, v16.2d"],
+            &["addp d1, v2.2d"],
+            &["addp d3, v3.2d"],
+        ],
+        8,
+        0x2b3c,
+    );
+}

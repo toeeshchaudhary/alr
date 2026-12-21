@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use tachyon_a64::{
     decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
-    MoveWideOp, RegBranchKind, SelectOp, ShiftKind,
+    MoveWideOp, RegBranchKind, SelectOp, ShiftKind, SimdPermuteOp,
 };
 use tachyon_rt::CodeCache;
 use tachyon_x86emit::{Code, Cond as X, Label, Mem, Xmm, R16, R32, R64, R8};
@@ -966,6 +966,41 @@ impl Gen {
                 self.imm64(RAX, v);
                 self.c.mov_mr(lo, R64(RAX));
                 self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                Some(false)
+            }
+            Insn::SimdPermute { q: true, size, op, rm, rn, rd }
+                if match op {
+                    SimdPermuteOp::Zip1 | SimdPermuteOp::Zip2 => size <= 3,
+                    // For 64-bit lanes uzp/trn are the same as zip.
+                    _ => size == 3,
+                } =>
+            {
+                let hi = matches!(op, SimdPermuteOp::Zip2 | SimdPermuteOp::Uzp2 | SimdPermuteOp::Trn2);
+                let (x0, x1) = (Xmm(0), Xmm(1));
+                self.c.movdqu_rm(x0, Self::vmem(rn));
+                self.c.movdqu_rm(x1, Self::vmem(rm));
+                match (size, hi) {
+                    (0, false) => self.c.punpcklbw_rr(x0, x1),
+                    (0, true) => self.c.punpckhbw_rr(x0, x1),
+                    (1, false) => self.c.punpcklwd_rr(x0, x1),
+                    (1, true) => self.c.punpckhwd_rr(x0, x1),
+                    (2, false) => self.c.punpckldq_rr(x0, x1),
+                    (2, true) => self.c.punpckhdq_rr(x0, x1),
+                    (_, false) => self.c.punpcklqdq_rr(x0, x1),
+                    (_, true) => self.c.punpckhqdq_rr(x0, x1),
+                }
+                self.c.movdqu_mr(Self::vmem(rd), x0);
+                Some(false)
+            }
+            Insn::SimdScalarAddp { rn, rd } => {
+                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32);
+                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32 + 8);
+                let dlo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                let dhi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                self.c.mov_rm(R64(RAX), lo);
+                self.c.add_rm(R64(RAX), hi);
+                self.c.mov_mr(dlo, R64(RAX));
+                self.c.mov_mi(dhi, tachyon_x86emit::Width::Q, 0);
                 Some(false)
             }
             Insn::SimdModifiedImm { q, op, cmode, o2, imm8, rd } => {
