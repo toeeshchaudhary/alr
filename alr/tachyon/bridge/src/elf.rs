@@ -945,6 +945,9 @@ impl<'a> RelocLayout<'a> {
             } else {
                 Resolved::Addr(exp.addr)
             }
+        } else if let Some(addr) = crate::symbol_override(&sym.name) {
+            // Translator-provided replacement (callback wrappers, ABI-layout adapters).
+            Resolved::Addr(addr)
         } else if self.host_fallback && sym.typ != STT_TLS {
             let host = sys::host_dlsym(&sym.name);
             if host != 0 {

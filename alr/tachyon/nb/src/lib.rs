@@ -17,6 +17,10 @@ fn trace(msg: &str) {
     }
 }
 
+mod overrides;
+mod overrides_abi;
+mod overrides_cb;
+
 struct Interp;
 
 impl Interp {
@@ -62,6 +66,7 @@ impl Executor for Interp {
 
 extern "C" fn install() {
     bridge::set_executor(Interp);
+    bridge::set_symbol_override(overrides::lookup);
     trace("installed interpreter executor");
 }
 

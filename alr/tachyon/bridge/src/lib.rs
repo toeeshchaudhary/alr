@@ -92,6 +92,20 @@ fn current_executor() -> Arc<dyn Executor> {
     e
 }
 
+static SYMBOL_OVERRIDE: std::sync::RwLock<Option<fn(&str) -> Option<u64>>> = std::sync::RwLock::new(None);
+
+/// Install a resolver consulted for imports a guest library could not satisfy from other guest
+/// libraries, BEFORE the host `dlsym` fallback. Return the host address of a replacement
+/// (an `extern "C"` function using the SysV ABI) or None to fall through to the host symbol.
+pub fn set_symbol_override(f: fn(&str) -> Option<u64>) {
+    *SYMBOL_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+pub(crate) fn symbol_override(name: &str) -> Option<u64> {
+    let f = (*SYMBOL_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()))?;
+    f(name)
+}
+
 /// Install a custom loader. Existing loaded libraries are untouched.
 pub fn set_loader<L: Loader + 'static>(loader: L) {
     set_loader_arc(Arc::new(loader));
