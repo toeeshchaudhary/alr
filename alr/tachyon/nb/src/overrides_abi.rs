@@ -171,6 +171,31 @@ pub unsafe extern "C" fn abi_syscall(nr: i64, a0: u64, a1: u64, a2: u64, a3: u64
     finish_i64(r)
 }
 
+/// ARM64 hwcap bits for the features Tachyon implements and verifies against qemu: FP, ASIMD, AES,
+/// PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE), ASIMDRDM, ASIMDDP. Deliberately absent: FPHP/ASIMDHP,
+/// SHA3/SHA512/SM3/SM4, SVE*, BF16, I8MM, CPUID (mrs ID-register emulation), EVTSTRM.
+pub const TACHYON_AARCH64_HWCAP: u64 =
+    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 20);
+
+/// `getauxval`: the host's AT_HWCAP/AT_HWCAP2/AT_PLATFORM describe an x86-64 CPU, and ARM64 libraries
+/// (libyuv, BoringSSL, zstd, ffmpeg, Rust's std_detect, ...) would read those bits as ARM features and
+/// pick code Tachyon does not run. Report the ARM64 view; everything else (page size, random, ...) is
+/// the host's.
+pub unsafe extern "C" fn abi_getauxval(kind: u64) -> u64 {
+    const AT_PLATFORM: u64 = 15;
+    const AT_HWCAP: u64 = 16;
+    const AT_HWCAP2: u64 = 26;
+    extern "C" {
+        fn getauxval(kind: u64) -> u64;
+    }
+    match kind {
+        AT_HWCAP => TACHYON_AARCH64_HWCAP,
+        AT_HWCAP2 => 0,
+        AT_PLATFORM => b"aarch64\0".as_ptr() as u64,
+        _ => getauxval(kind),
+    }
+}
+
 pub unsafe extern "C" fn abi_errno() -> *mut i32 {
     errno_ptr()
 }
@@ -1325,6 +1350,7 @@ macro_rules! sym {
 pub fn lookup(name: &str) -> Option<u64> {
     let f: u64 = match name {
         "syscall" => sym!(abi_syscall),
+        "getauxval" => sym!(abi_getauxval),
         "__errno" => sym!(abi_errno),
         "__errno_location" => sym!(abi_errno_location),
         "stat" | "stat64" | "__stat" | "__stat64" => sym!(abi_stat),
@@ -1431,6 +1457,21 @@ mod tests {
 
     fn get_errno() -> i32 {
         unsafe { *__errno_location() }
+    }
+
+    #[test]
+    fn getauxval_reports_aarch64_features_and_forwards_the_rest() {
+        unsafe {
+            assert_eq!(abi_getauxval(16), TACHYON_AARCH64_HWCAP);
+            assert_eq!(abi_getauxval(26), 0);
+            let platform = std::ffi::CStr::from_ptr(abi_getauxval(15) as *const std::ffi::c_char);
+            assert_eq!(platform.to_str().unwrap(), "aarch64");
+            assert_eq!(abi_getauxval(6), 4096); // AT_PAGESZ is the host's
+        }
+        // No SVE (bit 22), no SHA3/SHA512 (bits 17/21), no FPHP/ASIMDHP (9/10): never claim what is not run.
+        for bit in [9u32, 10, 17, 21, 22, 23] {
+            assert_eq!(TACHYON_AARCH64_HWCAP >> bit & 1, 0, "hwcap bit {bit}");
+        }
     }
 
     #[test]

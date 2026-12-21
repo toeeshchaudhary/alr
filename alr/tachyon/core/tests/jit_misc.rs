@@ -134,3 +134,22 @@ fn vector_fp_arith() {
         0x5e11,
     );
 }
+
+#[test]
+fn crc32_family() {
+    check(
+        &[
+            &["crc32b w1, w2, w3"],
+            &["crc32h w1, w2, w3"],
+            &["crc32w w1, w2, w3"],
+            &["crc32x w1, w2, x3"],
+            &["crc32cb w4, w5, w6"],
+            &["crc32ch w4, w5, w6"],
+            &["crc32cw w4, w5, w6"],
+            &["crc32cx w4, w5, x6"],
+            &["crc32x w0, w0, x0", "crc32cx w1, w0, x1"],
+        ],
+        200,
+        0xc2c3,
+    );
+}

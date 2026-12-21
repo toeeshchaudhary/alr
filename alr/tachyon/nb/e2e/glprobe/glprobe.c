@@ -16,7 +16,10 @@ typedef struct JavaVM_ JavaVM;
 extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 #define LOG(...) __android_log_print(4, "GLPROBE", __VA_ARGS__)
 
+extern unsigned long getauxval(unsigned long);
+
 static void run(void) {
+    LOG("AT_HWCAP=0x%lx AT_HWCAP2=0x%lx", getauxval(16), getauxval(26));
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     LOG("eglGetDisplay = %p", dpy);
     EGLint maj = 0, min = 0;

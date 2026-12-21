@@ -366,7 +366,28 @@ impl Cpu {
                     Dp2Op::Lsrv => shift_val(a, ShiftKind::Lsr, (b % size as u64) as u32, sf),
                     Dp2Op::Asrv => shift_val(a, ShiftKind::Asr, (b % size as u64) as u32, sf),
                     Dp2Op::Rorv => shift_val(a, ShiftKind::Ror, (b % size as u64) as u32, sf),
-                    other => return Err(self.unimpl(word, pc, &format!("{other:?}"))),
+                    // CRC32/CRC32C: accumulator is Wn, data is the low 1/2/4/8 bytes of Rm. No pre/post inversion.
+                    Dp2Op::Crc32b | Dp2Op::Crc32h | Dp2Op::Crc32w | Dp2Op::Crc32x
+                    | Dp2Op::Crc32cb | Dp2Op::Crc32ch | Dp2Op::Crc32cw | Dp2Op::Crc32cx => {
+                        let (nbytes, poly) = match op {
+                            Dp2Op::Crc32b => (1, 0xEDB8_8320u32),
+                            Dp2Op::Crc32h => (2, 0xEDB8_8320),
+                            Dp2Op::Crc32w => (4, 0xEDB8_8320),
+                            Dp2Op::Crc32x => (8, 0xEDB8_8320),
+                            Dp2Op::Crc32cb => (1, 0x82F6_3B78),
+                            Dp2Op::Crc32ch => (2, 0x82F6_3B78),
+                            Dp2Op::Crc32cw => (4, 0x82F6_3B78),
+                            _ => (8, 0x82F6_3B78),
+                        };
+                        let mut c = a as u32;
+                        for i in 0..nbytes {
+                            c ^= ((b >> (8 * i)) & 0xFF) as u32;
+                            for _ in 0..8 {
+                                c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
+                            }
+                        }
+                        c as u64
+                    }
                 };
                 self.wx(rd, res & dmask(sf));
             }
