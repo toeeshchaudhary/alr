@@ -109,6 +109,17 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     }
     write(&stage.0.join("actions.tsv"), actions.as_bytes())?;
     fs::create_dir(stage.0.join("data")).map_err(|e| e.to_string())?;
+    // microG ships with device check-in and the GCM connection switched off until its setup flow
+    // enables them; without them every GCM/FCM registration fails with "Checkin disabled" and apps
+    // that block startup on push/instance-id registration never finish. Enable what the setup flow would.
+    let prefs = stage.0.join("data/shared_prefs");
+    fs::create_dir(&prefs).map_err(|e| e.to_string())?;
+    write(
+        &prefs.join("com.google.android.gms_preferences.xml"),
+        b"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    \
+<boolean name=\"checkin_enable_service\" value=\"true\" />\n    \
+<boolean name=\"gcm_enable_mcs_service\" value=\"true\" />\n</map>\n",
+    )?;
     Ok(stage)
 }
 

@@ -117,6 +117,8 @@ struct State {
     keys_received: u32,
     last_key: Option<u32>,
     pending_size: Option<(i32, i32)>,
+    /// The compositor's default size for a new floating window; re-sent configures with it are ignored.
+    default_size: Option<(i32, i32)>,
     shm_formats: Vec<u32>,
     presentation: Option<WpPresentation>,
     timing: PresentationTiming,
@@ -603,7 +605,7 @@ impl Dispatch<XdgToplevel, ()> for State {
                 height,
                 ..
             } => {
-                if width > 0 && height > 0 {
+                if width > 0 && height > 0 && state.default_size != Some((width, height)) {
                     state.pending_size = Some((width, height));
                 }
             }
@@ -1088,6 +1090,10 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     event_queue
         .roundtrip(&mut state)
         .map_err(|e| format!("initial roundtrip: {e}"))?;
+
+    // A floating window's first configure carries the compositor's default size (e.g. 1600x900),
+    // which would override the phone-shaped size below. Later configures (user resizes, tiling) apply.
+    state.default_size = state.pending_size.take();
 
     // Initial on-screen size: the frame's aspect ratio, shrunk to fit a laptop screen
     // (a 720x1600 phone frame opens ~405x900). ALR_WINDOW_MAX_HEIGHT overrides the 900 px cap.
