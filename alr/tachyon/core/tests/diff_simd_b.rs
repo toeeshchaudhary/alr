@@ -39,17 +39,7 @@ pub fn check_asm_prep(
     bad
 }
 
-/// Put general register `r` (31 = SP) at `off` inside the scratch page, 16-byte aligned.
-fn put_base(st: &mut State, r: u8, off: u64) {
-    assert!(off < 0x1000, "offset outside scratch page");
-    let addr = SCRATCH_BASE + (off & !0xF);
-    if r == 31 {
-        st.sp = addr;
-    } else if r < 31 {
-        st.x[r as usize] = addr;
-    }
-}
-
+#[ignore]
 #[test]
 fn probe_qemu() {
     let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,14 +125,15 @@ pub fn check_words_prep(
 fn no_prep(_st: &mut State, _rng: &mut Rng) {}
 
 fn mem_prep(st: &mut State, rng: &mut Rng) {
-    // Base registers x20..x24 and SP point inside the scratch page, with room
-    // for the largest transfer (LD4 {v0..v3}.16B = 64 bytes).
-    let off = |rng: &mut Rng| (0x80u64 + (rng.below(0xC00) & !0xFu32) as u64);
+    // Base registers x20..x22 point inside the scratch page, with room for the
+    // largest transfer (LD4 {v0..v3}.16B = 64 bytes). Offsets are deliberately
+    // unaligned. x23/x24 are arbitrary 64-bit post-index register offsets.
+    let off = |rng: &mut Rng| 0x80u64 + rng.below(0xC80) as u64;
     st.x[20] = SCRATCH_BASE + off(rng);
     st.x[21] = SCRATCH_BASE + off(rng);
     st.x[22] = SCRATCH_BASE + off(rng);
-    st.x[23] = (rng.below(64) as u64).wrapping_mul(8); // post-index Rm offset
-    st.x[24] = (rng.below(64) as u64).wrapping_mul(16);
+    st.x[23] = rng.next_u64();
+    st.x[24] = rng.next_u64();
 }
 
 #[test]
@@ -194,6 +185,9 @@ fn simd_table_matches_qemu() {
         "tbx v0.16b, {v1.16b, v2.16b}, v3.16b",
         "tbx v0.16b, {v1.16b, v2.16b, v3.16b, v4.16b}, v5.16b",
         "tbx v0.8b, {v1.16b, v2.16b}, v3.8b",
+        "tbl v2.16b, {v30.16b, v31.16b, v0.16b}, v1.16b",
+        "tbl v2.8b, {v29.16b, v30.16b, v31.16b, v0.16b}, v1.8b",
+        "tbx v2.16b, {v31.16b, v0.16b, v1.16b, v2.16b}, v3.16b",
     ];
     let bad = check_asm_prep(&asm, 16, 0xb3, &no_prep);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -323,7 +317,7 @@ fn sha1_sha256_matches_qemu() {
         "sha256h q0, q1, v2.4s", "sha256h2 q0, q1, v2.4s",
         "sha256su0 v0.4s, v1.4s", "sha256su1 v0.4s, v1.4s, v2.4s",
     ];
-    let bad = check_asm_prep(&asm, 16, 0xb8, &no_prep);
+    let bad = check_asm_prep(&asm, 32, 0xb8, &no_prep);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -366,6 +360,16 @@ fn simd_ldst_multiple_matches_qemu() {
         "ld4 {v0.4h, v1.4h, v2.4h, v3.4h}, [x20], x21",
         "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x20], #64",
         "st4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x20]",
+        // register post-index offsets (arbitrary 64-bit values)
+        "ld1 {v0.16b}, [x20], x23", "ld2 {v0.16b, v1.16b}, [x20], x24",
+        "st1 {v0.4s, v1.4s}, [x20], x23", "st4 {v0.8h, v1.8h, v2.8h, v3.8h}, [x20], x24",
+        // base register x22
+        "ld2 {v0.4s, v1.4s}, [x22], #32", "st3 {v0.16b, v1.16b, v2.16b}, [x22]",
+        // wrapped vector register lists
+        "ld1 {v31.16b, v0.16b}, [x20]", "ld1 {v30.16b, v31.16b, v0.16b}, [x20], #48",
+        "ld4 {v29.16b, v30.16b, v31.16b, v0.16b}, [x20], #64",
+        "ld2 {v31.8h, v0.8h}, [x20], #32", "st3 {v31.4s, v0.4s, v1.4s}, [x20], #48",
+        "st1 {v31.2d, v0.2d}, [x20], x23",
     ];
     let bad = check_asm_prep(&asm, 8, 0xb9, &mem_prep);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -406,6 +410,14 @@ fn simd_ldst_single_matches_qemu() {
         "ld4r {v0.16b, v1.16b, v2.16b, v3.16b}, [x20]",
         "ld4r {v0.2d, v1.2d, v2.2d, v3.2d}, [x20], #32",
         "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x20], x21",
+        // wrapped register lists and register post-index offsets
+        "ld1 {v31.b}[3], [x20]", "ld1 {v31.h}[7], [x20]", "ld1 {v31.s}[3], [x20]",
+        "ld2 {v31.s, v0.s}[2], [x20], #8", "st3 {v31.b, v0.b, v1.b}[15], [x20]",
+        "st4 {v30.d, v31.d, v0.d, v1.d}[1], [x20], #32",
+        "ld1r {v31.16b}, [x20]", "ld2r {v31.8h, v0.8h}, [x20], #4",
+        "ld4r {v29.16b, v30.16b, v31.16b, v0.16b}, [x20]",
+        "ld1 {v0.16b}, [x20], x23", "st1 {v0.s}[1], [x20], x24",
+        "ld2 {v0.16b, v1.16b}, [x20], x23",
     ];
     let bad = check_asm_prep(&asm, 8, 0xba, &mem_prep);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -417,6 +429,7 @@ fn qemu_max() -> QemuBackend {
     QemuBackend::from_runner(r)
 }
 
+#[ignore]
 #[test]
 fn probe_max() {
     let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,6 +454,7 @@ fn probe_max() {
     }
 }
 
+#[ignore]
 #[test]
 fn probe_crypto_basis() {
     let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +493,7 @@ fn probe_crypto_basis() {
     }
 }
 
+#[ignore]
 #[test]
 fn probe_crypto_rand() {
     let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,6 +522,7 @@ fn probe_crypto_rand() {
     }
 }
 
+#[ignore]
 #[test]
 fn probe_h_dep() {
     let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -534,4 +550,399 @@ fn probe_h_dep() {
         println!("var{i}: h diff={:016x} {:016x} h2 diff={:016x} {:016x}",
             o.0 ^ b.0, o.1 ^ b.1, o2.0 ^ b2.0, o2.1 ^ b2.1);
     }
+}
+
+#[ignore]
+#[test]
+fn probe_sm_basis() {
+    let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let qemu = qemu_max();
+    let lines = [
+        "sm3partw1 v0.4s, v1.4s, v2.4s",
+        "sm3partw2 v0.4s, v1.4s, v2.4s",
+        "sm4e v0.4s, v1.4s",
+        "sm4ekey v0.4s, v1.4s, v2.4s",
+    ];
+    let words: Vec<Vec<u32>> = lines.iter().map(|l| common::assemble(&[l])).collect();
+    let x = 0x01234567u32;
+    let mut cases: Vec<(String, [u32; 12])> = Vec::new();
+    // inputs: v0 = [d0..d3], v1 = [n0..n3], v2 = [m0..m3]
+    cases.push(("zero".into(), [0; 12]));
+    for i in 0..12 {
+        let mut c = [0u32; 12];
+        c[i] = 1;
+        let name = if i < 4 { format!("d{i}") } else if i < 8 { format!("n{}", i - 4) } else { format!("m{}", i - 8) };
+        cases.push((format!("{name}=1"), c));
+    }
+    for i in 0..12 {
+        let mut c = [0u32; 12];
+        c[i] = x;
+        let name = if i < 4 { format!("d{i}") } else if i < 8 { format!("n{}", i - 4) } else { format!("m{}", i - 8) };
+        cases.push((format!("{name}=X"), c));
+    }
+    for (li, line) in lines.iter().enumerate() {
+        println!("### {line}");
+        for (name, c) in &cases {
+            let mut st = State::default();
+            st.sp = tachyon_difftest::elf::DEFAULT_SP;
+            let mut v = [0u128; 3];
+            for (r, vv) in v.iter_mut().enumerate() {
+                let base = r * 4;
+                *vv = (c[base] as u128)
+                    | ((c[base + 1] as u128) << 32)
+                    | ((c[base + 2] as u128) << 64)
+                    | ((c[base + 3] as u128) << 96);
+            }
+            st.v[0] = v[0];
+            st.v[1] = v[1];
+            st.v[2] = v[2];
+            let out = qemu.run(&st, &words[li]);
+            let o = out.v[0];
+            println!("  {name}: {:08x} {:08x} {:08x} {:08x}",
+                o as u32, (o >> 32) as u32, (o >> 64) as u32, (o >> 96) as u32);
+        }
+    }
+}
+
+/// Like `check_asm_prep`, using `-cpu max` so ARMv8.2 crypto (SHA512/SHA3/SM3/SM4) is available.
+pub fn check_asm_max(asm: &[&str], cases: usize, seed: u64) -> Vec<String> {
+    let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let words = common::assemble(asm);
+    let qemu = qemu_max();
+    let interp = common::InterpBackend::shared();
+    let mut rng = Rng::new(seed);
+    let mut bad = Vec::new();
+    for (line, w) in asm.iter().zip(&words) {
+        for c in 0..cases {
+            let st = random_state(&mut rng);
+            let want = qemu.run(&st, &[*w]);
+            let got = interp.run(&st, &[*w]);
+            let d = compare_states(&want, &got);
+            if !d.is_empty() {
+                bad.push(format!("`{line}` ({w:08x}) case {c}:\n    {}", d.join("\n    ")));
+                break;
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn simd_crypto_v82_matches_qemu() {
+    let mut asm: Vec<String> = vec![
+        "eor3 v0.16b, v1.16b, v2.16b, v3.16b".into(),
+        "eor3 v5.16b, v6.16b, v7.16b, v8.16b".into(),
+        "bcax v0.16b, v1.16b, v2.16b, v3.16b".into(),
+        "bcax v5.16b, v6.16b, v7.16b, v8.16b".into(),
+        "rax1 v0.2d, v1.2d, v2.2d".into(),
+        "rax1 v18.2d, v19.2d, v20.2d".into(),
+        "sha512h q0, q1, v2.2d".into(),
+        "sha512h q5, q6, v7.2d".into(),
+        "sha512h2 q0, q1, v2.2d".into(),
+        "sha512h2 q5, q6, v7.2d".into(),
+        "sha512su0 v0.2d, v1.2d".into(),
+        "sha512su0 v10.2d, v11.2d".into(),
+        "sha512su1 v0.2d, v1.2d, v2.2d".into(),
+        "sha512su1 v10.2d, v11.2d, v12.2d".into(),
+        "sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s".into(),
+        "sm3ss1 v10.4s, v11.4s, v12.4s, v13.4s".into(),
+        "sm3partw1 v0.4s, v1.4s, v2.4s".into(),
+        "sm3partw2 v0.4s, v1.4s, v2.4s".into(),
+        "sm3partw1 v10.4s, v11.4s, v12.4s".into(),
+        "sm3partw2 v10.4s, v11.4s, v12.4s".into(),
+        "sm4e v0.4s, v1.4s".into(),
+        "sm4e v10.4s, v11.4s".into(),
+        "sm4ekey v0.4s, v1.4s, v2.4s".into(),
+        "sm4ekey v10.4s, v11.4s, v12.4s".into(),
+    ];
+    for idx in 0..4u32 {
+        asm.push(format!("sm3tt1a v0.4s, v1.4s, v2.s[{idx}]"));
+        asm.push(format!("sm3tt1b v0.4s, v1.4s, v2.s[{idx}]"));
+        asm.push(format!("sm3tt2a v0.4s, v1.4s, v2.s[{idx}]"));
+        asm.push(format!("sm3tt2b v0.4s, v1.4s, v2.s[{idx}]"));
+    }
+    for imm in [0u32, 1, 7, 15, 31, 32, 33, 63] {
+        asm.push(format!("xar v0.2d, v1.2d, v2.2d, #{imm}"));
+    }
+    let refs: Vec<&str> = asm.iter().map(|s| s.as_str()).collect();
+    let bad = check_asm_max(&refs, 16, 0xc1);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+fn scratch_all_prep(st: &mut State, rng: &mut Rng) {
+    for i in 0..31 {
+        let off = 0x40u64 + rng.below(0xE80) as u64;
+        st.x[i] = SCRATCH_BASE + off;
+    }
+}
+
+fn gen_ldst_multiple_word(rng: &mut Rng) -> (String, u32) {
+    loop {
+        let (opcode, structures) = match rng.below(7) {
+            0 => (0b0000u32, 4u32),
+            1 => (0b0100, 3),
+            2 => (0b1000, 2),
+            3 => (0b0010, 1),
+            4 => (0b0110, 1),
+            5 => (0b1010, 1),
+            _ => (0b0111, 1),
+        };
+        let q = rng.below(2);
+        let size = rng.below(4);
+        if size == 3 && q == 0 && structures != 1 {
+            continue;
+        }
+        let post = rng.below(2);
+        let load = rng.below(2);
+        let rn = rng.below(31);
+        let rt = rng.below(32);
+        let rm = if post == 1 {
+            if rng.below(2) == 0 {
+                31
+            } else {
+                rng.below(31)
+            }
+        } else {
+            0
+        };
+        let w = (q << 30)
+            | (0b001100u32 << 24)
+            | (post << 23)
+            | (load << 22)
+            | (rm << 16)
+            | (opcode << 12)
+            | (size << 10)
+            | (rn << 5)
+            | rt;
+        return (
+            format!("ldstmulti q={q} load={load} post={post} rm={rm} op={opcode:04b} size={size} rn={rn} rt={rt}"),
+            w,
+        );
+    }
+}
+
+fn gen_ldst_single_word(rng: &mut Rng) -> (String, u32) {
+    let post = rng.below(2);
+    let rn = rng.below(31);
+    let rt = rng.below(32);
+    let rm = if post == 1 {
+        if rng.below(2) == 0 {
+            31
+        } else {
+            rng.below(31)
+        }
+    } else {
+        0
+    };
+    let nregs = rng.below(4) + 1;
+    let lowbit = ((nregs - 1) >> 1) & 1;
+    let r = (nregs - 1) & 1;
+    let replicate = rng.below(4) == 0;
+    let (q, load, opc, s, sz2, desc) = if replicate {
+        let elem = rng.below(4);
+        let q = rng.below(2);
+        (q, 1u32, 6 | lowbit, 0u32, elem, format!("repl elem={elem} q={q} nregs={nregs}"))
+    } else {
+        let load = rng.below(2);
+        let elem = rng.below(4);
+        match elem {
+            0 => {
+                let index = rng.below(16);
+                let q = (index >> 3) & 1;
+                let s = (index >> 2) & 1;
+                let sz2 = index & 3;
+                (q, load, lowbit, s, sz2, format!("B index={index} load={load} nregs={nregs}"))
+            }
+            1 => {
+                let index = rng.below(8);
+                let q = (index >> 2) & 1;
+                let s = (index >> 1) & 1;
+                let sz2 = (index & 1) << 1;
+                (q, load, 2 | lowbit, s, sz2, format!("H index={index} load={load} nregs={nregs}"))
+            }
+            2 => {
+                let index = rng.below(4);
+                let q = (index >> 1) & 1;
+                let s = index & 1;
+                (q, load, 4 | lowbit, s, 0, format!("S index={index} load={load} nregs={nregs}"))
+            }
+            _ => {
+                let index = rng.below(2);
+                (index, load, 4 | lowbit, 0, 1, format!("D index={index} load={load} nregs={nregs}"))
+            }
+        }
+    };
+    let w = (q << 30)
+        | (0b001101u32 << 24)
+        | (post << 23)
+        | (load << 22)
+        | (r << 21)
+        | (rm << 16)
+        | (opc << 13)
+        | (s << 12)
+        | (sz2 << 10)
+        | (rn << 5)
+        | rt;
+    (format!("ldstsingle {desc} post={post} rm={rm} rn={rn} rt={rt}"), w)
+}
+
+#[test]
+fn simd_ldst_raw_random_matches_qemu() {
+    let mut rng = Rng::new(0x1d57);
+    let mut words: Vec<(String, u32)> = Vec::new();
+    for _ in 0..140 {
+        words.push(gen_ldst_multiple_word(&mut rng));
+    }
+    for _ in 0..140 {
+        words.push(gen_ldst_single_word(&mut rng));
+    }
+    let bad = check_words_prep(&words, 3, 0xd1, &scratch_all_prep);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Run instruction sequences with SP pointing into the scratch page. The qemu
+/// harness itself pushes x0/x1 at [SP-16, SP) after executing the words, so
+/// that 16-byte window is masked out before comparing; store values are checked
+/// via a following load when the store overlaps the window.
+fn check_sp_sequences(seqs: &[Vec<&str>], cases: usize, seed: u64) -> Vec<String> {
+    let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let qemu = QemuBackend::new().expect("qemu-aarch64 not found");
+    let interp = common::InterpBackend::shared();
+    let mut rng = Rng::new(seed);
+    let mut bad = Vec::new();
+    for seq in seqs {
+        let words = common::assemble(seq);
+        for c in 0..cases {
+            let mut st = random_state(&mut rng);
+            st.sp = SCRATCH_BASE + 0x400;
+            st.x[20] = SCRATCH_BASE + 0x400; // old SP for load-back checks
+            st.x[21] = 48; // small register post-index offset
+            let mut want = qemu.run(&st, &words);
+            let mut got = interp.run(&st, &words);
+            let sp = want.sp;
+            for a in sp.wrapping_sub(16)..sp {
+                if a >= SCRATCH_BASE && a < SCRATCH_BASE + 4096 {
+                    let o = (a - SCRATCH_BASE) as usize;
+                    want.mem[o] = 0;
+                    got.mem[o] = 0;
+                }
+            }
+            let d = compare_states(&want, &got);
+            if !d.is_empty() {
+                bad.push(format!("`{}` case {c}:\n    {}", seq.join(" ; "), d.join("\n    ")));
+                break;
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn simd_ldst_sp_base_matches_qemu() {
+    let seqs: Vec<Vec<&str>> = vec![
+        vec!["ld1 {v0.16b}, [sp]"],
+        vec!["st1 {v0.16b}, [sp]"],
+        vec!["ld1 {v0.16b}, [sp], #16"],
+        vec!["ld1 {v0.4s, v1.4s}, [sp], #32"],
+        vec!["st1 {v0.16b}, [sp], #16", "ld1 {v1.16b}, [x20]"],
+        vec!["st2 {v0.16b, v1.16b}, [sp], #32", "ld2 {v2.16b, v3.16b}, [x20]"],
+        vec![
+            "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [sp], #64",
+            "ld4 {v4.16b, v5.16b, v6.16b, v7.16b}, [x20]",
+        ],
+        vec!["ld1 {v0.s}[1], [sp], #4"],
+        vec!["st1 {v0.s}[1], [sp]", "ld1 {v1.s}[0], [x20]"],
+        vec!["ld1r {v0.16b}, [sp], #1"],
+        vec!["ld2r {v0.16b, v1.16b}, [sp], #2"],
+        vec!["ld1 {v0.16b}, [sp], x21"],
+        vec!["st1 {v0.16b}, [sp], x21", "ld1 {v1.16b}, [x20]"],
+        vec!["ld2 {v31.16b, v0.16b}, [sp], #32", "ld1 {v1.16b}, [x20]"],
+    ];
+    let bad = check_sp_sequences(&seqs, 8, 0xd2);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+
+#[test]
+fn difftest_neon_generator_subset_matches_qemu() {
+    use tachyon_a64::{decode, Insn, SimdCopyOp};
+    use tachyon_difftest::gen::Category;
+    let mut rng = Rng::new(0xfeed_beef);
+    let mut dummy = State::default();
+    let mut words: Vec<(String, u32)> = Vec::new();
+    while words.len() < 160 {
+        let w = tachyon_difftest::gen::gen_one(&mut rng, Category::Neon, &mut dummy);
+        let hit = matches!(
+            decode(w),
+            Insn::SimdModifiedImm { .. }
+                | Insn::SimdCopy { op: SimdCopyOp::DupGeneral, .. }
+                | Insn::SimdExt { .. }
+                | Insn::SimdPermute { .. }
+        );
+        if hit {
+            words.push((format!("gen_neon {w:08x}"), w));
+        }
+    }
+    let bad = check_words_prep(&words, 4, 0xe1, &no_prep);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+
+/// Exercise every AES S-box / inverse-S-box byte exactly once via AESE/AESD with a zero key.
+#[test]
+fn aes_sbox_full_coverage_matches_qemu() {
+    let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let words_aese = common::assemble(&["aese v0.16b, v1.16b"]);
+    let words_aesd = common::assemble(&["aesd v0.16b, v1.16b"]);
+    let qemu = QemuBackend::new().expect("qemu-aarch64 not found");
+    let interp = common::InterpBackend::shared();
+    let mut rng = Rng::new(0xa5a5);
+    let mut bad = Vec::new();
+    for chunk in 0..16u32 {
+        let mut st = random_state(&mut rng);
+        st.v[1] = 0; // zero key
+        let mut v = 0u128;
+        for i in 0..16u32 {
+            let byte = (chunk * 16 + i) as u8;
+            v |= (byte as u128) << (8 * i);
+        }
+        st.v[0] = v;
+        for (name, ws) in [("aese", &words_aese), ("aesd", &words_aesd)] {
+            let want = qemu.run(&st, ws);
+            let got = interp.run(&st, ws);
+            let d = compare_states(&want, &got);
+            if !d.is_empty() {
+                bad.push(format!("{name} chunk {chunk}:\n    {}", d.join("\n    ")));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Exercise every SM4 S-box byte exactly once via SM4EKEY round 0 with a zero key state.
+#[test]
+fn sm4_sbox_full_coverage_matches_qemu() {
+    let _g = common::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let words = common::assemble(&["sm4ekey v0.4s, v1.4s, v2.4s"]);
+    let qemu = qemu_max();
+    let interp = common::InterpBackend::shared();
+    let mut rng = Rng::new(0x5b5b);
+    let mut bad = Vec::new();
+    for chunk in 0..64u32 {
+        let mut st = random_state(&mut rng);
+        st.v[1] = 0;
+        let mut w = 0u32;
+        for i in 0..4u32 {
+            let byte = (chunk * 4 + i) as u8;
+            w |= (byte as u32) << (8 * i);
+        }
+        st.v[2] = w as u128;
+        let want = qemu.run(&st, &words);
+        let got = interp.run(&st, &words);
+        let d = compare_states(&want, &got);
+        if !d.is_empty() {
+            bad.push(format!("sm4ekey chunk {chunk}:\n    {}", d.join("\n    ")));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

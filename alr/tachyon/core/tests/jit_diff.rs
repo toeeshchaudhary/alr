@@ -6,6 +6,10 @@ use tachyon_difftest::gen::{gen_stream, random_state, Category};
 use tachyon_difftest::rng::Rng;
 
 fn run_category(cat: Category, streams: usize, len: usize, seed: u64) {
+    // FUZZ_SCALE=20 multiplies the stream count; FUZZ_SEED shifts the seed for fresh coverage.
+    let scale: usize = std::env::var("FUZZ_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let seed = seed + std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1000;
+    let streams = streams * scale;
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     InterpBackend::shared();
     let qemu = QemuBackend::new().expect("qemu-aarch64 not found");
@@ -35,3 +39,6 @@ fn run_category(cat: Category, streams: usize, len: usize, seed: u64) {
 #[test] fn jit_muldiv() { run_category(Category::MulDiv, 300, 8, 4); }
 #[test] fn jit_csel() { run_category(Category::Csel, 300, 8, 5); }
 #[test] fn jit_ldst() { run_category(Category::LdSt, 300, 9, 6); }
+
+#[test] fn jit_fp_scalar_streams() { run_category(Category::FpScalar, 400, 8, 7); }
+#[test] fn jit_neon_streams() { run_category(Category::Neon, 400, 8, 8); }

@@ -704,9 +704,6 @@ fn sha1_round<F: Fn(u32, u32, u32) -> u32>(
     *d = [a, b, c, dd];
 }
 
-fn sha1_sigma0(x: u64) -> u64 { ror64(x, 1) ^ ror64(x, 8) ^ (x >> 7) }
-fn sha1_sigma1(x: u64) -> u64 { ror64(x, 19) ^ ror64(x, 61) ^ (x >> 6) }
-
 fn sha(cpu: &mut Cpu, op: ShaOp, rm: u8, rn: u8, rd: u8) {
     match op {
         ShaOp::Sha1c | ShaOp::Sha1p | ShaOp::Sha1m => {
@@ -827,38 +824,244 @@ fn simd_crypto(cpu: &mut Cpu, op: CryptoOp, rm: u8, rn: u8, rd: u8, ra: u8, imm:
             if amt == 0 {
                 x
             } else {
-                (x >> amt) | (x << (128 - amt))
+                let lo = x as u64;
+                let hi = (x >> 64) as u64;
+                let rlo = lo.rotate_right(amt);
+                let rhi = hi.rotate_right(amt);
+                (rlo as u128) | ((rhi as u128) << 64)
             }
         }
         CryptoOp::Rax1 => {
-            let x = n ^ m;
-            (x << 1) | (x >> 127)
+            let lo = n as u64;
+            let hi = (n >> 64) as u64;
+            let mlo = m as u64;
+            let mhi = (m >> 64) as u64;
+            let rlo = lo ^ mlo.rotate_left(1);
+            let rhi = hi ^ mhi.rotate_left(1);
+            (rlo as u128) | ((rhi as u128) << 64)
         }
-        // Implemented below; placeholders keep the compiler happy while the
-        // bit-exact SHA512/SM3/SM4 semantics are verified against qemu.
-        CryptoOp::Sha512h | CryptoOp::Sha512h2 | CryptoOp::Sha512su0 | CryptoOp::Sha512su1 => {
-            sha512_op(op, d, n, m)
-        }
-        CryptoOp::Sm3ss1
-        | CryptoOp::Sm3tt1a
-        | CryptoOp::Sm3tt1b
-        | CryptoOp::Sm3tt2a
-        | CryptoOp::Sm3tt2b
-        | CryptoOp::Sm3partw1
-        | CryptoOp::Sm3partw2
-        | CryptoOp::Sm4e
-        | CryptoOp::Sm4ekey => sm3_sm4_op(op, d, n, m, a, imm),
+        CryptoOp::Sha512h => sha512h(d, n, m),
+        CryptoOp::Sha512h2 => sha512h2(d, n, m),
+        CryptoOp::Sha512su0 => sha512su0(d, n),
+        CryptoOp::Sha512su1 => sha512su1(d, n, m),
+        CryptoOp::Sm3ss1 => sm3ss1(n, m, a),
+        CryptoOp::Sm3tt1a => sm3tt1(d, n, lane_of(cpu.v[rm as usize], imm), false),
+        CryptoOp::Sm3tt1b => sm3tt1(d, n, lane_of(cpu.v[rm as usize], imm), true),
+        CryptoOp::Sm3tt2a => sm3tt2(d, n, lane_of(cpu.v[rm as usize], imm), false),
+        CryptoOp::Sm3tt2b => sm3tt2(d, n, lane_of(cpu.v[rm as usize], imm), true),
+        CryptoOp::Sm3partw1 => sm3partw1(d, n, m),
+        CryptoOp::Sm3partw2 => sm3partw2(d, n, m),
+        CryptoOp::Sm4e => sm4e(d, n),
+        CryptoOp::Sm4ekey => sm4ekey(n, m),
     };
     cpu.v[rd as usize] = out;
 }
 
-fn sha512_op(op: CryptoOp, d: u128, n: u128, m: u128) -> u128 {
-    // Placeholder: returns d unchanged for now (replaced after verification).
-    let _ = (op, d, n, m);
-    d
+#[inline]
+fn lane_of(v: u128, idx: u8) -> u32 {
+    (v >> ((idx as u32 & 3) * 32)) as u32
 }
 
-fn sm3_sm4_op(op: CryptoOp, d: u128, n: u128, m: u128, a: u128, imm: u8) -> u128 {
-    let _ = (op, d, n, m, a, imm);
-    d
+// --- SHA512 ---------------------------------------------------------------
+
+#[inline]
+fn sha512_sum0(x: u64) -> u64 {
+    ror64(x, 28) ^ ror64(x, 34) ^ ror64(x, 39)
+}
+#[inline]
+fn sha512_sum1(x: u64) -> u64 {
+    ror64(x, 14) ^ ror64(x, 18) ^ ror64(x, 41)
+}
+#[inline]
+fn sha512_sigma0(x: u64) -> u64 {
+    ror64(x, 1) ^ ror64(x, 8) ^ (x >> 7)
+}
+#[inline]
+fn sha512_sigma1(x: u64) -> u64 {
+    ror64(x, 19) ^ ror64(x, 61) ^ (x >> 6)
+}
+#[inline]
+fn ch64(x: u64, y: u64, z: u64) -> u64 {
+    (x & y) ^ (!x & z)
+}
+#[inline]
+fn maj64(x: u64, y: u64, z: u64) -> u64 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+fn sha512h(d: u128, n: u128, m: u128) -> u128 {
+    let d0 = d as u64;
+    let d1 = (d >> 64) as u64;
+    let n0 = n as u64;
+    let n1 = (n >> 64) as u64;
+    let m0 = m as u64;
+    let m1 = (m >> 64) as u64;
+    let t1_1 = d1.wrapping_add(sha512_sum1(m1)).wrapping_add(ch64(m1, n0, n1));
+    let e1 = t1_1.wrapping_add(m0);
+    let t1_2 = d0.wrapping_add(sha512_sum1(e1)).wrapping_add(ch64(e1, m1, n0));
+    (t1_2 as u128) | ((t1_1 as u128) << 64)
+}
+
+fn sha512h2(d: u128, n: u128, m: u128) -> u128 {
+    let d0 = d as u64;
+    let d1 = (d >> 64) as u64;
+    let n0 = n as u64;
+    let m0 = m as u64;
+    let m1 = (m >> 64) as u64;
+    let a1 = d1.wrapping_add(sha512_sum0(m0)).wrapping_add(maj64(m0, m1, n0));
+    let a2 = d0.wrapping_add(sha512_sum0(a1)).wrapping_add(maj64(a1, m0, m1));
+    (a2 as u128) | ((a1 as u128) << 64)
+}
+
+fn sha512su0(d: u128, n: u128) -> u128 {
+    let d0 = d as u64;
+    let d1 = (d >> 64) as u64;
+    let n0 = n as u64;
+    let o0 = d0.wrapping_add(sha512_sigma0(d1));
+    let o1 = d1.wrapping_add(sha512_sigma0(n0));
+    (o0 as u128) | ((o1 as u128) << 64)
+}
+
+fn sha512su1(d: u128, n: u128, m: u128) -> u128 {
+    let d0 = d as u64;
+    let d1 = (d >> 64) as u64;
+    let n0 = n as u64;
+    let n1 = (n >> 64) as u64;
+    let m0 = m as u64;
+    let m1 = (m >> 64) as u64;
+    let o0 = d0.wrapping_add(m0).wrapping_add(sha512_sigma1(n0));
+    let o1 = d1.wrapping_add(m1).wrapping_add(sha512_sigma1(n1));
+    (o0 as u128) | ((o1 as u128) << 64)
+}
+
+// --- SM3 ------------------------------------------------------------------
+
+fn sm3ss1(n: u128, m: u128, a: u128) -> u128 {
+    let nw = words4(n);
+    let mw = words4(m);
+    let aw = words4(a);
+    let t = rol32(nw[3], 12)
+        .wrapping_add(mw[3])
+        .wrapping_add(aw[3]);
+    let r = rol32(t, 7);
+    (r as u128) << 96
+}
+
+fn sm3tt1(d: u128, n: u128, m: u32, use_maj: bool) -> u128 {
+    let dw = words4(d);
+    let nw = words4(n);
+    let a = dw[3];
+    let b = dw[2];
+    let c = dw[1];
+    let dd = dw[0];
+    let ff = if use_maj {
+        (a & b) | (a & c) | (b & c)
+    } else {
+        a ^ b ^ c
+    };
+    let ss2 = nw[3] ^ rol32(a, 12);
+    let tt1 = ff.wrapping_add(dd).wrapping_add(ss2).wrapping_add(m);
+    from_words4([c, rol32(b, 9), a, tt1])
+}
+
+fn sm3tt2(d: u128, n: u128, m: u32, use_ch: bool) -> u128 {
+    let dw = words4(d);
+    let nw = words4(n);
+    let h = dw[0];
+    let g = dw[1];
+    let f = dw[2];
+    let e = dw[3];
+    let gg = if use_ch {
+        (e & f) | (!e & g)
+    } else {
+        e ^ f ^ g
+    };
+    let tt2 = gg.wrapping_add(h).wrapping_add(nw[3]).wrapping_add(m);
+    let p0 = tt2 ^ rol32(tt2, 9) ^ rol32(tt2, 17);
+    from_words4([g, rol32(f, 19), e, p0])
+}
+
+fn sm3partw1(d: u128, n: u128, m: u128) -> u128 {
+    let dw = words4(d);
+    let nw = words4(n);
+    let mw = words4(m);
+    let p1 = |x: u32| x ^ rol32(x, 15) ^ rol32(x, 23);
+    let c0 = dw[0] ^ nw[0] ^ rol32(mw[1], 15);
+    let c1 = dw[1] ^ nw[1] ^ rol32(mw[2], 15);
+    let c2 = dw[2] ^ nw[2] ^ rol32(mw[3], 15);
+    let o0 = p1(c0);
+    let o1 = p1(c1);
+    let o2 = p1(c2);
+    let o3 = p1(dw[3] ^ nw[3]) ^ rol32(c0, 13) ^ rol32(c0, 15) ^ rol32(c0, 29);
+    from_words4([o0, o1, o2, o3])
+}
+
+fn sm3partw2(d: u128, n: u128, m: u128) -> u128 {
+    let dw = words4(d);
+    let nw = words4(n);
+    let mw = words4(m);
+    let y0 = nw[0] ^ rol32(mw[0], 7);
+    let o0 = dw[0] ^ y0;
+    let o1 = dw[1] ^ nw[1] ^ rol32(mw[1], 7);
+    let o2 = dw[2] ^ nw[2] ^ rol32(mw[2], 7);
+    let o3 = dw[3] ^ nw[3] ^ rol32(mw[3], 7) ^ rol32(y0, 6) ^ rol32(y0, 15) ^ rol32(y0, 30);
+    from_words4([o0, o1, o2, o3])
+}
+
+// --- SM4 ------------------------------------------------------------------
+
+const SM4_SBOX: [u8; 256] = [
+    0xd6, 0x90, 0xe9, 0xfe, 0xcc, 0xe1, 0x3d, 0xb7, 0x16, 0xb6, 0x14, 0xc2, 0x28, 0xfb, 0x2c, 0x05,
+    0x2b, 0x67, 0x9a, 0x76, 0x2a, 0xbe, 0x04, 0xc3, 0xaa, 0x44, 0x13, 0x26, 0x49, 0x86, 0x06, 0x99,
+    0x9c, 0x42, 0x50, 0xf4, 0x91, 0xef, 0x98, 0x7a, 0x33, 0x54, 0x0b, 0x43, 0xed, 0xcf, 0xac, 0x62,
+    0xe4, 0xb3, 0x1c, 0xa9, 0xc9, 0x08, 0xe8, 0x95, 0x80, 0xdf, 0x94, 0xfa, 0x75, 0x8f, 0x3f, 0xa6,
+    0x47, 0x07, 0xa7, 0xfc, 0xf3, 0x73, 0x17, 0xba, 0x83, 0x59, 0x3c, 0x19, 0xe6, 0x85, 0x4f, 0xa8,
+    0x68, 0x6b, 0x81, 0xb2, 0x71, 0x64, 0xda, 0x8b, 0xf8, 0xeb, 0x0f, 0x4b, 0x70, 0x56, 0x9d, 0x35,
+    0x1e, 0x24, 0x0e, 0x5e, 0x63, 0x58, 0xd1, 0xa2, 0x25, 0x22, 0x7c, 0x3b, 0x01, 0x21, 0x78, 0x87,
+    0xd4, 0x00, 0x46, 0x57, 0x9f, 0xd3, 0x27, 0x52, 0x4c, 0x36, 0x02, 0xe7, 0xa0, 0xc4, 0xc8, 0x9e,
+    0xea, 0xbf, 0x8a, 0xd2, 0x40, 0xc7, 0x38, 0xb5, 0xa3, 0xf7, 0xf2, 0xce, 0xf9, 0x61, 0x15, 0xa1,
+    0xe0, 0xae, 0x5d, 0xa4, 0x9b, 0x34, 0x1a, 0x55, 0xad, 0x93, 0x32, 0x30, 0xf5, 0x8c, 0xb1, 0xe3,
+    0x1d, 0xf6, 0xe2, 0x2e, 0x82, 0x66, 0xca, 0x60, 0xc0, 0x29, 0x23, 0xab, 0x0d, 0x53, 0x4e, 0x6f,
+    0xd5, 0xdb, 0x37, 0x45, 0xde, 0xfd, 0x8e, 0x2f, 0x03, 0xff, 0x6a, 0x72, 0x6d, 0x6c, 0x5b, 0x51,
+    0x8d, 0x1b, 0xaf, 0x92, 0xbb, 0xdd, 0xbc, 0x7f, 0x11, 0xd9, 0x5c, 0x41, 0x1f, 0x10, 0x5a, 0xd8,
+    0x0a, 0xc1, 0x31, 0x88, 0xa5, 0xcd, 0x7b, 0xbd, 0x2d, 0x74, 0xd0, 0x12, 0xb8, 0xe5, 0xb4, 0xb0,
+    0x89, 0x69, 0x97, 0x4a, 0x0c, 0x96, 0x77, 0x7e, 0x65, 0xb9, 0xf1, 0x09, 0xc5, 0x6e, 0xc6, 0x84,
+    0x18, 0xf0, 0x7d, 0xec, 0x3a, 0xdc, 0x4d, 0x20, 0x79, 0xee, 0x5f, 0x3e, 0xd7, 0xcb, 0x39, 0x48,
+];
+
+fn sm4_tau(b: u32) -> u32 {
+    (SM4_SBOX[(b & 0xFF) as usize] as u32)
+        | ((SM4_SBOX[((b >> 8) & 0xFF) as usize] as u32) << 8)
+        | ((SM4_SBOX[((b >> 16) & 0xFF) as usize] as u32) << 16)
+        | ((SM4_SBOX[((b >> 24) & 0xFF) as usize] as u32) << 24)
+}
+
+fn sm4_t(b: u32) -> u32 {
+    let t = sm4_tau(b);
+    t ^ rol32(t, 2) ^ rol32(t, 10) ^ rol32(t, 18) ^ rol32(t, 24)
+}
+
+fn sm4_tp(b: u32) -> u32 {
+    let t = sm4_tau(b);
+    t ^ rol32(t, 13) ^ rol32(t, 23)
+}
+
+fn sm4e(d: u128, n: u128) -> u128 {
+    let mut x = words4(d);
+    let k = words4(n);
+    for i in 0..4 {
+        let t = x[0] ^ sm4_t(x[1] ^ x[2] ^ x[3] ^ k[i]);
+        x = [x[1], x[2], x[3], t];
+    }
+    from_words4(x)
+}
+
+fn sm4ekey(n: u128, m: u128) -> u128 {
+    let mut k = words4(n);
+    let c = words4(m);
+    for i in 0..4 {
+        let t = k[0] ^ sm4_tp(k[1] ^ k[2] ^ k[3] ^ c[i]);
+        k = [k[1], k[2], k[3], t];
+    }
+    from_words4(k)
 }
