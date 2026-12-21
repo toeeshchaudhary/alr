@@ -310,6 +310,7 @@ pub fn load_library_str(
     if handle.is_null() {
         return Err(format!("loadLibrary({}): loader returned null handle", path));
     }
+    note_guest_lib_dir(path);
     let init_funcs = loader.init_functions(handle);
     if !init_funcs.is_empty() {
         let exec = current_executor();
@@ -321,6 +322,62 @@ pub fn load_library_str(
         }
     }
     Ok(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Guest-side dlopen / dlsym (an ARM64 library opening another ARM64 library at runtime)
+// ---------------------------------------------------------------------------
+
+static GUEST_LIB_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note_guest_lib_dir(path: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent().and_then(|d| d.to_str()) {
+        if !dir.is_empty() {
+            let mut g = GUEST_LIB_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.iter().any(|d| d == dir) {
+                g.push(dir.to_string());
+            }
+        }
+    }
+}
+
+/// Header-only check (a guest library can be 100 MB): ELF magic and e_machine == EM_AARCH64.
+fn file_is_arm64_elf(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut h = [0u8; 20];
+    f.read_exact(&mut h).is_ok() && &h[..4] == b"\x7fELF" && u16::from_le_bytes([h[18], h[19]]) == 183
+}
+
+/// Guest `dlopen(name)`: if `name` (absolute, or a bare name found in the directory of an
+/// already-loaded guest library) is an ARM64 ELF, load it through the Tachyon loader and return
+/// its handle. `None` means "not a guest library": let the host linker handle it.
+pub fn guest_dlopen(name: &str, flags: c_int) -> Option<Result<*mut c_void, String>> {
+    if name.is_empty() {
+        return None;
+    }
+    let candidates: Vec<String> = if name.contains('/') {
+        vec![name.to_string()]
+    } else {
+        GUEST_LIB_DIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|d| format!("{d}/{name}"))
+            .collect()
+    };
+    let path = candidates.into_iter().find(|c| file_is_arm64_elf(c))?;
+    Some(load_library_str(&path, flags, std::ptr::null_mut()))
+}
+
+/// True if `handle` was returned by the guest loader.
+pub fn is_guest_handle(handle: *mut c_void) -> bool {
+    !handle.is_null() && current_loader().path(handle).is_some()
+}
+
+/// Guest `dlsym` on a guest handle: the symbol's *guest* address.
+pub fn guest_dlsym(handle: *mut c_void, name: &str) -> Option<u64> {
+    current_loader().resolve(handle, name)
 }
 
 pub fn unload_library(handle: *mut c_void) -> Result<(), String> {

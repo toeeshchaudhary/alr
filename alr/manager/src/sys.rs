@@ -768,7 +768,9 @@ pub fn cgroup_prepare(name: &str, memory_mib: u64) -> Option<CgroupInfo> {
             continue;
         }
         let memory_max = memory_mib * 1024 * 1024;
-        let pids_max = 512u64;
+        // Real Android apps spawn thread pools (Torch's asset extractor runs one task per file);
+        // 512 made clone() fail with EAGAIN. Still bounded so a fork bomb cannot take the host.
+        let pids_max = std::env::var("ALR_PIDS_MAX").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v >= 64).unwrap_or(4096);
         let _ = std::fs::write(dir.join("memory.max"), format!("{memory_max}\n"));
         let _ = std::fs::write(dir.join("pids.max"), format!("{pids_max}\n"));
         if dir.join("cgroup.procs").exists() {

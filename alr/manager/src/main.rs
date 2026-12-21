@@ -3141,8 +3141,8 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
                 activity_override = rest.get(i).cloned();
             }
             "--audio" => audio = true,
-            "--host-network" if installed.is_some() => host_network = true,
-            "--host-network" => return Err("--host-network requires an installed package".into()),
+            // Explicit opt-in: share the host network namespace (DNS goes through the dnsproxyd shim).
+            "--host-network" => host_network = true,
             "--window" => window_flag = Some(true),
             "--no-window" => window_flag = Some(false),
             "--seconds" => {

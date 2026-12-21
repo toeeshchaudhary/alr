@@ -80,10 +80,45 @@ fn cstr(p: *const std::ffi::c_char) -> String {
     }
 }
 
+thread_local! {
+    static GUEST_DLERROR: std::cell::RefCell<Option<std::ffi::CString>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_guest_dlerror(msg: String) {
+    GUEST_DLERROR.with(|e| *e.borrow_mut() = std::ffi::CString::new(msg.replace('\0', "")).ok());
+}
+
 pub extern "C" fn traced_dlopen(name: *const std::ffi::c_char, flags: i32) -> *mut c_void {
+    // An ARM64 library opening another ARM64 library: the host linker cannot load it, so the
+    // Tachyon loader does (libtorch_client.so -> libtorch_world.so).
+    if !name.is_null() {
+        if let Some(r) = tachyon_bridge::guest_dlopen(&cstr(name), flags) {
+            return match r {
+                Ok(h) => {
+                    crate::trace(&format!("[diag] guest dlopen({}) = {h:p}", cstr(name)));
+                    h
+                }
+                Err(e) => {
+                    crate::trace(&format!("[diag] guest dlopen({}) failed: {e}", cstr(name)));
+                    set_guest_dlerror(e);
+                    std::ptr::null_mut()
+                }
+            };
+        }
+    }
     let h = unsafe { dlopen(name, flags) };
     crate::trace(&format!("[diag] dlopen({}, {flags:#x}) = {h:p}", cstr(name)));
     h
+}
+
+pub extern "C" fn guest_dlclose(handle: *mut c_void) -> i32 {
+    if tachyon_bridge::is_guest_handle(handle) {
+        return 0; // guest libraries stay mapped for the life of the process
+    }
+    extern "C" {
+        fn dlclose(h: *mut c_void) -> i32;
+    }
+    unsafe { dlclose(handle) }
 }
 
 pub extern "C" fn traced_dlsym(handle: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void {
@@ -95,12 +130,28 @@ pub extern "C" fn traced_dlsym(handle: *mut c_void, name: *const std::ffi::c_cha
             return a as usize as *mut c_void;
         }
     }
+    if !name.is_null() && tachyon_bridge::is_guest_handle(handle) {
+        let r = tachyon_bridge::guest_dlsym(handle, &cstr(name));
+        crate::trace(&format!("[diag] guest dlsym({handle:p}, {}) = {r:x?}", cstr(name)));
+        return match r {
+            Some(a) => a as usize as *mut c_void,
+            None => {
+                set_guest_dlerror(format!("undefined symbol: {}", cstr(name)));
+                std::ptr::null_mut()
+            }
+        };
+    }
     let p = unsafe { dlsym(handle, name) };
     crate::trace(&format!("[diag] dlsym({handle:p}, {}) = {p:p}", cstr(name)));
     p
 }
 
 pub extern "C" fn traced_dlerror() -> *const std::ffi::c_char {
+    let ours = GUEST_DLERROR.with(|e| e.borrow_mut().take());
+    if let Some(msg) = ours {
+        // One small string per failing guest dlopen/dlsym; leaking keeps the pointer valid.
+        return Box::leak(msg.into_boxed_c_str()).as_ptr();
+    }
     let e = unsafe { dlerror() };
     crate::trace(&format!("[diag] dlerror() = {}", cstr(e)));
     e
