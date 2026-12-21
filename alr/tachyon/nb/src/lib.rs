@@ -18,6 +18,7 @@ fn trace(msg: &str) {
 }
 
 mod diag;
+mod jni_va;
 mod overrides;
 mod overrides_abi;
 pub mod overrides_cb;
@@ -98,6 +99,9 @@ impl Executor for Interp {
         for i in 0..8 {
             v[i] = args.xmm[i][0] as u128 | ((args.xmm[i][1] as u128) << 64);
         }
+        // Learn the host JNI table (JavaVM* for JNI_OnLoad, JNIEnv* for native methods) so the
+        // va_list variants of the JNI calls can be translated.
+        jni_va::learn(call.kind == CallKind::JniOnLoad, x[0]);
         let (x0, v0) = self.run(call.entry, x, v, &extra, call.name);
         if call.name == "ANativeActivity_onCreate" {
             wrap_activity_callbacks(x[0]);
@@ -203,6 +207,11 @@ mod crash {
                 put(b" sp ");
                 hex(c.sp);
                 put(b"\n");
+                // Which guest libraries were running (file-backed maps name the .so).
+                put(b"[tachyon-crash] guest pc in ");
+                print_map_for(c.pc);
+                // Fatal anyway: allocating here is acceptable for a readable backtrace.
+                super::trace(&format!("[tachyon-crash] guest backtrace: {}", crate::diag::guest_backtrace()));
                 for i in 0..31 {
                     put(b"  x");
                     hex(i as u64);

@@ -117,9 +117,27 @@ impl Machine {
     }
 }
 
+/// Optional interception of guest->host calls (e.g. the JNI `...V` functions, whose AAPCS64
+/// `va_list` argument the host's SysV implementation cannot read). The hook inspects `cpu.pc`
+/// (the host function being called); if it handles the call it sets x0/v0, `pc = x30` and
+/// returns true.
+pub type HostCallHook = fn(&mut Cpu) -> bool;
+static HOST_CALL_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_host_call_hook(hook: HostCallHook) {
+    HOST_CALL_HOOK.store(hook as usize, std::sync::atomic::Ordering::Release);
+}
+
 /// Guest branched to a host address: perform the call using the guest argument registers,
 /// put the result in x0/v0 and "return" through x30.
 pub(crate) fn host_call_at(cpu: &mut Cpu) {
+    let hook = HOST_CALL_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if hook != 0 {
+        let hook: HostCallHook = unsafe { std::mem::transmute(hook) };
+        if hook(cpu) {
+            return;
+        }
+    }
     let f = cpu.pc;
     let gp = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]];
     let mut xmm = [[0u64; 2]; 8];

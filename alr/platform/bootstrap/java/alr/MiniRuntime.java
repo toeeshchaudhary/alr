@@ -365,6 +365,7 @@ public class MiniRuntime {
                 setField(appInfo,"deviceProtectedDataDir",appInfo.dataDir);
                 if (parsed.services != null) for (android.content.pm.ServiceInfo service : parsed.services)
                     service.applicationInfo = appInfo;
+                spoofGoogleSignature(parsed);
                 microgPackageInfo = parsed;
                 return parsed;
             } catch (Throwable t) {
@@ -372,6 +373,110 @@ public class MiniRuntime {
                 return null;
             }
         }
+    }
+
+    // ---- Signature spoofing (what microG requires of the OS) ------------------------------------
+    // Google's Play Services client library only trusts com.google.android.gms (and the Play
+    // Store) if the package carries Google's signing certificate. microG signs with its own key and
+    // relies on the OS to report Google's certificate instead ("signature spoofing"). The
+    // certificate is public and ships inside the microG APK's resources; only bytes whose SHA-1
+    // equals Google's pinned GMS fingerprint are accepted. ALR_GMS_SPOOF=0 disables the spoof.
+    static final String GOOGLE_GMS_CERT_SHA1 = "38918a453d07199354f8b19af05ec6562ced5788";
+    static final String VENDING_PACKAGE = "com.android.vending";
+    private static volatile android.content.pm.Signature googleSignature;
+
+    static android.content.pm.Signature googleSignature() {
+        android.content.pm.Signature cached = googleSignature;
+        if (cached != null || "0".equals(System.getenv("ALR_GMS_SPOOF"))) return cached;
+        synchronized (MiniRuntime.class) {
+            if (googleSignature != null) return googleSignature;
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(MICROG_APK)) {
+                java.util.zip.ZipEntry entry = zip.getEntry("resources.arsc");
+                if (entry == null) return null;
+                byte[] data;
+                try (java.io.InputStream in = zip.getInputStream(entry)) { data = in.readAllBytes(); }
+                int i = 0;
+                while (i < data.length) {
+                    int j = i;
+                    while (j < data.length && Character.digit((char) (data[j] & 0xff), 16) >= 0) j++;
+                    int len = j - i;
+                    if (len >= 600 && len % 2 == 0) {
+                        byte[] der = new byte[len / 2];
+                        for (int k = 0; k < der.length; k++)
+                            der[k] = (byte) ((Character.digit((char) data[i + 2 * k], 16) << 4)
+                                    | Character.digit((char) data[i + 2 * k + 1], 16));
+                        StringBuilder hex = new StringBuilder();
+                        for (byte b : java.security.MessageDigest.getInstance("SHA-1").digest(der))
+                            hex.append(String.format("%02x", b));
+                        if (GOOGLE_GMS_CERT_SHA1.contentEquals(hex)) {
+                            googleSignature = new android.content.pm.Signature(der);
+                            Log.i(TAG, "GMS signature spoofing: Google certificate " + GOOGLE_GMS_CERT_SHA1);
+                            return googleSignature;
+                        }
+                    }
+                    i = Math.max(j, i + 1);
+                }
+                Log.w(TAG, "GMS signature spoofing: Google certificate not found in microG resources");
+            } catch (Throwable t) {
+                Log.w(TAG, "GMS signature spoofing unavailable: " + t);
+            }
+            return null;
+        }
+    }
+
+    /** Play Services version code clients are told about. Current Google apps demand a recent
+     *  Play Services (YouTube 20.40: >= 254105000); microG's own code is unchanged. */
+    static int reportedGmsVersion(int real) {
+        int want = 254105036;
+        String v = System.getenv("ALR_GMS_VERSION");
+        if (v != null) try { want = Integer.parseInt(v.trim()); } catch (NumberFormatException ignored) {}
+        return Math.max(real, want);
+    }
+
+    /** Report Google's certificate for `info` (signatures and signing info). */
+    static void spoofGoogleSignature(PackageInfo info) {
+        android.content.pm.Signature g = googleSignature();
+        if (g == null || info == null) return;
+        info.versionCode = reportedGmsVersion(info.versionCode);
+        setField(info, "versionCodeMajor", 0);
+        if (info.applicationInfo != null) setField(info.applicationInfo, "longVersionCode", (long) info.versionCode);
+        info.signatures = new android.content.pm.Signature[] { g };
+        try {
+            Object signingInfo = info.signingInfo;
+            if (signingInfo != null) {
+                Field detailsField = signingInfo.getClass().getDeclaredField("mSigningDetails");
+                detailsField.setAccessible(true);
+                Object details = detailsField.get(signingInfo);
+                setField(details, "mSignatures", new android.content.pm.Signature[] { g });
+                setField(details, "mPastSigningCertificates", null);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "signingInfo spoof failed: " + t);
+        }
+    }
+
+    /** A minimal Play Store package so clients that require its presence (YouTube) proceed. */
+    static PackageInfo vendingPackageInfo() {
+        PackageInfo gms = gmsPackageInfo();
+        if (gms == null || googleSignature() == null) return null; // only with the microG provider
+        PackageInfo pi = new PackageInfo();
+        pi.packageName = VENDING_PACKAGE;
+        pi.versionCode = 84000000;
+        pi.versionName = "46.0.0-alr";
+        ApplicationInfo ai = new ApplicationInfo();
+        ai.packageName = VENDING_PACKAGE;
+        ai.processName = VENDING_PACKAGE;
+        ai.sourceDir = ai.publicSourceDir = "/system/priv-app/Phonesky/Phonesky.apk";
+        ai.dataDir = "/data/data/" + VENDING_PACKAGE;
+        ai.nativeLibraryDir = "/system/lib64";
+        ai.uid = GMS_UID;
+        ai.enabled = true;
+        ai.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_INSTALLED | ApplicationInfo.FLAG_HAS_CODE;
+        ai.targetSdkVersion = 36;
+        pi.applicationInfo = ai;
+        pi.signatures = gms.signatures;
+        pi.signingInfo = gms.signingInfo;
+        return pi;
     }
 
     /** Framework package ("android"), which always exists on Android. */
@@ -414,6 +519,7 @@ public class MiniRuntime {
         if (pkg != null && requested.equals(pkg)) return makeHostedPackageInfo(pkg, apk);
         if (FRAMEWORK_PACKAGE.equals(requested)) return makeFrameworkPackageInfo();
         if (GMS_PACKAGE.equals(requested)) return gmsPackageInfo();
+        if (VENDING_PACKAGE.equals(requested)) return vendingPackageInfo();
         return null;
     }
 
@@ -423,6 +529,10 @@ public class MiniRuntime {
         if (FRAMEWORK_PACKAGE.equals(requested)) return makeFrameworkAppInfo();
         if (GMS_PACKAGE.equals(requested)) {
             PackageInfo info = gmsPackageInfo();
+            return info == null ? null : info.applicationInfo;
+        }
+        if (VENDING_PACKAGE.equals(requested)) {
+            PackageInfo info = vendingPackageInfo();
             return info == null ? null : info.applicationInfo;
         }
         return null;
@@ -1107,7 +1217,7 @@ public class MiniRuntime {
                 // Empty replies read as null/0/false on the client: "offline, nothing pending".
                 "connectivity", "alarm", "notification", "clipboard", "wifi",
                 "telephony.registry", "phone", "location", "deviceidle", "usagestats",
-                "accessibility", "vibrator_manager", "account"
+                "accessibility", "vibrator_manager", "account", "trust", "thermalservice"
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
             final int startActivityTxn;

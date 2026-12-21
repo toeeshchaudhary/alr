@@ -9,14 +9,18 @@ extern "C" {
 
 /// "module+offset" for a guest address.
 pub fn describe(addr: u64) -> String {
-    for m in tachyon_bridge::elf::guest_modules() {
-        // Modules are mapped contiguously above their load bias; accept anything within 1 GiB.
-        if addr >= m.base && addr - m.base < (1 << 30) {
-            let name = m.path.rsplit('/').next().unwrap_or(&m.path);
-            return format!("{name}+{:#x}", addr - m.base);
+    // The module with the highest base at or below the address (modules are mapped back to back).
+    let best = tachyon_bridge::elf::guest_modules()
+        .into_iter()
+        .filter(|m| addr >= m.base && addr - m.base < (1 << 30))
+        .max_by_key(|m| m.base);
+    match best {
+        Some(m) => {
+            let name = m.path.rsplit('/').next().unwrap_or(&m.path).to_string();
+            format!("{name}+{:#x}", addr - m.base)
         }
+        None => format!("{addr:#x}"),
     }
-    format!("{addr:#x}")
 }
 
 /// Walk the AArch64 frame-pointer chain of the CPU last run on this thread.
