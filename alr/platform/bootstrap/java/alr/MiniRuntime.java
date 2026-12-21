@@ -1038,6 +1038,13 @@ public class MiniRuntime {
                 add.invoke(null, dn, d);
             }
             Log.i(TAG, "addService(activity,package,+dummies) done");
+            // Debug hook: run a native probe library's JNI_OnLoad with all fake services up
+            // (e.g. the EGL/GLES probe under alr/tachyon/nb/e2e/glprobe).
+            String preload = System.getenv("ALR_PRELOAD_SO");
+            if (preload != null && !preload.isEmpty()) {
+                Log.i(TAG, "preloading " + preload);
+                System.load(preload);
+            }
             Class<?> at = Class.forName("android.app.ActivityThread");
             Method main = at.getMethod("main", String[].class);
             main.invoke(null, (Object) new String[0]);

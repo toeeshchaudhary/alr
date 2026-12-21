@@ -95,7 +95,21 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.kernel.qemu", "1");
     addz("ro.property_service.version", "2");
     // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
-    addz("ro.hardware.egl", "emulation");
+    {
+        // GLES goes through ANGLE (on the Vulkan HAL) whenever the host Vulkan bridge is
+        // available; the emulator EGL driver needs goldfish pipes that do not exist here.
+        // ALR_EGL overrides (e.g. ALR_EGL=emulation).
+        extern char *getenv(const char *);
+        const char *egl = getenv("ALR_EGL");
+        if (!egl || !egl[0]) {
+            const char *hv = getenv("ALR_HOST_VULKAN");
+            int host = hv && hv[0] == '1' && !hv[1] &&
+                       access("/vendor/lib64/hw/vulkan.alrhost.so", 4) == 0 &&
+                       access("/system/lib64/libEGL_angle.so", 4) == 0;
+            egl = host ? "angle" : "emulation";
+        }
+        addz("ro.hardware.egl", egl);
+    }
     int software_vk = access("/vendor/lib64/hw/vulkan.alr.so", 4) == 0 &&
                       access("/vendor/lib64/libvk_swiftshader.so", 4) == 0;
     extern char *getenv(const char *);
