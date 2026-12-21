@@ -91,6 +91,9 @@ pub struct RecordedCall {
     pub len: u32,
     pub jni_call_type: c_int,
     pub args: HostArgs,
+    /// The first eight stack-argument words (`stack_ptr + 8 ..`), copied while the call was live:
+    /// the caller's outgoing argument area is dead stack once the call returns.
+    pub stack_words: [u64; 8],
 }
 
 struct MockState {
@@ -163,6 +166,13 @@ impl Executor for MockExecutor {
             len: call.len,
             jni_call_type: call.jni_call_type,
             args: *args,
+            stack_words: if args.stack_ptr == 0 {
+                [0; 8]
+            } else {
+                let base = (args.stack_ptr + 8) as *const u64;
+                // SAFETY: the thunk's caller frame is live for the duration of this call.
+                std::array::from_fn(|i| unsafe { std::ptr::read_volatile(base.add(i)) })
+            },
         });
         s.ret
     }

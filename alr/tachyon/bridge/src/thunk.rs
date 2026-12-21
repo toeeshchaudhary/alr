@@ -293,8 +293,7 @@ mod tests {
             ]
         );
         // stack_ptr points at the return address; the 7th arg is at +8.
-        let stack_arg7 = unsafe { *((c.args.stack_ptr + 8) as *const u64) };
-        let stack_arg8 = unsafe { *((c.args.stack_ptr + 16) as *const u64) };
+        let (stack_arg7, stack_arg8) = (c.stack_words[0], c.stack_words[1]);
         assert_eq!(stack_arg7, 0x7777_7777_7777_7777);
         assert_eq!(stack_arg8, 0x8888_8888_8888_8888);
         // ret_addr must point into this test function's code.
