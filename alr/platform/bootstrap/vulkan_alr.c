@@ -36,6 +36,23 @@ typedef unsigned long usize;
 #define NULLPTR ((void*)0)
 
 /* ------------------------------------------------------------------ logging */
+#if defined(__x86_64__)
+static long sys_call3(long nr, long a0, long a1, long a2, long a3) {
+    long ret;
+    register long r10 asm("r10") = a3;
+    asm volatile("syscall" : "=a"(ret) : "0"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10) : "rcx", "r11", "memory");
+    return ret;
+}
+static long sys_openat(long dirfd, const char* path, long flags, long mode) {
+    return sys_call3(257, dirfd, (long)path, flags, mode);
+}
+static long sys_write(long fd, const void* buf, unsigned long n) {
+    return sys_call3(1, fd, (long)buf, (long)n, 0);
+}
+static long sys_close(long fd) {
+    return sys_call3(3, fd, 0, 0, 0);
+}
+#else
 static long sys_openat(long dirfd, const char* path, long flags, long mode) {
     register long x0 asm("x0") = dirfd;
     register long x1 asm("x1") = (long)path;
@@ -59,6 +76,7 @@ static long sys_close(long fd) {
     asm volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
     return x0;
 }
+#endif
 static int g_logfd = -2;
 static const char* g_logpath = "/data/vulkanshim.log";
 static void log_open(void) {
@@ -99,6 +117,16 @@ extern void* memcpy(void*, const void*, usize);
 
 /* ------------------------------------------------------------------- locks */
 static volatile u32 g_lock;
+#if defined(__x86_64__)
+static void lock(void) {
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {
+        __builtin_ia32_pause();
+    }
+}
+static void unlock(void) {
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+}
+#else
 static void lock(void) {
     u32 tmp = 0, one = 1;
     u32* p = (u32*)&g_lock;
@@ -113,6 +141,8 @@ static void unlock(void) {
     u32* p = (u32*)&g_lock;
     asm volatile("stlr wzr, [%0]" :: "r"(p) : "memory");
 }
+
+#endif
 
 /* ---------------------------------------------------------- hwvulkan HAL ABI */
 struct hw_module_t;
