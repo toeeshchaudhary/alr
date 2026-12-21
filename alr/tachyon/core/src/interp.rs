@@ -633,14 +633,26 @@ impl Cpu {
             }
             Insn::Exception { kind, imm } => match kind {
                 ExceptionKind::Svc => {
-                    let args = [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]];
-                    let r = tachyon_sys::translate_and_call(self.x[8], args);
-                    self.x[0] = r as u64;
+                    match crate::syscalls::svc(self) {
+                        crate::syscalls::SvcOutcome::Continue => {}
+                        crate::syscalls::SvcOutcome::Exit(code) => {
+                            self.exit = Some(code);
+                        }
+                    }
                 }
                 _ => return Err(Fault::Breakpoint { pc, imm }),
             },
             Insn::Undefined(w) => return Err(Fault::Undefined { word: w, pc }),
-            other => return Err(self.unimpl(word, pc, &format!("{}", other))),
+            other => {
+                // Extension modules handle FP and Advanced SIMD; each returns Ok(true) if it
+                // executed the instruction (never a branch, so pc simply advances).
+                if crate::fpu::exec(self, &other, word, pc)? {
+                } else if crate::simd_a::exec(self, &other, word, pc)? {
+                } else if crate::simd_b::exec(self, &other, word, pc)? {
+                } else {
+                    return Err(self.unimpl(word, pc, &format!("{}", other)));
+                }
+            }
         }
         self.pc = next;
         Ok(())
@@ -701,7 +713,7 @@ impl Cpu {
 
     /// Run until `pc == stop_pc` (exclusive).
     pub fn run_until(&mut self, stop_pc: u64) -> Result<(), Fault> {
-        while self.pc != stop_pc {
+        while self.pc != stop_pc && self.exit.is_none() {
             self.step()?;
         }
         Ok(())

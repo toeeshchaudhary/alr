@@ -58,7 +58,7 @@ impl Machine {
         self.steps = 0;
         loop {
             let pc = cpu.pc;
-            if pc == SENTINEL {
+            if pc == SENTINEL || cpu.exit.is_some() {
                 break;
             }
             if !(self.is_guest)(pc) {

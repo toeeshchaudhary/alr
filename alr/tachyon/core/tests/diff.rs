@@ -56,7 +56,11 @@ impl Backend for InterpBackend {
     }
 }
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_category(cat: Category, streams: usize, len: usize, seed: u64) {
+    // All cases share the fixed scratch page, so categories must not run concurrently.
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let qemu = QemuBackend::new().expect("qemu-aarch64 not found");
     let interp = InterpBackend::new_once();
     let mut rng = Rng::new(seed);

@@ -15,6 +15,8 @@ pub struct Cpu {
     pub tpidr_el0: u64,
     /// Exclusive monitor: (address, size in bytes, value observed by the load-exclusive).
     pub excl: Option<(u64, u8, u128)>,
+    /// Set when the thread executed exit/exit_group; the run loop stops.
+    pub exit: Option<i32>,
 }
 
 impl Default for Cpu {
@@ -29,6 +31,7 @@ impl Default for Cpu {
             v: [0; 32],
             tpidr_el0: 0,
             excl: None,
+            exit: None,
         }
     }
 }
