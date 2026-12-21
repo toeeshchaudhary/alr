@@ -34,6 +34,8 @@ const IBTC_SIZE: usize = 4096;
 const MAX_BLOCK_INSNS: usize = 200;
 
 thread_local! {
+    /// The CPU most recently entered on this thread (crash diagnostics only).
+    static LAST_CPU: std::cell::Cell<*const Cpu> = const { std::cell::Cell::new(std::ptr::null()) };
     /// Fault raised by an interpreter fallback inside a block.
     static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
 }
@@ -1363,6 +1365,7 @@ impl Jit {
 
     /// Execute exactly one translated block at `cpu.pc` and return. For use by dispatchers.
     pub fn step_block(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
+        LAST_CPU.with(|c| c.set(cpu as *const Cpu));
         let f = self.block(cpu.pc, None);
         let next = unsafe { f(cpu) };
         cpu.pc = next;
@@ -1375,6 +1378,16 @@ impl Jit {
 
 // The code cache and block table are only touched through &mut self.
 unsafe impl Send for Jit {}
+
+/// Record the CPU currently executing on this thread (crash diagnostics).
+pub fn set_last_cpu(cpu: *const Cpu) {
+    LAST_CPU.with(|c| c.set(cpu));
+}
+
+/// The CPU last run through the JIT on this thread (for crash reporters; may be dangling).
+pub fn last_cpu() -> *const Cpu {
+    LAST_CPU.with(|c| c.get())
+}
 
 impl Default for Jit {
     fn default() -> Self {

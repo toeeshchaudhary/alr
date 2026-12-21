@@ -92,6 +92,7 @@ impl Machine {
         cpu.x[30] = SENTINEL;
         cpu.pc = entry;
         self.steps = 0;
+        crate::jit::set_last_cpu(&cpu as *const Cpu);
         loop {
             let pc = cpu.pc;
             if pc == SENTINEL || cpu.exit.is_some() || self.proc.exited() {

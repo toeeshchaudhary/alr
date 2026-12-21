@@ -133,6 +133,22 @@ struct LibSnap {
     needed_handles: Vec<usize>,
 }
 
+/// A guest (AArch64) module as reported to `dl_iterate_phdr`.
+#[derive(Clone, Debug)]
+pub struct GuestModule {
+    pub base: u64,
+    pub path: String,
+    pub phdr: u64,
+    pub phnum: u16,
+}
+
+static MODULES: Mutex<Vec<GuestModule>> = Mutex::new(Vec::new());
+
+/// All guest libraries loaded so far (for `dl_iterate_phdr`).
+pub fn guest_modules() -> Vec<GuestModule> {
+    MODULES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl LibSnap {
     fn contains(&self, addr: u64, len: u64) -> bool {
         let Some(end) = addr.checked_add(len) else {
@@ -270,6 +286,8 @@ fn rd_u64(data: &[u8], off: usize) -> Option<u64> {
 
 struct ParsedElf<'a> {
     e_type: u16,
+    phoff: u64,
+    phnum: u16,
     loads: Vec<Phdr>,
     dynamic: Option<Phdr>,
     tls: Option<Phdr>,
@@ -384,6 +402,8 @@ fn parse_elf(file: &[u8]) -> Result<ParsedElf<'_>, String> {
         return Err("ELF has no PT_LOAD segments".to_string());
     }
     Ok(ParsedElf {
+        phoff: e_phoff,
+        phnum: e_phnum,
         e_type,
         loads,
         dynamic,
@@ -1250,6 +1270,22 @@ impl ElfLoader {
         let file = fs::read(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
         let parsed = parse_elf(&file)?;
         let mapping = map_elf(&parsed)?;
+        {
+            // Program headers live in the first PT_LOAD's file range (offset 0 in practice).
+            let first = parsed.loads.first();
+            let phdr = match first {
+                Some(l) if parsed.phoff >= l.p_offset => {
+                    mapping.load_bias.wrapping_add(l.p_vaddr).wrapping_add(parsed.phoff - l.p_offset)
+                }
+                _ => mapping.load_bias.wrapping_add(parsed.phoff),
+            };
+            MODULES.lock().unwrap_or_else(|e| e.into_inner()).push(GuestModule {
+                base: mapping.load_bias,
+                path: path.to_string(),
+                phdr,
+                phnum: parsed.phnum,
+            });
+        }
 
         let result = (|| -> Result<usize, String> {
             let base_snap = LibSnap {
@@ -1375,12 +1411,24 @@ impl ElfLoader {
                 }
                 match find_dependency(inner, path, ns, dep) {
                     Some(dep_path) => {
+                        // A dependency that is not an AArch64 ELF is a native (host) system
+                        // library (liblog, libandroid, libEGL, ...): open it natively and let
+                        // guest imports resolve to the host implementation.
+                        if sys::elf_machine(&dep_path).is_some_and(|m| m != EM_AARCH64) {
+                            let _ = sys::host_dlopen(&dep_path) || sys::host_dlopen(dep);
+                            continue;
+                        }
                         let h = self.load_inner(inner, &dep_path, ns, depth + 1)?;
                         if !needed_handles.contains(&h) {
                             needed_handles.push(h);
                         }
                     }
-                    None => missing.push(dep.clone()),
+                    None => {
+                        // Not in any guest search path: maybe a native system library.
+                        if !sys::host_dlopen(dep) {
+                            missing.push(dep.clone());
+                        }
+                    }
                 }
             }
             if let Some(lib) = inner.libs.get_mut(&handle) {

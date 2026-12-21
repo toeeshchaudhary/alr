@@ -29,6 +29,7 @@ extern "C" {
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
 }
 
 /// `RTLD_DEFAULT` on glibc/bionic.
@@ -91,7 +92,49 @@ pub fn host_dlsym(name: &str) -> u64 {
         return 0;
     };
     let p = unsafe { dlsym(RTLD_DEFAULT, cname.as_ptr()) };
-    p as usize as u64
+    if !p.is_null() {
+        return p as usize as u64;
+    }
+    // Host (x86-64) libraries opened on behalf of guest DT_NEEDED entries.
+    let handles = HOST_LIBS.lock().unwrap_or_else(|e| e.into_inner());
+    for &h in handles.iter() {
+        let p = unsafe { dlsym(h as *mut c_void, cname.as_ptr()) };
+        if !p.is_null() {
+            return p as usize as u64;
+        }
+    }
+    0
+}
+
+static HOST_LIBS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Open a native (host-architecture) library by path or soname so that guest imports of its
+/// symbols resolve to the host implementation. Returns false if it cannot be opened.
+pub fn host_dlopen(name: &str) -> bool {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    let h = unsafe { dlopen(cname.as_ptr(), 2 | 0x100) }; // RTLD_NOW | RTLD_GLOBAL
+    if h.is_null() {
+        return false;
+    }
+    let mut v = HOST_LIBS.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&(h as usize)) {
+        v.push(h as usize);
+    }
+    true
+}
+
+/// e_machine of an ELF file, if it is one.
+pub fn elf_machine(path: &str) -> Option<u16> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = [0u8; 20];
+    f.read_exact(&mut h).ok()?;
+    if &h[..4] != b"\x7fELF" {
+        return None;
+    }
+    Some(u16::from_le_bytes([h[18], h[19]]))
 }
 
 // Keep an atomic available so tests can observe mmap accounting without extra
