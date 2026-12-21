@@ -225,7 +225,7 @@ fn exec_compare_cond(
 
 /// `FMOV <Fd>, #imm8`: expand the 8-bit VFP immediate for the requested
 /// precision (Arm ARM VFPExpandImm).
-fn expand_imm(ft: FpType, imm8: u8) -> u64 {
+pub(crate) fn expand_imm(ft: FpType, imm8: u8) -> u64 {
     let sign = ((imm8 >> 7) & 1) as u64;
     let b6 = ((imm8 >> 6) & 1) as u64;
     let b54 = ((imm8 >> 4) & 3) as u64;

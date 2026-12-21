@@ -959,6 +959,15 @@ impl Gen {
                 }
                 Some(false)
             }
+            Insn::FpMovImm { ftype, imm8, rd } if matches!(ftype, FpType::S | FpType::D) => {
+                let v = crate::fpu::expand_imm(ftype, imm8);
+                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
+                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
+                self.imm64(RAX, v);
+                self.c.mov_mr(lo, R64(RAX));
+                self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                Some(false)
+            }
             Insn::SimdModifiedImm { q, op, cmode, o2, imm8, rd } => {
                 // MOVI/MVNI/FMOV-vector write a constant; ORR/BIC read the destination. Evaluate the
                 // interpreter's semantics at translation time with two different old values: if the

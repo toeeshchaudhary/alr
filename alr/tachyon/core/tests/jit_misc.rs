@@ -97,3 +97,17 @@ fn fp_register_offset_loads_and_stores() {
         44,
     );
 }
+
+#[test]
+fn fmov_immediate() {
+    check(
+        &[
+            &["fmov s1, #1.0"],
+            &["fmov d2, #-2.5"],
+            &["fmov s3, #0.125", "fmov d4, #31.0"],
+            &["fmov d5, #-0.5", "fmov s5, #8.0"],
+        ],
+        8,
+        0x1f0a,
+    );
+}
