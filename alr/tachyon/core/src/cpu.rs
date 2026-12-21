@@ -16,8 +16,12 @@ pub struct Cpu {
     pub fpsr: u64,
     pub v: [u128; 32],
     pub tpidr_el0: u64,
-    /// Exclusive monitor: (address, size in bytes, value observed by the load-exclusive).
-    pub excl: Option<(u64, u8, u128)>,
+    /// Exclusive monitor, flat so JIT code can reach it: armed address (0 = disarmed), size in
+    /// bytes, and the value (low/high halves) observed by the load-exclusive.
+    pub xaddr: u64,
+    pub xsize: u64,
+    pub xval_lo: u64,
+    pub xval_hi: u64,
     /// Set when the thread executed exit/exit_group; the run loop stops.
     pub exit: Option<i32>,
     /// Shared per-process state (is_guest predicate, guest signal-handler table, exit
@@ -38,7 +42,10 @@ impl Default for Cpu {
             fpsr: 0,
             v: [0; 32],
             tpidr_el0: 0,
-            excl: None,
+            xaddr: 0,
+            xsize: 0,
+            xval_lo: 0,
+            xval_hi: 0,
             exit: None,
             proc: None,
             clear_child_tid: 0,
@@ -47,6 +54,28 @@ impl Default for Cpu {
 }
 
 impl Cpu {
+    /// Arm the exclusive monitor.
+    pub fn excl_arm(&mut self, addr: u64, size: u8, val: u128) {
+        self.xaddr = addr;
+        self.xsize = size as u64;
+        self.xval_lo = val as u64;
+        self.xval_hi = (val >> 64) as u64;
+    }
+
+    /// Disarm the monitor, returning what was armed (address, size, observed value).
+    pub fn excl_take(&mut self) -> Option<(u64, u8, u128)> {
+        if self.xaddr == 0 {
+            return None;
+        }
+        let r = (self.xaddr, self.xsize as u8, self.xval_lo as u128 | (self.xval_hi as u128) << 64);
+        self.xaddr = 0;
+        Some(r)
+    }
+
+    pub fn excl_clear(&mut self) {
+        self.xaddr = 0;
+    }
+
     /// Read general register `r` where 31 means XZR.
     #[inline(always)]
     pub fn rx(&self, r: u8) -> u64 {

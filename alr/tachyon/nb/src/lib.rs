@@ -219,6 +219,11 @@ mod crash {
         // SIGPWR: log this thread's guest backtrace (debugging hangs), then carry on.
         let tid = unsafe { tid() };
         let bt = crate::diag::guest_backtrace();
+        let total: u64 = tachyon_core::jit::fallback_report(usize::MAX).iter().map(|e| e.0).sum();
+        super::trace(&format!("[tachyon-stats] interpreter fallbacks so far: {total}"));
+        for (n, w) in tachyon_core::jit::fallback_report(25) {
+            super::trace(&format!("[tachyon-stats] {n:>10}  {w:08x}"));
+        }
         super::trace(&format!("[tachyon-dump] tid {tid}: {bt}"));
         true
     }
@@ -282,6 +287,7 @@ mod crash {
             for sig in [11, 7, 4, 8, 6] {
                 add(sig, &act);
             }
+            tachyon_core::jit::set_fallback_stats(true);
             let dump = SigchainAction { f: dump_handler, mask: 0, flags: 0 };
             add(30, &dump); // SIGPWR
         }

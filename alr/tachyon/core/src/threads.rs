@@ -282,7 +282,7 @@ pub fn spawn(proc: &Arc<Process>, parent: &Cpu, s: ThreadSpawn) -> i64 {
         child.sp = s.child_stack;
     }
     child.pc = s.entry_pc;
-    child.excl = None; // exclusive monitor is per-thread
+    child.excl_clear(); // exclusive monitor is per-thread
     child.exit = None;
     child.clear_child_tid = if s.flags & CLONE_CHILD_CLEARTID != 0 { s.child_tid } else { 0 };
     child.proc = Some(proc.clone());

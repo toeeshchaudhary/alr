@@ -40,9 +40,38 @@ thread_local! {
     static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
 }
 
+static STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FALLBACK_HIST: std::sync::OnceLock<std::sync::Mutex<HashMap<u32, (u64, u32)>>> =
+    std::sync::OnceLock::new();
+
+fn fallback_hist() -> &'static std::sync::Mutex<HashMap<u32, (u64, u32)>> {
+    FALLBACK_HIST.get_or_init(Default::default)
+}
+
+/// Enable or disable counting of instructions that fall back to the interpreter.
+pub fn set_fallback_stats(on: bool) {
+    STATS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `top` most frequent interpreter-fallback instruction classes: `(count, example word)`.
+/// A class is the encoding with the register fields masked out.
+pub fn fallback_report(top: usize) -> Vec<(u64, u32)> {
+    let h = fallback_hist().lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<(u64, u32)> = h.values().copied().collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.truncate(top);
+    v
+}
+
 /// Helper called from generated code for instructions without a template.
 extern "C" fn jit_step(cpu: *mut Cpu) -> u32 {
     let cpu = unsafe { &mut *cpu };
+    if STATS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let word = unsafe { std::ptr::read_unaligned(cpu.pc as *const u32) };
+        let mut h = fallback_hist().lock().unwrap_or_else(|e| e.into_inner());
+        let e = h.entry(word & 0xFFE0_FC00).or_insert((0, word));
+        e.0 += 1;
+    }
     match cpu.step() {
         Ok(()) => cpu.exit.is_some() as u32,
         Err(f) => {
@@ -714,6 +743,70 @@ impl Gen {
                 }
                 Some(false)
             }
+            Insn::LoadStoreAcquireRelease { size, load, ordered: true, rt, rn } if size != MemSize::Q => {
+                self.ld_sp(RAX, rn);
+                if load {
+                    // x86 loads already have acquire semantics.
+                    self.mem_access(size, MemKind::Load, Mem::base(R64(RAX)), rt);
+                } else {
+                    // Release store followed by acquire load must not reorder (RCsc): use xchg.
+                    self.ld(RDX, rt);
+                    let m = Mem::base(R64(RAX));
+                    match size {
+                        MemSize::B => self.c.xchg_mr(m, R8(RDX)),
+                        MemSize::H => self.c.xchg_mr(m, R16(RDX)),
+                        MemSize::W => self.c.xchg_mr(m, R32(RDX)),
+                        _ => self.c.xchg_mr(m, R64(RDX)),
+                    }
+                }
+                Some(false)
+            }
+            Insn::LoadStoreExclusive { size, load, pair: false, rs, rt, rn, .. } if size != MemSize::Q => {
+                let bytes: i64 = match size {
+                    MemSize::B => 1,
+                    MemSize::H => 2,
+                    MemSize::W => 4,
+                    _ => 8,
+                };
+                let (xaddr, xsize, xlo) = (
+                    cpu_mem(offset_of!(Cpu, xaddr) as i32),
+                    cpu_mem(offset_of!(Cpu, xsize) as i32),
+                    cpu_mem(offset_of!(Cpu, xval_lo) as i32),
+                );
+                if load {
+                    self.ld_sp(RAX, rn);
+                    self.mem_access(size, MemKind::Load, Mem::base(R64(RAX)), rt); // value stays in RDX
+                    self.c.mov_mr(xaddr, R64(RAX));
+                    self.c.mov_mr(xlo, R64(RDX));
+                    self.c.mov_mi(xsize, tachyon_x86emit::Width::Q, bytes);
+                } else {
+                    let (fail, done) = (self.c.new_label(), self.c.new_label());
+                    self.ld_sp(RSI, rn);
+                    self.c.cmp_rm(R64(RSI), xaddr);
+                    self.c.jcc_label(X::NE, fail);
+                    self.c.mov_ri(R32(RCX), bytes);
+                    self.c.cmp_rm(R64(RCX), xsize);
+                    self.c.jcc_label(X::NE, fail);
+                    self.c.mov_rm(R64(RAX), xlo);
+                    self.ld(RDX, rt);
+                    let m = Mem::base(R64(RSI));
+                    match size {
+                        MemSize::B => self.c.lock_cmpxchg_mr(m, R8(RDX)),
+                        MemSize::H => self.c.lock_cmpxchg_mr(m, R16(RDX)),
+                        MemSize::W => self.c.lock_cmpxchg_mr(m, R32(RDX)),
+                        _ => self.c.lock_cmpxchg_mr(m, R64(RDX)),
+                    }
+                    self.c.setcc(X::NE, R8(RAX));
+                    self.c.movzx_r32_r8(R32(RAX), R8(RAX));
+                    self.c.jmp_label(done);
+                    self.c.bind_label(fail);
+                    self.c.mov_ri(R32(RAX), 1);
+                    self.c.bind_label(done);
+                    self.c.mov_mi(xaddr, tachyon_x86emit::Width::Q, 0); // monitor is consumed either way
+                    self.st(RAX, rs);
+                }
+                Some(false)
+            }
             Insn::Branch { link, offset } => {
                 if link {
                     self.imm64(RDX, pc + 4);
@@ -768,14 +861,22 @@ impl Gen {
                 Some(true)
             }
             Insn::Hints { .. } | Insn::MsrImm { .. } | Insn::Sys { .. } => Some(false),
-            Insn::Barrier { kind, .. } => {
-                if matches!(kind, tachyon_a64::BarrierKind::Dmb | tachyon_a64::BarrierKind::Dsb) {
+            Insn::Barrier { kind, .. } => match kind {
+                tachyon_a64::BarrierKind::Dmb | tachyon_a64::BarrierKind::Dsb => {
                     self.c.mfence();
                     Some(false)
-                } else {
-                    None
                 }
-            }
+                tachyon_a64::BarrierKind::Isb => {
+                    // Mostly seen in spin-wait loops: `pause` is the x86 spin hint.
+                    self.c.pause();
+                    Some(false)
+                }
+                tachyon_a64::BarrierKind::Clrex => {
+                    self.c.mov_mi(cpu_mem(offset_of!(Cpu, xaddr) as i32), tachyon_x86emit::Width::Q, 0);
+                    Some(false)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

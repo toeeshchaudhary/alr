@@ -540,16 +540,16 @@ impl Cpu {
                             let b = load_raw(addr + sz as u64, size);
                             self.wx(rt, a as u64);
                             self.wx(rt2, b as u64);
-                            self.excl = Some((addr, sz * 2, a | (b << (8 * sz as u32))));
+                            self.excl_arm(addr, sz * 2, a | (b << (8 * sz as u32)));
                         } else {
                             let v = load_raw(addr, size);
                             self.wx(rt, v as u64);
-                            self.excl = Some((addr, sz, v));
+                            self.excl_arm(addr, sz, v);
                         }
                     } else {
                         // Store-exclusive succeeds only if the monitor is armed for this
                         // address and memory still holds the value the load observed.
-                        let ok = match self.excl.take() {
+                        let ok = match self.excl_take() {
                             Some((a, s, old)) if a == addr && !pair && s == sz => {
                                 let new = self.rx(rt) as u128 & mask_of(sz);
                                 cas_raw(addr, sz, old & mask_of(sz), new)
@@ -626,7 +626,7 @@ impl Cpu {
             Insn::MsrImm { .. } | Insn::Sys { .. } | Insn::Hints { .. } => {}
             Insn::Barrier { kind, .. } => {
                 if kind == BarrierKind::Clrex {
-                    self.excl = None;
+                    self.excl_clear();
                 }
                 // x86 TSO already orders everything except store->load; DMB/DSB need a fence.
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
