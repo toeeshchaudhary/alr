@@ -113,6 +113,8 @@ build_so() { # src out extra-ldflags...
 build_so "$ROOT/alr/platform/bootstrap/priority.c" "$OUT/libalr_priority.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/priority.map"
 build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
+build_so "$ROOT/alr/platform/bootstrap/surface_alr.c" "$OUT/libalr_surface.so" \
+  -L"$S/system/lib64" -landroid -lnativewindow -Wl,-soname,libalr_surface.so
 build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so
 build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$OUT/libselinux_shim.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/selinux_shim.map"

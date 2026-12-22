@@ -138,6 +138,8 @@ struct State {
     held: std::collections::BTreeSet<u32>,
     configured: bool,
     close_requested: bool,
+    /// The size being asked of the compositor, and until when.
+    asking: Option<((i32, i32), Instant)>,
     keys_received: u32,
     last_key: Option<u32>,
     pending_size: Option<(i32, i32)>,
@@ -552,6 +554,14 @@ fn android_key(scan: u32) -> Option<u32> {
 }
 
 impl State {
+    /// A floating window's size is the client's to choose, but a compositor may have its own default
+    /// (or a rule of the user's for every app) in mind. Size limits are the request it honours.
+    fn ask_size(&mut self, toplevel: &XdgToplevel, (w, h): (i32, i32)) {
+        toplevel.set_min_size(w, h);
+        toplevel.set_max_size(w, h);
+        self.asking = Some(((w, h), Instant::now() + Duration::from_millis(700)));
+    }
+
     /// Hand the editor an event: pointer position and window size in window pixels.
     fn edit(&mut self, f: impl FnOnce(&mut Controls, (f32, f32), f32, f32)) {
         let (at, (w, h)) = (self.pointer_at, self.surface_size);
@@ -752,6 +762,9 @@ impl Dispatch<XdgToplevel, ()> for State {
                 height,
                 ..
             } => {
+                if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
+                    eprintln!("alr-window: configure {width}x{height}");
+                }
                 if width > 0 && height > 0 && state.default_size != Some((width, height)) {
                     state.pending_size = Some((width, height));
                 }
@@ -1224,8 +1237,32 @@ pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
     present(opts, None, None, false, None)
 }
 
+/// The frame's size as the runtime last published it: it swaps the two when an app turns the screen.
+fn published_size(frame: &std::path::Path) -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(frame.with_file_name("frame.size")).ok()?;
+    let (w, h) = text.trim().split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?)).filter(|(w, h)| (1..=4096).contains(w) && (1..=4096).contains(h))
+}
+
+/// The largest size with the frame's proportions inside `(w, h)`.
+fn fit(frame: (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+    let (fw, fh, w, h) = (frame.0.max(1) as i64, frame.1.max(1) as i64, w.max(1) as i64, h.max(1) as i64);
+    if fw * h > w * fh { (w as i32, (fh * w / fw).max(1) as i32) } else { ((fw * h / fh).max(1) as i32, h as i32) }
+}
+
+/// On-screen size of a new or turned window: the frame's own, shrunk to fit a laptop screen (a
+/// 720x1600 phone frame opens 405x900). ALR_WINDOW_MAX_HEIGHT overrides the 900 px cap.
+fn window_size(frame: (i32, i32)) -> (i32, i32) {
+    let cap: i32 = std::env::var("ALR_WINDOW_MAX_HEIGHT").ok().and_then(|v| v.parse().ok())
+        .filter(|v| (120..=8192).contains(v)).unwrap_or(900);
+    let (w, h) = (frame.0.max(160), frame.1.max(120));
+    let (cw, ch) = fit((w, h), (cap * 16 / 9, cap));
+    if cw < w { (cw, ch) } else { (w, h) }
+}
+
 pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: bool, package: Option<&str>) -> Result<WindowReport, String> {
     let t0 = Instant::now();
+    let frame = std::cell::Cell::new(stream.and_then(published_size).unwrap_or((opts.width, opts.height)));
     let conn = Connection::connect_to_env().map_err(|e| {
         format!("Wayland connect failed ({e}); is WAYLAND_DISPLAY set and a compositor running?")
     })?;
@@ -1260,13 +1297,13 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         }
         state.viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
         if let Some(path) = stream {
-            state.image_size = (opts.width, opts.height);
+            state.image_size = frame.get();
             state.surface_size = state.image_size;
             state.input = Some(File::options().append(true).open(path.with_file_name("input.events"))
                 .map_err(|e| format!("open input stream: {e}"))?);
         }
         if let (true, Some(package)) = (stream.is_some(), package) {
-            let mut c = Controls::load(package, opts.width, opts.height);
+            let mut c = Controls::load(package, frame.get().0, frame.get().1);
             if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
             state.controls = Some(c);
             state.constraints = globals.bind(&qh, 1..=1, ()).ok();
@@ -1299,20 +1336,14 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     // which would override the phone-shaped size below. Later configures (user resizes, tiling) apply.
     state.default_size = state.pending_size.take();
 
-    // Initial on-screen size: the frame's aspect ratio, shrunk to fit a laptop screen
-    // (a 720x1600 phone frame opens ~405x900). ALR_WINDOW_MAX_HEIGHT overrides the 900 px cap.
-    let (mut w, mut h) = {
-        let cap_h: i64 = std::env::var("ALR_WINDOW_MAX_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
-        let (fw, fh) = (opts.width.max(160) as i64, opts.height.max(120) as i64);
-        if fh > cap_h { (((fw * cap_h) / fh).max(160) as i32, cap_h as i32) } else { (fw as i32, fh as i32) }
-    };
+    let (mut w, mut h) = window_size(frame.get());
     state.surface_size = (w, h); // pointer positions are scaled from this to the frame
     // MangoHud needs a Vulkan swapchain; without the overlay (or if this fails) frames use wl_shm.
     let mut gpu = if mangohud && stream.is_some() {
         use crate::gpu_present::GpuPresenter;
         // SAFETY: `conn` and `surface` outlive the presenter, which is dropped before teardown.
         match unsafe { GpuPresenter::new(conn.backend().display_ptr().cast(), surface.id().as_ptr().cast(),
-            (opts.width, opts.height), (w, h)) } {
+            frame.get(), (w, h)) } {
             Ok(g) => Some(g),
             Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); None }
         }
@@ -1348,7 +1379,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             create_shm_slot(shm, qh, w, h)?
         };
         if let Some(rgba) = image {
-            scale_image_full(slot.pixels(), w, h, opts.width, opts.height, rgba);
+            scale_image_full(slot.pixels(), w, h, frame.get().0, frame.get().1, rgba);
         } else {
             render_frame(slot.pixels(), w, h, &opts.title, &opts.draw_ops);
         }
@@ -1382,7 +1413,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     }
     let mut free: Vec<ShmSlot> = Vec::new();
     let mut file_slots: Vec<FileSlot> = Vec::new();
-    let mut read_buf = vec![0u8; (opts.width.max(0) as usize * opts.height.max(0) as usize * 4).max(1)];
+    if stream.is_some() { state.ask_size(&toplevel, (w, h)); }
+    let mut read_buf = vec![0u8; (frame.get().0.max(0) as usize * frame.get().1.max(0) as usize * 4).max(1)];
     let mut frame_watch = stream.and_then(watch_frame_file);
     let mut image_ready = stream.is_some();
     let mut have_image = false;
@@ -1437,6 +1469,43 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 let stamp = frame_file_stamp(path);
                 if stamp.is_some() && stamp != poll_stamp {
                     image_ready = true;
+                }
+            }
+        }
+        // Another size than the one asked for only counts once the compositor had time to agree:
+        // it may tile the window, or show it full screen.
+        let held = match state.asking {
+            Some((size, until)) => {
+                let agreed = state.pending_size == Some(size);
+                if agreed || Instant::now() >= until {
+                    state.asking = None;
+                    toplevel.set_min_size(0, 0); // resizable by hand again
+                    toplevel.set_max_size(0, 0);
+                    surface.commit();
+                    None
+                } else {
+                    state.pending_size.take()
+                }
+            }
+            None => None,
+        };
+        // The app turned its screen: the window turns with it.
+        if let Some(size) = stream.filter(|_| image_ready).and_then(published_size).filter(|s| *s != frame.get()) {
+            frame.set(size);
+            state.image_size = size;
+            if let Some(c) = state.controls.as_mut() { c.set_frame(size.0, size.1); }
+            state.flush_controls();
+            read_buf.resize(size.0 as usize * size.1 as usize * 4, 0);
+            (w, h) = window_size(size);
+            state.surface_size = (w, h);
+            state.pending_size = None;
+            state.ask_size(&toplevel, (w, h));
+            if gpu.take().is_some() {
+                // SAFETY: as above; the old presenter is gone.
+                match unsafe { crate::gpu_present::GpuPresenter::new(conn.backend().display_ptr().cast(),
+                    surface.id().as_ptr().cast(), size, (w, h)) } {
+                    Ok(g) => gpu = Some(g),
+                    Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); direct_active = false; }
                 }
             }
         }
@@ -1524,7 +1593,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 let mut opened = None;
                 if let Ok(file) = File::options().read(true).write(true).open(path) {
                     let len = file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
-                    let expected = opts.width as usize * opts.height as usize * 4;
+                    let expected = frame.get().0 as usize * frame.get().1 as usize * 4;
                     if len == expected {
                         if let Ok(fd) = file.try_clone() {
                             let fd: OwnedFd = fd.into();
@@ -1532,9 +1601,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                             let busy = Arc::new(AtomicBool::new(true));
                             let buffer = pool.create_buffer(
                                 0,
-                                opts.width,
-                                opts.height,
-                                opts.width * 4,
+                                frame.get().0,
+                                frame.get().1,
+                                frame.get().0 * 4,
                                 format,
                                 &qh,
                                 busy.clone(),
@@ -1602,6 +1671,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
+        if state.pending_size.is_none() { state.pending_size = held; }
         let focused = state.focused;
         if let Some(c) = state.controls.as_mut() {
             use crate::controls::gamepad::Event::{Connected, Disconnected};

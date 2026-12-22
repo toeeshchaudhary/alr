@@ -86,8 +86,11 @@ impl Controls {
         self.ui.chosen = None;
         self.ui.zones.clear();
         if !open {
+            if !self.profile.items.is_empty() {
+                self.profile.enabled = true; // whoever just placed controls wants to use them
+                self.ui.say("Controls saved and on. F2 turns them off");
+            }
             self.save();
-            if !self.profile.items.is_empty() { self.ui.say("Controls saved"); }
         }
     }
 
@@ -528,9 +531,10 @@ mod tests {
         for k in [36, 35, 37, 38] { c.ui_key(k); }
         assert_eq!(c.profile.items[1].keys, [36, 35, 37, 38]);
         assert_eq!(c.profile.items[0].keys[0], 0);
+        c.profile.enabled = false; // F2 pressed at some point before
         c.ui_key(1);
         assert!(!c.ui.open);
-        assert!(c.key(36, true));
+        assert!(c.key(36, true), "a layout made in the editor works right after closing it");
         assert_eq!(c.out[0].0, super::super::REC_TOUCH);
     }
 

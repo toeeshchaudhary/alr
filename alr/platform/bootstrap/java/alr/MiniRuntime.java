@@ -40,10 +40,11 @@ public class MiniRuntime {
         }
         return 60.0f;
     }
-    private static final int FRAME_W = dimension("ALR_FRAME_WIDTH", 800);
-    private static final int FRAME_H = dimension("ALR_FRAME_HEIGHT", 600);
-    /** Screen density: ALR_FRAME_DENSITY, else a phone-like 320 dpi for portrait frames, 160 otherwise. */
-    private static final int DENSITY = dimension("ALR_FRAME_DENSITY", FRAME_H > FRAME_W ? 320 : 160);
+    /** Frame size; Rotation swaps the two. */
+    static volatile int frameW = dimension("ALR_FRAME_WIDTH", 800), frameH = dimension("ALR_FRAME_HEIGHT", 600);
+    /** Screen density: ALR_FRAME_DENSITY, else what makes a portrait frame a 360 dp wide phone, 160 otherwise. */
+    private static final int DENSITY = dimension("ALR_FRAME_DENSITY",
+            frameH > frameW ? Math.max(160, frameW * 160 / 360) : 160);
 
     private static int dimension(String name, int fallback) {
         try {
@@ -97,7 +98,8 @@ public class MiniRuntime {
 
     static int bppForPixelFormat(int format) {
         switch (format) {
-            case 0x38: return 1; // R_8
+            case 0x38: case 0x23: case 0x32315659: return 1; // R_8; YCBCR_420_888 and YV12: per luma sample
+            case 0x36: return 2; // YCBCR_P010
             case 0x4: case 0x10: case 0x11: case 0x14: case 0x30: case 0x39: return 2;
             case 0x3: return 3; // RGB_888
             case 0x16: case 0x3a: case 0x3b: return 8; // RGBA_FP16, RG_1616_UINT, RGBA_10101010
@@ -162,8 +164,10 @@ public class MiniRuntime {
                         reply.writeException(new IllegalArgumentException("Invalid buffer descriptor"));
                         return true;
                     }
-                    int stride = width;
-                    long bytes = (long) stride * height;
+                    // 4:2:0 video, laid out by mapper_alr.c: chroma after luma, half as many rows.
+                    boolean yuv = format == 0x23 || format == 0x36 || format == 0x32315659;
+                    int stride = yuv ? (width + 31) & ~31 : width;
+                    long bytes = (long) stride * (yuv ? height + (height + 1L) / 2 : height);
                     int bpp = bppForPixelFormat(format);
                     if (width <= 0 || height <= 0 || layerCount <= 0 || count < 1 || count > 64
                             || bytes > Integer.MAX_VALUE / bpp / layerCount) {
@@ -240,7 +244,7 @@ public class MiniRuntime {
     private static volatile Bundle hostedMetadata;
     private static volatile int hostedAppTheme;
     /** The manifest's network policy: cleartext flag and networkSecurityConfig resource. */
-    private static volatile int hostedNetworkFlags;
+    private static volatile int hostedManifestFlags;
     private static volatile int hostedNetworkConfig;
     /** Manifest activities of the hosted app by class name (for in-app startActivity). */
     static final java.util.Map<String, ActivityInfo> hostedActivities =
@@ -313,7 +317,7 @@ public class MiniRuntime {
         if (pkg.equals(System.getenv("ALR_APP_PKG"))) {
             Bundle metadata = hostedMetadata;
             if (metadata != null) appInfo.metaData = new Bundle(metadata);
-            appInfo.flags |= hostedNetworkFlags;
+            appInfo.flags |= hostedManifestFlags;
             if (hostedNetworkConfig != 0) setField(appInfo, "networkSecurityConfigRes", hostedNetworkConfig);
             applySplits(appInfo);
             appInfo.className = System.getenv("ALR_APPLICATION_CLASS");
@@ -1030,19 +1034,22 @@ public class MiniRuntime {
         setField(info, "type", 1); // TYPE_INTERNAL
         setField(info, "uniqueId", "local:0");
         setField(info, "ownerPackageName", "android");
-        setField(info, "appWidth", FRAME_W);
-        setField(info, "appHeight", FRAME_H);
-        setField(info, "logicalWidth", FRAME_W);
-        setField(info, "logicalHeight", FRAME_H);
+        setField(info, "appWidth", frameW);
+        setField(info, "appHeight", frameH);
+        setField(info, "logicalWidth", frameW);
+        setField(info, "logicalHeight", frameH);
         setField(info, "logicalDensityDpi", DENSITY);
         setField(info, "physicalXDpi", (float) DENSITY);
         setField(info, "physicalYDpi", (float) DENSITY);
-        setField(info, "rotation", 0);
+        boolean turned = Rotation.turned();
+        setField(info, "rotation", turned ? 1 : 0);
         setField(info, "state", 2); // STATE_ON
         Class<?> modeCls = Class.forName("android.view.Display$Mode");
         Constructor<?> mc = modeCls.getDeclaredConstructor(int.class, int.class, int.class, float.class);
         mc.setAccessible(true);
-        Object mode = mc.newInstance(1, FRAME_W, FRAME_H, DISPLAY_REFRESH);
+        // Modes are those of the panel, which does not turn.
+        int modeW = turned ? frameH : frameW, modeH = turned ? frameW : frameH;
+        Object mode = mc.newInstance(1, modeW, modeH, DISPLAY_REFRESH);
         java.util.List<Object> modes = new java.util.ArrayList<>();
         modes.add(mode);
         // Opt-in experiment only: ALR_EXTRA_DISPLAY_MODES=90,120,240 appends
@@ -1057,7 +1064,7 @@ public class MiniRuntime {
                     float hz = Float.parseFloat(part.trim());
                     if (!(hz >= 1 && hz <= 1000) || seen.contains(hz)) continue;
                     seen.add(hz);
-                    modes.add(mc.newInstance(modes.size() + 1, FRAME_W, FRAME_H, hz));
+                    modes.add(mc.newInstance(modes.size() + 1, modeW, modeH, hz));
                 } catch (NumberFormatException ignored) {}
             }
         }
@@ -1097,13 +1104,20 @@ public class MiniRuntime {
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
                 if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
-                if (code != 8 && code != 10 && code != 65) {
+                if (code != 2 && code != 8 && code != 10 && code != 65) {
                     Log.d(TAG, "unsupported composer transaction " + code);
                     return super.onTransact(code, data, reply, flags);
                 }
                 data.enforceInterface(descriptor);
                 reply.writeNoException();
-                if (code == 8) { // getSupportedFrameTimestamps
+                if (code == 2) { // createDisplayEventConnection
+                    try {
+                        reply.writeStrongBinder(new VsyncChannel(Math.round(1_000_000_000.0 / DISPLAY_REFRESH)));
+                    } catch (java.io.IOException e) {
+                        Log.w(TAG, "no vsync channel: " + e);
+                        reply.writeStrongBinder(null);
+                    }
+                } else if (code == 8) { // getSupportedFrameTimestamps
                     reply.writeInt(0);
                 } else if (code == 10) { // getDisplayStats
                     long period = Math.round(1_000_000_000.0 / DISPLAY_REFRESH);
@@ -1512,7 +1526,6 @@ public class MiniRuntime {
             add.invoke(null, "content", makeContentService());
             add.invoke(null, "activity", activity);
             add.invoke(null, "package", pkgSvc);
-            final Object displayInfo = makeDisplayInfo();
             int wifiDisplayTxn = -1;
             try {
                 wifiDisplayTxn = (Integer) getStatic(Class.forName("android.hardware.display.IDisplayManager$Stub"),
@@ -1527,8 +1540,11 @@ public class MiniRuntime {
                     data.enforceInterface("android.hardware.display.IDisplayManager");
                     if (code == 1) { // getDisplayInfo(int)
                         data.readInt();
-                        reply.writeNoException();
-                        reply.writeTypedObject((android.os.Parcelable) displayInfo, 0);
+                        try {
+                            Object info = makeDisplayInfo();
+                            reply.writeNoException();
+                            reply.writeTypedObject((android.os.Parcelable) info, 0);
+                        } catch (Exception e) { throw new IllegalStateException(e); }
                         return true;
                     }
                     if (code == 2) { // getDisplayIds(boolean)
@@ -1846,6 +1862,7 @@ public class MiniRuntime {
             }
             add.invoke(null, "permission", SystemStubs.nativePermissionController());
             add.invoke(null, "media.player", SystemStubs.mediaPlayerService());
+            add.invoke(null, "media.resource_manager", SystemStubs.mediaResourceManager());
             Log.i(TAG, "addService(activity,package,+dummies) done");
             // Our libaaudio also carries AudioTrack natives that need no audioserver.
             try {
@@ -1956,7 +1973,13 @@ public class MiniRuntime {
                 if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null) {
                     hostedMetadata = parsed.applicationInfo.metaData;
                     hostedAppTheme = parsed.applicationInfo.theme;
-                    hostedNetworkFlags = parsed.applicationInfo.flags & ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC;
+                    hostedManifestFlags = parsed.applicationInfo.flags & (ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC
+                            // Without these the app counts as older than screen densities: bitmaps are taken for
+                            // 160 dpi ones and drawn too big.
+                            | ApplicationInfo.FLAG_SUPPORTS_SCREEN_DENSITIES | ApplicationInfo.FLAG_RESIZEABLE_FOR_SCREENS
+                            | ApplicationInfo.FLAG_SUPPORTS_SMALL_SCREENS | ApplicationInfo.FLAG_SUPPORTS_NORMAL_SCREENS
+                            | ApplicationInfo.FLAG_SUPPORTS_LARGE_SCREENS | ApplicationInfo.FLAG_SUPPORTS_XLARGE_SCREENS
+                            | ApplicationInfo.FLAG_SUPPORTS_RTL);
                     hostedNetworkConfig = getIntField(parsed.applicationInfo, "networkSecurityConfigRes");
                 }
                 // Keep the manifest's own ActivityInfo (theme, orientation, configChanges, ...):
@@ -1976,12 +1999,16 @@ public class MiniRuntime {
         if (appInfo == null) throw new IllegalStateException("No ApplicationInfo for " + pkg);
         Configuration config = new Configuration();
         config.setToDefaults();
-        config.densityDpi = DENSITY;
         config.fontScale = 1.0f;
-        config.screenWidthDp = FRAME_W * 160 / DENSITY;
-        config.screenHeightDp = FRAME_H * 160 / DENSITY;
-        config.smallestScreenWidthDp = Math.min(FRAME_W, FRAME_H) * 160 / DENSITY;
-        config.orientation = FRAME_W > FRAME_H ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
+        Rotation.launch(parsedActivity);
+        Rotation.describeFrame(config, DENSITY);
+        Rotation.inForce(config);
+        // A device never leaves these undefined. AppCompat sets the night mode it was told on the
+        // activity, reads it back and starts over while the two differ.
+        config.uiMode = Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO;
+        config.touchscreen = Configuration.TOUCHSCREEN_FINGER;
+        config.screenLayout = screenLayout(Math.max(config.screenWidthDp, config.screenHeightDp),
+                config.smallestScreenWidthDp);
         config.setLocale(java.util.Locale.US);
 
         Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
@@ -2097,6 +2124,8 @@ public class MiniRuntime {
         final int T_GET_DISPLAY_ID = (Integer) getStatic(accStub, "TRANSACTION_getDisplayId");
         final int T_FINISH = (Integer) getStatic(accStub, "TRANSACTION_finishActivity");
         final int T_FINISH_AFFINITY = (Integer) getStatic(accStub, "TRANSACTION_finishActivityAffinity");
+        final int T_GET_ORIENTATION = (Integer) getStatic(accStub, "TRANSACTION_getRequestedOrientation");
+        final int T_ORIENTATION = (Integer) getStatic(accStub, "TRANSACTION_setRequestedOrientation");
         Binder acc = new Binder() {
             @Override
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
@@ -2107,6 +2136,19 @@ public class MiniRuntime {
                     data.readStrongBinder();
                     reply.writeNoException();
                     reply.writeInt(0);
+                    return true;
+                }
+                if (code == T_ORIENTATION) {
+                    data.enforceInterface("android.app.IActivityClientController");
+                    Rotation.request(data.readStrongBinder(), data.readInt());
+                    if (reply != null) reply.writeNoException();
+                    return true;
+                }
+                if (code == T_GET_ORIENTATION) {
+                    data.enforceInterface("android.app.IActivityClientController");
+                    Integer asked = Rotation.requested(data.readStrongBinder());
+                    reply.writeNoException();
+                    reply.writeInt(asked != null ? asked : ai.screenOrientation);
                     return true;
                 }
                 if (code == T_FINISH || code == T_FINISH_AFFINITY) {
@@ -2226,7 +2268,8 @@ public class MiniRuntime {
     static volatile boolean everRendered;
 
     /** ALR_DEBUG_THREADS=1: 60 s (ALR_DEBUG_THREADS_SECONDS) after start, log the main looper's queue
-     *  and every non-idle thread; =all: every thread. Again whenever /data/alr-dump-threads appears. */
+     *  and every non-idle thread; =all: every thread. Again whenever /data/alr-dump-threads appears, then
+     *  with the activities' own dumps and a heap dump. */
     static void startThreadDiagnostics() {
         final String mode = System.getenv("ALR_DEBUG_THREADS"); // 1: busy threads only, all: every thread
         final boolean all = "all".equals(mode);
@@ -2239,7 +2282,9 @@ public class MiniRuntime {
                 java.io.File now = new java.io.File("/data/alr-dump-threads");
                 for (long due = android.os.SystemClock.uptimeMillis() + delay; ; ) {
                 while (!now.delete() && (due == 0 || android.os.SystemClock.uptimeMillis() < due)) Thread.sleep(500);
+                boolean asked = due == 0 || android.os.SystemClock.uptimeMillis() < due;
                 due = 0;
+                if (asked) dumpActivities();
                 android.os.Looper.getMainLooper().dump(new android.util.Printer() {
                     @Override public void println(String x) { Log.w(TAG, "mainq " + x); }
                 }, "");
@@ -2255,6 +2300,69 @@ public class MiniRuntime {
                 }
             } catch (Throwable t) { Log.w(TAG, "thread diagnostics failed: " + t); }
         }, "alr-thread-diag").start();
+    }
+
+    /** What `dumpsys activity` prints for each activity (with its fragments), and /data/alr-heap.hprof. */
+    private static void dumpActivities() {
+        try {
+            Object thread = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null);
+            java.lang.reflect.Field f = thread.getClass().getDeclaredField("mActivities");
+            f.setAccessible(true);
+            for (Object record : ((java.util.Map<?, ?>) f.get(thread)).values()) {
+                java.lang.reflect.Field af = record.getClass().getDeclaredField("activity");
+                af.setAccessible(true);
+                android.app.Activity activity = (android.app.Activity) af.get(record);
+                java.io.StringWriter out = new java.io.StringWriter();
+                java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try { activity.dump("", null, new java.io.PrintWriter(out, true), new String[0]); }
+                    catch (Throwable t) { out.append("failed: " + t); }
+                    if (activity.getWindow().peekDecorView() != null) dumpViews(activity.getWindow().peekDecorView(), 0);
+                    done.countDown();
+                });
+                done.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                for (String line : out.toString().split("\n")) Log.w(TAG, "dump " + line);
+            }
+            android.os.Debug.dumpHprofData("/data/alr-heap.hprof");
+            Log.w(TAG, "dump finished");
+        } catch (Throwable t) { Log.w(TAG, "activity dump failed: " + t); }
+    }
+
+    /** The platform's size classes (Configuration.reduceScreenLayout), from the screen's dp. */
+    private static int screenLayout(int longDp, int shortDp) {
+        int size = longDp < 470 ? Configuration.SCREENLAYOUT_SIZE_SMALL
+                : longDp >= 960 && shortDp >= 720 ? Configuration.SCREENLAYOUT_SIZE_XLARGE
+                : longDp >= 640 && shortDp >= 480 ? Configuration.SCREENLAYOUT_SIZE_LARGE
+                : Configuration.SCREENLAYOUT_SIZE_NORMAL;
+        boolean isLong = longDp >= 470 && longDp * 3 / 5 >= shortDp - 1;
+        return size | (isLong ? Configuration.SCREENLAYOUT_LONG_YES : Configuration.SCREENLAYOUT_LONG_NO);
+    }
+
+    /** ALR_DEBUG_HEAP_MB=n: when the Java heap passes n MB, log what the running threads do (three
+     *  times, 300 ms apart) and write /data/alr-heap.hprof. */
+    static void startHeapWatch() {
+        final String limit = System.getenv("ALR_DEBUG_HEAP_MB");
+        if (limit == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                Runtime rt = Runtime.getRuntime();
+                long bytes = Long.parseLong(limit) << 20;
+                while (rt.totalMemory() - rt.freeMemory() < bytes) Thread.sleep(50);
+                for (int n = 0; n < 3; n++) {
+                    for (java.util.Map.Entry<Thread, StackTraceElement[]> en : Thread.getAllStackTraces().entrySet()) {
+                        if (en.getKey().getState() != Thread.State.RUNNABLE || en.getValue().length == 0) continue;
+                        StringBuilder b = new StringBuilder("heap watch " + n + " " + en.getKey().getName());
+                        for (int i = 0; i < Math.min(en.getValue().length, 24); i++) b.append("\n   at ").append(en.getValue()[i]);
+                        Log.w(TAG, b.toString());
+                    }
+                    Thread.sleep(300);
+                }
+                android.os.Debug.dumpHprofData("/data/alr-heap.hprof");
+                Log.w(TAG, "heap watch: heap written");
+            } catch (Throwable e) { Log.w(TAG, "heap watch failed: " + e); }
+        }, "alr-heap-watch");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** ALR_DEBUG_BINDERFD=1: poll the process's /dev/binder descriptor; when it stops being binder, dump every thread. */
@@ -2303,6 +2411,7 @@ public class MiniRuntime {
     static void scheduleRender() {
         startBinderFdWatch();
         startThreadDiagnostics();
+        startHeapWatch();
         // Watchdog: a blocked main thread leaves no frame and no error; say where it is stuck.
         new Thread(() -> {
             try {
@@ -2361,9 +2470,7 @@ public class MiniRuntime {
                                             loadPostLaunchProbe(a);
                                             Log.i(TAG, "on screen: " + a.getClass().getName());
                                             try {
-                                                android.app.Instrumentation ins = new android.app.Instrumentation();
-                                                ins.callActivityOnStart(a);
-                                                ins.callActivityOnResume(a);
+                                                BackStack.resume(a);
                                             } catch (Throwable t) {
                                                 Log.e(TAG, "java lifecycle failed", t);
                                             }
@@ -2391,9 +2498,7 @@ public class MiniRuntime {
                     try {
                         // LaunchActivityItem alone stops at onCreate. Native event
                         // loops need START and RESUME before they process redraws.
-                        android.app.Instrumentation instrumentation = new android.app.Instrumentation();
-                        instrumentation.callActivityOnStart(nativeActivityObj);
-                        instrumentation.callActivityOnResume(nativeActivityObj);
+                        BackStack.resume(nativeActivityObj);
                         startNativeSurface(nativeActivityObj);
                     } catch (Throwable t) {
                         Log.e(TAG, "native lifecycle failed", t);
@@ -2431,6 +2536,7 @@ public class MiniRuntime {
         sb.append(v.getClass().getSimpleName()).append(' ').append(v.getWidth()).append('x').append(v.getHeight())
                 .append(" vis=").append(v.getVisibility()).append(" alpha=").append(v.getAlpha())
                 .append(" at=").append(v.getX()).append(',').append(v.getY());
+        if (v.isLayoutRequested()) sb.append(" layout-requested");
         if (v instanceof android.webkit.WebView) {
             android.webkit.WebView web = (android.webkit.WebView) v;
             if ("1".equals(System.getenv("ALR_DEBUG_WEBVIEW"))) // DevTools on @webview_devtools_remote_<pid>
@@ -2584,10 +2690,10 @@ public class MiniRuntime {
                             } catch (Throwable t) {
                                 Log.w(TAG, "stub input channel failed: " + t);
                             }
-                            SubWindows.answerFrames(args, FRAME_W, FRAME_H);
+                            SubWindows.answerFrames(args, frameW, frameH);
                             return 3; // ADD_FLAG_IN_TOUCH_MODE | ADD_FLAG_APP_VISIBLE
                         }
-                        if (n.startsWith("relayout")) SubWindows.answerFrames(args, FRAME_W, FRAME_H);
+                        if (n.startsWith("relayout")) SubWindows.answerFrames(args, frameW, frameH);
                         Class<?> rt = method.getReturnType();
                         if (rt == boolean.class) return false;
                         if (rt == int.class) return 0;
@@ -2725,6 +2831,34 @@ public class MiniRuntime {
         } catch (Throwable t) { Log.e(TAG, "logChoreographer", t); }
     }
 
+    /** What ViewRootImpl is to a decor: the parent that is not a View. Without one View.isShown() is
+     *  false in the whole window, so ImageViews keep their animated drawables paused and apps treat
+     *  their content as off screen. Layout and drawing need nothing from it: every frame does both. */
+    private static android.view.ViewParent rootParent(View decor) {
+        return (android.view.ViewParent) java.lang.reflect.Proxy.newProxyInstance(MiniRuntime.class.getClassLoader(),
+                new Class<?>[] {android.view.ViewParent.class}, (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "getChildVisibleRect": // (child, rect, offset): clip to the window
+                            return ((android.graphics.Rect) args[1]).intersect(0, 0, decor.getWidth(), decor.getHeight());
+                        case "focusSearch":
+                            return android.view.FocusFinder.getInstance().findNextFocus(
+                                    (android.view.ViewGroup) decor, (View) args[0], (Integer) args[1]);
+                        case "canResolveLayoutDirection": case "isLayoutDirectionResolved":
+                        case "canResolveTextDirection": case "isTextDirectionResolved":
+                        case "canResolveTextAlignment": case "isTextAlignmentResolved":
+                            return true;
+                        case "getTextDirection": return View.TEXT_DIRECTION_FIRST_STRONG;
+                        case "getTextAlignment": return View.TEXT_ALIGNMENT_GRAVITY;
+                        case "equals": return proxy == args[0];
+                        case "hashCode": return System.identityHashCode(proxy);
+                        case "toString": return "ALR root of " + decor;
+                        default:
+                            Class<?> r = method.getReturnType();
+                            return r == boolean.class ? (Object) false : r == int.class ? (Object) 0 : null;
+                    }
+                });
+    }
+
     static void attachDecor(android.app.Activity activity, View decor) {
         if (decor.isAttachedToWindow()) return;
         if (decor instanceof android.view.ViewGroup) {
@@ -2757,7 +2891,7 @@ public class MiniRuntime {
                         android.view.Display.class);
                 vc.setAccessible(true);
                 vri = vc.newInstance(activity, activity.getDisplay());
-                SubWindows.setFrames(vri, FRAME_W, FRAME_H);
+                SubWindows.setFrames(vri, frameW, frameH);
                 Log.i(TAG, "ViewRootImpl created");
             } catch (Throwable t) {
                 Log.e(TAG, "ViewRootImpl creation failed", t);
@@ -2766,6 +2900,11 @@ public class MiniRuntime {
                     new android.os.Handler(android.os.Looper.getMainLooper()), null, activity);
             Method dispatch = View.class.getDeclaredMethod("dispatchAttachedToWindow", ai, int.class);
             dispatch.setAccessible(true);
+            if (decor.getParent() == null) {
+                Method assign = View.class.getDeclaredMethod("assignParent", android.view.ViewParent.class);
+                assign.setAccessible(true);
+                assign.invoke(decor, rootParent(decor));
+            }
             // DecorView.onAttachedToWindow needs a real ViewRootImpl, so attach its children only.
             if (decor instanceof android.view.ViewGroup) {
                 android.view.ViewGroup g = (android.view.ViewGroup) decor;
@@ -2788,25 +2927,49 @@ public class MiniRuntime {
         }
     }
 
+    /**
+     * Measure and lay out, with a second pass for views that asked for layout during the first. Their
+     * request stops at a parent that is itself being laid out and then loses its mark, and later requests
+     * from below stop at the views still marked: that part of the window would never be laid out again.
+     */
+    private static void layoutDecor(View decor, int w, int h) {
+        for (int pass = 0; pass < 2; pass++) {
+            decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+            decor.layout(0, 0, w, h);
+            if (!markPathToRequests(decor)) return;
+        }
+    }
+
+    /** Mark every ancestor of a view that still wants layout; whether there is one. A view that is GONE
+     *  keeps its mark until it is shown, so it does not count. */
+    private static boolean markPathToRequests(View v) {
+        if (v.getVisibility() == View.GONE) return false;
+        boolean below = false;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) below |= markPathToRequests(g.getChildAt(i));
+        }
+        if (below && !v.isLayoutRequested()) v.forceLayout();
+        return below || v.isLayoutRequested();
+    }
+
     static void renderJavaDecor(android.app.Activity activity) throws Exception {
         View decor = activity.getWindow().getDecorView();
-        int w = FRAME_W, h = FRAME_H;
+        Rotation.follow(activity);
+        int w = frameW, h = frameH;
         installChoreographerShim();
         attachDecor(activity, decor);
-        decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
-        decor.layout(0, 0, w, h);
+        layoutDecor(decor, w, h);
         // ViewRootImpl.performTraversals normally fires these; listeners (androidx splash-screen
         // compat, layout-dependent setup) gate content on them.
         dispatchTreeObserver(decor, "dispatchOnGlobalLayout");
         boolean drawOk = dispatchTreeObserver(decor, "dispatchOnPreDraw");
         if (drawOk) { // a listener asked for another pass (content changed): lay out again
-            decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
-            decor.layout(0, 0, w, h);
+            layoutDecor(decor, w, h);
         }
         if (DUMP_VIEWS && dumpTick++ % 50 == 0) dumpViews(decor, 0);
-        if (decorBitmap == null) decorBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        if (decorBitmap == null || decorBitmap.getWidth() != w || decorBitmap.getHeight() != h) decorBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         else decorBitmap.eraseColor(0);
         Bitmap bmp = decorBitmap;
         Canvas canvas = new Canvas(bmp);
@@ -3266,10 +3429,10 @@ public class MiniRuntime {
             Thread.sleep(50);
         }
         Log.i(TAG, "native surface: handle=" + handle);
-        final ImageReader reader = ImageReader.newInstance(FRAME_W, FRAME_H, android.graphics.PixelFormat.RGBA_8888, 4);
+        final ImageReader reader = ImageReader.newInstance(frameW, frameH, android.graphics.PixelFormat.RGBA_8888, 4);
         activeNativeReader = reader;
         final Surface surface = reader.getSurface();
-        final android.graphics.Rect frame = new android.graphics.Rect(0, 0, FRAME_W, FRAME_H);
+        final android.graphics.Rect frame = new android.graphics.Rect(0, 0, frameW, frameH);
         SurfaceHolder holder = (SurfaceHolder) java.lang.reflect.Proxy.newProxyInstance(
             SurfaceHolder.class.getClassLoader(), new Class<?>[] { SurfaceHolder.class },
             (p, m, a) -> {
@@ -3294,7 +3457,7 @@ public class MiniRuntime {
             final boolean statsEnabled = System.getenv("ALR_FRAME_STATS") != null;
             final FrameFilePool pool = !discard
                     && "1".equals(System.getenv("ALR_FRAME_EXPORT_POOL"))
-                    ? new FrameFilePool("/dev/alr-frames/frame.rgba", FRAME_W * FRAME_H * 4, 4)
+                    ? new FrameFilePool("/dev/alr-frames/frame.rgba", frameW * frameH * 4, 4)
                     : null;
             FileOutputStream traceOut;
             int count;
@@ -3311,20 +3474,20 @@ public class MiniRuntime {
                             int rowStride = plane.getRowStride();
                             int pixelStride = plane.getPixelStride();
                             String path = "/dev/alr-frames/frame.rgba";
-                            int bytesWide = FRAME_W * 4;
-                            if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
+                            int bytesWide = frameW * 4;
+                            if (img.getWidth() == frameW && img.getHeight() == frameH
                                     && pixelStride == 4 && rowStride == bytesWide) {
                                 // Contiguous plane: stream the direct buffer to the file
                                 // without copying through a Java array.
                                 ByteBuffer direct = buf.duplicate();
                                 direct.position(0);
-                                direct.limit(bytesWide * FRAME_H);
+                                direct.limit(bytesWide * frameH);
                                 boolean published = pool != null
-                                        && pool.publish(direct, path, bytesWide * FRAME_H);
+                                        && pool.publish(direct, path, bytesWide * frameH);
                                 if (!published) {
                                     ByteBuffer retry = buf.duplicate();
                                     retry.position(0);
-                                    retry.limit(bytesWide * FRAME_H);
+                                    retry.limit(bytesWide * frameH);
                                     try (FileOutputStream rfo = new FileOutputStream(path + ".tmp");
                                          java.nio.channels.FileChannel ch = rfo.getChannel()) {
                                         while (retry.hasRemaining()) ch.write(retry);
@@ -3332,18 +3495,18 @@ public class MiniRuntime {
                                     android.system.Os.rename(path + ".tmp", path);
                                 }
                             } else {
-                                if (out == null) out = new byte[FRAME_W * FRAME_H * 4];
+                                if (out == null) out = new byte[frameW * frameH * 4];
                                 int pos = 0;
-                                if (img.getWidth() == FRAME_W && img.getHeight() == FRAME_H
+                                if (img.getWidth() == frameW && img.getHeight() == frameH
                                         && pixelStride == 4) {
-                                    for (int y = 0; y < FRAME_H; ++y) {
+                                    for (int y = 0; y < frameH; ++y) {
                                         buf.position(y * rowStride);
                                         buf.get(out, y * bytesWide, bytesWide);
                                     }
-                                } else for (int y = 0; y < FRAME_H; y++) {
-                                    int row = (y * img.getHeight() / FRAME_H) * rowStride;
-                                    for (int x = 0; x < FRAME_W; x++) {
-                                        int i = row + (x * img.getWidth() / FRAME_W) * pixelStride;
+                                } else for (int y = 0; y < frameH; y++) {
+                                    int row = (y * img.getHeight() / frameH) * rowStride;
+                                    for (int x = 0; x < frameW; x++) {
+                                        int i = row + (x * img.getWidth() / frameW) * pixelStride;
                                         out[pos++] = buf.get(i);
                                         out[pos++] = buf.get(i + 1);
                                         out[pos++] = buf.get(i + 2);
@@ -3373,7 +3536,7 @@ public class MiniRuntime {
                             } catch (Throwable ignored) {}
                         }
                         if (count == 1 || count % 30 == 0) {
-                            Log.i(TAG, "rendered frame " + FRAME_W + "x" + FRAME_H + " view=NativeActivity(ImageReader) frames=" + count + " t=" + android.os.SystemClock.elapsedRealtime());
+                            Log.i(TAG, "rendered frame " + frameW + "x" + frameH + " view=NativeActivity(ImageReader) frames=" + count + " t=" + android.os.SystemClock.elapsedRealtime());
                         }
                     }
                 } catch (Throwable t) {
@@ -3384,7 +3547,7 @@ public class MiniRuntime {
             }
         }, new android.os.Handler(frames.getLooper()));
         activity.surfaceCreated(holder);
-        activity.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, FRAME_W, FRAME_H);
+        activity.surfaceChanged(holder, android.graphics.PixelFormat.RGBA_8888, frameW, frameH);
         try {
             java.lang.reflect.Method focus = nac.getMethod("onWindowFocusChanged", boolean.class);
             focus.invoke(activity, true);

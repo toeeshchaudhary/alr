@@ -118,6 +118,28 @@ final class BackStack {
         } catch (Throwable t) { Log.e(TAG, "activity result failed", t); }
     }
 
+    private static void perform(Activity a, String method, Class<?>[] types, Object... args) throws Exception {
+        Method m = Activity.class.getDeclaredMethod(method, types);
+        m.setAccessible(true);
+        try {
+            m.invoke(a, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+        }
+    }
+
+    /**
+     * Bring a created activity to the front the way ActivityThread does. onStart and onResume alone are not
+     * enough: the perform methods around them also move fragments on and run the lifecycle callbacks that
+     * androidx's Lifecycle (and all that observes it) lives on.
+     */
+    static void resume(Activity a) throws Exception {
+        perform(a, "performStart", new Class<?>[] {String.class}, "alr");
+        new Instrumentation().callActivityOnPostCreate(a, null);
+        perform(a, "performResume", new Class<?>[] {boolean.class, String.class}, false, "alr");
+        perform(a, "performTopResumedActivityChanged", new Class<?>[] {boolean.class, String.class}, true, "alr");
+    }
+
     private static void destroy(Entry e) {
         synchronized (BackStack.class) {
             if (!stack.contains(e) || topEntry() == e) return;
@@ -129,9 +151,8 @@ final class BackStack {
             if (a == null) return;
             View decor = a.getWindow().peekDecorView();
             if (e.started) { // start and resume ran outside ActivityThread, so it would skip these
-                Instrumentation ins = new Instrumentation();
-                ins.callActivityOnPause(a);
-                ins.callActivityOnStop(a);
+                perform(a, "performPause", new Class<?>[0]);
+                perform(a, "performStop", new Class<?>[] {boolean.class, String.class}, false, "finish");
             }
             if (decor != null) SurfaceFeed.forget(decor);
             for (Method m : thread().getClass().getDeclaredMethods()) {

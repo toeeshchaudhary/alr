@@ -167,7 +167,8 @@ impl Controls {
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(v) => profile = v,
+                    // F2 frees the keys for typing now, not for the next run too.
+                    Ok(v) => profile = Profile { enabled: true, ..v },
                     Err(e) => {
                         // Never overwrite a file someone edited by hand and got wrong.
                         eprintln!("alr: controls: {}: {e}; changes will not be saved", p.display());
@@ -195,6 +196,12 @@ impl Controls {
     /// On exit: keep edits made with the editor still open, without creating empty files.
     pub fn save_if_used(&self) {
         if self.ui.open { self.save(); }
+    }
+
+    /// The app's frame turned or changed size; items are placed relative to it.
+    pub fn set_frame(&mut self, w: i32, h: i32) {
+        self.reset();
+        self.size = (w.max(1) as f32, h.max(1) as f32);
     }
 
     /// Lift every finger. Items may have changed since they were put down.

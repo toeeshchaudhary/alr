@@ -2599,6 +2599,8 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             ps.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(ps_err.map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null));
+            // The socket tells us the service is up. One left by a killed run would say so too early.
+            let _ = fs::remove_file("/dev/socket/property_service");
             let ps_child = ps.spawn().map_err(|e| format!("spawn propserv: {e}"))?;
             daemons.push(ps_child);
             let mut saw_ps_sock = false;
@@ -2658,6 +2660,30 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             }
             if !ready {
                 return Err("servicemanager did not become ready (servicemanager.ready != true)".into());
+            }
+            // Android's software codecs: MediaCodec finds them as android.hardware.media.c2
+            // "software". Optional: without them an app has no audio or video decoders.
+            let swcodec = "/apex/com.android.media.swcodec/bin/mediaswcodec";
+            if fs::metadata(swcodec).is_ok() {
+                let mut mc = if let Some(q) = qemu {
+                    let mut c = std::process::Command::new(q);
+                    c.args(&qemu_extra);
+                    c.arg(swcodec);
+                    c
+                } else {
+                    std::process::Command::new(swcodec)
+                };
+                let err = fs::File::create("/data/mediaswcodec.err").ok();
+                mc.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(err.map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null));
+                // Its buffers need the memfd stand-in for /dev/dma_heap.
+                let shim = "/data/alr-framework/libalr_priority.so";
+                if fs::metadata(shim).is_ok() { mc.env("LD_PRELOAD", shim); }
+                match mc.spawn() {
+                    Ok(child) => daemons.push(child),
+                    Err(e) => eprintln!("alr: no software codecs: {e}"),
+                }
             }
             // Keep Java Binder callbacks on ART's Binder pool. Native app threads
             // can call a local Java Binder without having a JNIEnv.
@@ -3203,7 +3229,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
     // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
     let open_window = window_flag.unwrap_or(wayland_available);
-    let size = std::env::var("ALR_FRAME_SIZE").unwrap_or_else(|_| "720x1600".into());
+    let chosen = std::env::var("ALR_FRAME_SIZE").ok();
+    // Without a chosen size the app's manifest decides which way up it starts (java/alr/Rotation.java).
+    if chosen.is_some() { std::env::set_var("ALR_FRAME_CHOSEN", "1"); } else { std::env::remove_var("ALR_FRAME_CHOSEN"); }
+    let size = chosen.unwrap_or_else(|| "720x1600".into());
     let (fw, fh) = size.split_once('x')
         .and_then(|(w,h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
         .filter(|(w,h)| (320..=2048).contains(w) && (240..=2048).contains(h))
@@ -3307,6 +3336,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             .map_err(|e| format!("stage priority helper: {e}"))?;
         std::env::set_var("ALR_TARGET_PRELOAD", "/data/alr-framework/libalr_priority.so");
     }
+    // Reads video frames for SurfaceView (java/alr/SurfaceFeed.java).
+    if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join("libalr_surface.so")) {
+        fs::write(fwdir.join("libalr_surface.so"), lib).map_err(|e| format!("stage surface helper: {e}"))?;
+    }
     let provider = microg::stage(&fwdir, &pkg, abi)?;
     if let Some(stage) = &provider {
         std::env::set_var("ALR_MICROG_DIR", stage.guest_path());
@@ -3367,7 +3400,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_INTERNAL_FRAME_DIR", &frame_host_dir);
     eprintln!("alr: frame directory {}", frame_host_dir.display());
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
-    for name in ["frame.rgba", "frame.rgba.tmp", "frame.stats", "frame.trace", "window.closed", "input.events"] {
+    for name in ["frame.rgba", "frame.rgba.tmp", "frame.size", "frame.stats", "frame.trace", "window.closed", "input.events"] {
         if let Err(e) = fs::remove_file(frame_host_dir.join(name)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("reset {name}: {e}"));

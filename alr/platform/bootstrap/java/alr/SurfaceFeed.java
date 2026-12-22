@@ -33,13 +33,33 @@ final class SurfaceFeed {
     private static final String TAG = "ALRMini";
     private static final String FRAME = "/dev/alr-frames/frame.rgba";
 
+    /** surface_alr.c */
+    private static final boolean NATIVE = load();
+    private static boolean load() {
+        try {
+            System.load("/data/alr-framework/libalr_surface.so");
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "no native surface helper, video will not show: " + t);
+            return false;
+        }
+    }
+    private static native int setDefaults(Surface surface, int width, int height, int format);
+    private static native int rowBytes(android.hardware.HardwareBuffer b);
+    private static native ByteBuffer lock(android.hardware.HardwareBuffer b);
+    private static native void unlock(android.hardware.HardwareBuffer b);
+    private static native int yuvToRgba(android.hardware.HardwareBuffer b, ByteBuffer out, int w, int h);
+
     private static final class Feed {
         final SurfaceView view;
         final ImageReader reader;
-        final Rect area;
-        final int bw, bh;
+        volatile Rect area;
+        volatile int bw, bh; // what the callbacks were told
         final Set<SurfaceHolder.Callback> told = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         volatile int frames;
+        volatile long published; // uptime of the last composite
+        android.os.Handler thread;
+        Image last;           // frame thread: the newest frame, kept to compose with a changed decor
         boolean holeSeen; // main thread: its window has been transparent over it at least once
         Feed(SurfaceView view, ImageReader reader, Rect area, int bw, int bh) {
             this.view = view; this.reader = reader; this.area = area; this.bw = bw; this.bh = bh;
@@ -55,10 +75,12 @@ final class SurfaceFeed {
      *  so that composing a frame touches few pixels. */
     private static final class Decor {
         final int[] px;          // ARGB, frame-sized
+        final int width;
         final int[] left, right; // non-transparent columns of each row: [left, right)
         final boolean punched;   // blend the decor over the surface; otherwise the surface wins its rectangle
         Decor(int[] px, int fw, int fh, Feed f, boolean own) {
             this.px = px;
+            width = fw;
             left = new int[fh];
             right = new int[fh];
             int cx = Math.min(fw - 1, Math.max(0, f.area.centerX())), cy = Math.min(fh - 1, Math.max(0, f.area.centerY()));
@@ -101,18 +123,26 @@ final class SurfaceFeed {
                 feeds.put(sv, f);
                 if (current == null) current = f;
             }
-            if (f != null) notifyCallbacks(f);
+            if (f == null) continue;
+            Rect now = area(sv); // it scrolls, or its page moves
+            if (!now.isEmpty() && !now.equals(f.area)) f.area = now;
+            resize(f);
+            notifyCallbacks(f);
         }
         Feed f = current;
         if (f != null && drawn != null) {
             int[] px = spare != null ? spare : new int[fw * fh];
             drawn.getPixels(px, 0, fw, 0, 0, fw, fh);
             Decor old = decor;
-            if (old != null && java.util.Arrays.equals(old.px, px)) {
+            if (old != null && old.width == fw && java.util.Arrays.equals(old.px, px)) {
                 spare = px;
             } else {
                 spare = null;
                 decor = new Decor(px, fw, fh, f, found.contains(f.view));
+                // A playing video brings the new decor along; a paused one does not.
+                if (f.frames > 0 && f.thread != null) f.thread.postDelayed(() -> {
+                    if (current == f && android.os.SystemClock.uptimeMillis() - f.published >= 40) publish(f);
+                }, 50);
             }
         }
     }
@@ -121,19 +151,27 @@ final class SurfaceFeed {
     static void forget(View root) {
         List<SurfaceView> gone = new ArrayList<>();
         collect(root, gone);
-        for (SurfaceView sv : gone) {
-            Feed f = feeds.remove(sv);
-            if (f == null) continue;
-            if (current == f) current = null; // the next window with a surface takes over
-            f.reader.setOnImageAvailableListener(null, null);
-            for (SurfaceHolder.Callback cb : f.told) {
-                try { cb.surfaceDestroyed(sv.getHolder()); }
-                catch (Throwable t) { Log.w(TAG, "surfaceDestroyed failed: " + t); }
-            }
-        }
-        if (current == null)
-            for (Feed f : feeds.values()) if (f != null) { current = f; break; }
+        for (SurfaceView sv : gone) drop(sv);
         MiniRuntime.publishedDecor = null; // the last frame on screen was not a decor frame
+    }
+
+    private static void drop(SurfaceView sv) {
+        Feed f = feeds.remove(sv);
+        if (f == null) return;
+        f.reader.setOnImageAvailableListener(null, null);
+        f.thread.post(() -> {
+            if (f.last != null) f.last.close();
+            f.last = null;
+            f.thread.getLooper().quitSafely();
+        });
+        for (SurfaceHolder.Callback cb : f.told) {
+            try { cb.surfaceDestroyed(sv.getHolder()); }
+            catch (Throwable t) { Log.w(TAG, "surfaceDestroyed failed: " + t); }
+        }
+        if (current != f) return;
+        current = null; // the next surface takes over
+        for (Feed other : feeds.values()) if (other != null) { current = other; break; }
+        MiniRuntime.publishedDecor = null;
     }
 
     /** View.isShown() needs a ViewRootImpl parent, which this decor does not have. */
@@ -157,56 +195,73 @@ final class SurfaceFeed {
         return f;
     }
 
-    private static Feed hook(SurfaceView sv, int fw, int fh) throws Exception {
+    private static Rect area(SurfaceView sv) {
         int[] loc = new int[2];
         sv.getLocationInWindow(loc);
-        Rect area = new Rect(loc[0], loc[1], loc[0] + sv.getWidth(), loc[1] + sv.getHeight());
+        return new Rect(loc[0], loc[1], loc[0] + sv.getWidth(), loc[1] + sv.getHeight());
+    }
+
+    private static Feed hook(SurfaceView sv, int fw, int fh) throws Exception {
+        Rect area = area(sv);
         // setFixedSize() picks the buffer size; otherwise the buffers match the view.
         int rw = field("mRequestedWidth").getInt(sv), rh = field("mRequestedHeight").getInt(sv);
         int bw = rw > 0 ? rw : sv.getWidth(), bh = rh > 0 ? rh : sv.getHeight();
-        ImageReader reader = ImageReader.newInstance(bw, bh, PixelFormat.RGBA_8888, 3);
+        // PRIVATE takes whatever the producer makes; a reader for RGBA refuses a decoder's YUV.
+        ImageReader reader = NATIVE
+                ? ImageReader.newInstance(bw, bh, android.graphics.ImageFormat.PRIVATE, 4,
+                        android.hardware.HardwareBuffer.USAGE_CPU_READ_OFTEN)
+                : ImageReader.newInstance(bw, bh, PixelFormat.RGBA_8888, 4);
         Surface surface = reader.getSurface();
+        if (NATIVE) setDefaults(surface, 0, 0, PixelFormat.RGBA_8888);
         field("mSurface").set(sv, surface);
         ((Rect) field("mSurfaceFrame").get(sv)).set(0, 0, bw, bh);
         try { field("mSurfaceWidth").setInt(sv, bw); field("mSurfaceHeight").setInt(sv, bh); } catch (Throwable ignored) {}
         // A device composites the SurfaceView below its window; the window shows it through a hole
         // SurfaceView punches once drawing has finished.
         try { field("mDrawFinished").setBoolean(sv, true); } catch (Throwable ignored) {}
-        hideViewRoot(sv);
+        keepSurface(sv);
         final Feed f = new Feed(sv, reader, area, bw, bh);
         android.os.HandlerThread t = new android.os.HandlerThread("alr-surface-frames");
         t.start();
-        reader.setOnImageAvailableListener(r -> publish(f, fw, fh), new android.os.Handler(t.getLooper()));
+        f.thread = new android.os.Handler(t.getLooper());
+        reader.setOnImageAvailableListener(r -> publish(f), f.thread);
         Log.i(TAG, "surfaceview " + sv.getClass().getName() + " fed by ImageReader " + bw + "x" + bh + " at " + area);
         return f;
     }
 
     /** SurfaceView.updateSurface() runs on every layout and pre-draw. With a ViewRootImpl whose own
      *  Surface is invalid (ours never gets one from a compositor) it destroys and releases the
-     *  SurfaceView's surface. Give the view a private AttachInfo copy without a ViewRootImpl: it
-     *  stays attached, and updateSurface() returns at its first check. */
-    private static void hideViewRoot(SurfaceView sv) {
-        try {
-            Field fai = View.class.getDeclaredField("mAttachInfo");
-            fai.setAccessible(true);
-            Object ai = fai.get(sv);
-            if (ai == null) return;
-            Class<?> c = ai.getClass();
-            Class<?> unsafeC = Class.forName("sun.misc.Unsafe");
-            Field uf = unsafeC.getDeclaredField("theUnsafe");
-            uf.setAccessible(true);
-            Object unsafe = uf.get(null);
-            Object copy = unsafeC.getMethod("allocateInstance", Class.class).invoke(unsafe, c);
-            for (Field x : c.getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(x.getModifiers())) continue;
-                x.setAccessible(true);
-                x.set(copy, x.getName().equals("mViewRootImpl") ? null : x.get(ai));
+     *  SurfaceView's surface. It does nothing while the view has no frame, which only its pre-draw
+     *  listener ever says it has. */
+    private static void keepSurface(SurfaceView sv) throws Exception {
+        sv.getViewTreeObserver().removeOnPreDrawListener(
+                (android.view.ViewTreeObserver.OnPreDrawListener) field("mDrawListener").get(sv));
+        field("mHaveFrame").setBoolean(sv, false);
+        sv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {}
+            @Override public void onViewDetachedFromWindow(View v) {
+                v.removeOnAttachStateChangeListener(this);
+                drop(sv); // hooked again when it comes back
             }
-            fai.set(sv, copy);
-            Log.i(TAG, "surfaceview " + sv.getClass().getName() + " detached from ViewRootImpl updates");
-        } catch (Throwable t) {
-            Log.e(TAG, "surfaceview: cannot hide ViewRootImpl", t);
-        }
+        });
+    }
+
+    /** SurfaceHolder.setFixedSize(), or a view without a fixed size that was laid out again. */
+    private static void resize(Feed f) {
+        if (!NATIVE) return;
+        try {
+            int rw = field("mRequestedWidth").getInt(f.view), rh = field("mRequestedHeight").getInt(f.view);
+            int w = rw > 0 ? rw : f.view.getWidth(), h = rh > 0 ? rh : f.view.getHeight();
+            if (w <= 0 || h <= 0 || w == f.bw && h == f.bh) return;
+            f.bw = w;
+            f.bh = h;
+            setDefaults(f.view.getHolder().getSurface(), w, h, PixelFormat.RGBA_8888);
+            ((Rect) field("mSurfaceFrame").get(f.view)).set(0, 0, w, h);
+            field("mSurfaceWidth").setInt(f.view, w);
+            field("mSurfaceHeight").setInt(f.view, h);
+            for (SurfaceHolder.Callback cb : f.told) cb.surfaceChanged(f.view.getHolder(), PixelFormat.RGBA_8888, w, h);
+            Log.i(TAG, "surfaceview resized to " + w + "x" + h);
+        } catch (Throwable t) { Log.w(TAG, "surfaceview resize: " + t); }
     }
 
     @SuppressWarnings("unchecked")
@@ -275,18 +330,58 @@ final class SurfaceFeed {
         }
     }
 
+    private static ByteBuffer video; // direct, RGBA of the last video frame; frame thread only
     private static ByteBuffer out; // direct, frame-sized; frame thread only
 
     /** Frame thread: newest buffer, scaled into the SurfaceView rect, decor on top, publish. */
-    private static void publish(Feed f, int fw, int fh) {
+    private static void publish(Feed f) {
         Image img = null;
+        android.hardware.HardwareBuffer hw = null, locked = null;
         try {
             img = f.reader.acquireLatestImage();
+            if (img != null) {
+                if (f.last != null) f.last.close();
+                f.last = img;
+            } else {
+                img = f.last;
+            }
             if (img == null) return;
-            Image.Plane plane = img.getPlanes()[0];
-            ByteBuffer buf = plane.getBuffer();
-            int stride = plane.getRowStride(), iw = img.getWidth(), ih = img.getHeight(), size = fw * fh * 4;
+            f.published = android.os.SystemClock.uptimeMillis();
+            ByteBuffer buf;
+            // The frame may have just turned: go by the decor it is composed with.
             Decor d = decor;
+            int fw = d == null ? MiniRuntime.frameW : d.width, fh = d == null ? MiniRuntime.frameH : d.right.length;
+            int stride, iw, ih, size = fw * fh * 4;
+            if (NATIVE) {
+                hw = img.getHardwareBuffer();
+                img.getFence().awaitForever();
+                iw = hw.getWidth();
+                ih = hw.getHeight();
+                int format = hw.getFormat();
+                if (format == 0x23 || format == 0x36 || format == 0x32315659) {
+                    Rect crop = img.getCropRect(); // decoders pad to whole blocks
+                    if (crop.right > 0 && crop.bottom > 0) {
+                        iw = Math.min(iw, crop.right);
+                        ih = Math.min(ih, crop.bottom);
+                    }
+                    if (video == null || video.capacity() != iw * ih * 4) video = ByteBuffer.allocateDirect(iw * ih * 4);
+                    int r = yuvToRgba(hw, video, iw, ih);
+                    if (r != 0) throw new IllegalStateException("cannot read video frame: " + r);
+                    buf = video;
+                    stride = iw * 4;
+                } else {
+                    buf = lock(hw);
+                    if (buf == null) throw new IllegalStateException("cannot read a frame of format " + format);
+                    locked = hw;
+                    stride = rowBytes(hw);
+                }
+            } else {
+                Image.Plane plane = img.getPlanes()[0];
+                buf = plane.getBuffer();
+                stride = plane.getRowStride();
+                iw = img.getWidth();
+                ih = img.getHeight();
+            }
             Rect a = f.area;
             boolean punched = d == null || d.punched, whole = a.left <= 0 && a.top <= 0 && a.right >= fw && a.bottom >= fh;
             boolean plain = d == null || !punched;
@@ -295,7 +390,7 @@ final class SurfaceFeed {
             if (plain && whole && iw == fw && ih == fh && a.width() == fw && a.height() == fh && stride == fw * 4) {
                 frame = buf; // the surface is the frame
             } else {
-                if (out == null) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                if (out == null || out.capacity() != size) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                 compose(buf, stride, iw, ih, a, d, punched, fw, fh);
                 frame = out;
             }
@@ -313,7 +408,8 @@ final class SurfaceFeed {
         } catch (Throwable t) {
             if (f.frames == 0) Log.w(TAG, "surfaceview frame publication: " + t);
         } finally {
-            if (img != null) try { img.close(); } catch (Throwable ignored) {}
+            if (locked != null) unlock(locked);
+            if (hw != null) hw.close();
         }
     }
 }

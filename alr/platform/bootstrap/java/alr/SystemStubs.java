@@ -529,6 +529,7 @@ final class SystemStubs {
 
     /** IActivityManager calls answered here (the activity binder handles the rest). */
     static boolean activityCall(String m, Parcel data, Parcel reply) throws Exception {
+        if (PendingIntents.activityCall(m, data, reply)) return true;
         switch (m) {
             case "registerReceiverWithFeature": {
                 data.readStrongBinder();                 // caller
@@ -666,6 +667,25 @@ final class SystemStubs {
                 // display, codec list) take null for "not available".
                 if (reply != null) reply.writeStrongBinder(code == 1 ? player : null);
                 if (code == 1) Log.w("ALRMini", "MediaPlayer is not supported: setDataSource will fail");
+                return true;
+            }
+        };
+    }
+
+    /** Native IResourceManagerService ("media.resource_manager"). Every MediaCodec waits for it, then
+     *  reports the decoders it uses, so that a needier app can take them. One app runs here and the
+     *  codecs are software: nothing is ever reclaimed. */
+    static Binder mediaResourceManager() {
+        return new Binder() {
+            { attachInterface(null, "android.media.IResourceManagerService"); }
+            @Override
+            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                    throws android.os.RemoteException {
+                if (code > LAST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeInt(0); // reclaimResource: false. The others return nothing.
+                }
                 return true;
             }
         };
@@ -980,7 +1000,6 @@ final class SystemStubs {
         {"account", "android.accounts.IAccountManager"},
         {"trust", "android.app.trust.ITrustManager"},
         {"media_router", "android.media.IMediaRouterService"},
-        {"media_session", "android.media.session.ISessionManager"},
         {"media.camera", "android.hardware.ICameraService"},
         // Previously absent: lookups returned null and callers crashed on the manager.
         {"role", "android.app.role.IRoleManager"},
@@ -997,6 +1016,7 @@ final class SystemStubs {
         add.invoke(null, "window", window());
         add.invoke(null, "notification", notification());
         add.invoke(null, "uimode", uiMode());
+        add.invoke(null, "media_session", MediaSessions.manager());
         add.invoke(null, "game", game());
         add.invoke(null, "webviewupdate", webViewUpdate());
         add.invoke(null, "thermalservice", thermal());

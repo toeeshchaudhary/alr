@@ -1,1 +1,1 @@
-LIBC { global: setpriority; getuid; geteuid; getgid; getegid; close; ashmem_create_region; ashmem_set_prot_region; ashmem_pin_region; ashmem_unpin_region; ashmem_valid; ashmem_get_size_region; local: *; };
+LIBC { global: setpriority; getuid; geteuid; getgid; getegid; close; ashmem_create_region; ashmem_set_prot_region; ashmem_pin_region; ashmem_unpin_region; ashmem_valid; ashmem_get_size_region; _ZN15BufferAllocator5AllocERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEmjm; local: *; };

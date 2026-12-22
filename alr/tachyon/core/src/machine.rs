@@ -275,6 +275,44 @@ pub fn set_host_call_hook(hook: HostCallHook) {
     HOST_CALL_HOOK.store(hook as usize, std::sync::atomic::Ordering::Release);
 }
 
+/// Guest stack words offered to a host function: with x0-x7, 70 integer arguments.
+const STACK_WORDS: usize = 62;
+
+/// Copy the words at `sp` that are there to be read; returns how many.
+#[inline]
+fn stack_words(sp: u64, out: &mut [std::mem::MaybeUninit<u64>]) -> usize {
+    let bytes = out.len() as u64 * 8;
+    let inside = |(lo, hi): (u64, u64)| sp >= lo && sp + bytes <= hi;
+    if sp & 0xFFF <= 0x1000 - bytes || guest_stack_range().is_some_and(inside) {
+        // SAFETY: within the page sp points into, or within this thread's guest stack.
+        for (i, w) in out.iter_mut().enumerate() {
+            w.write(unsafe { std::ptr::read((sp + 8 * i as u64) as *const u64) });
+        }
+        return out.len();
+    }
+    // Near the end of a stack the guest made itself (a coroutine), what follows may be unmapped.
+    #[repr(C)]
+    struct IoVec(u64, usize);
+    extern "C" {
+        fn process_vm_readv(pid: i32, l: *const IoVec, ln: u64, r: *const IoVec, rn: u64, flags: u64) -> isize;
+        fn getpid() -> i32;
+    }
+    let first = ((0x1000 - (sp & 0xFFF)) & !7) as usize;
+    let to = out.as_mut_ptr() as u64;
+    let local = IoVec(to, bytes as usize);
+    let remote = [IoVec(sp, first), IoVec(sp + first as u64, bytes as usize - first)];
+    // SAFETY: writes at most `bytes` into `out`; an unreadable source only shortens the result.
+    let n = unsafe { process_vm_readv(getpid(), &local, 1, remote.as_ptr(), 2, 0) };
+    if n >= 0 {
+        return n as usize / 8;
+    }
+    for (i, w) in out[..first / 8].iter_mut().enumerate() {
+        // SAFETY: up to the end of the page sp points into.
+        w.write(unsafe { std::ptr::read((sp + 8 * i as u64) as *const u64) });
+    }
+    first / 8
+}
+
 /// Guest branched to a host address: perform the call using the guest argument registers,
 /// put the result in x0/v0 and "return" through x30.
 pub(crate) fn host_call_at(cpu: &mut Cpu) {
@@ -291,14 +329,21 @@ pub(crate) fn host_call_at(cpu: &mut Cpu) {
     for i in 0..8 {
         xmm[i] = [cpu.v[i] as u64, (cpu.v[i] >> 64) as u64];
     }
-    // x6, x7, then the first guest stack words (a callee only reads as many as it takes).
-    let mut stack = [0u64; 8];
-    stack[0] = cpu.x[6];
-    stack[1] = cpu.x[7];
-    for i in 0..6 {
-        stack[2 + i] = unsafe { std::ptr::read((cpu.sp + 8 * i as u64) as *const u64) };
-    }
-    let (rax, x0) = unsafe { host_call(f, &gp, &xmm, &stack) };
+    // x6, x7, then guest stack words. How many the callee takes is unknown: a variadic one
+    // (sscanf over /proc/self/stat) can take dozens.
+    let mut stack = [std::mem::MaybeUninit::<u64>::uninit(); 2 + STACK_WORDS];
+    stack[0].write(cpu.x[6]);
+    stack[1].write(cpu.x[7]);
+    // Outgoing arguments lie below the frame record x29 points to: the caller's, or an outer
+    // function's when the caller keeps none. An x29 elsewhere is no frame pointer.
+    let most = match cpu.x[29].checked_sub(cpu.sp) {
+        Some(b) => (b / 8).next_multiple_of(2).min(STACK_WORDS as u64) as usize,
+        None => STACK_WORDS,
+    };
+    let n = 2 + stack_words(cpu.sp, &mut stack[2..2 + most]);
+    // SAFETY: stack_words wrote the words it counted.
+    let stack = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const u64, n) };
+    let (rax, x0) = unsafe { host_call(f, &gp, &xmm, stack) };
     cpu.x[0] = rax;
     cpu.v[0] = (x0[0] as u128) | ((x0[1] as u128) << 64);
     cpu.pc = cpu.x[30];

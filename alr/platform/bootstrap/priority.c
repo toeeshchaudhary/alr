@@ -68,6 +68,15 @@ int ashmem_create_region(const char *name, unsigned long size) {
     return fd;
 }
 
+/* libdmabufheap's BufferAllocator::Alloc(heap name, length, flags, alignment): the memory codecs pass
+ * their data in. The sandbox has no /dev/dma_heap (the host's is root-only), and everything here that
+ * maps these buffers is software, for which a memfd is as good. */
+int _ZN15BufferAllocator5AllocERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEmjm(
+        void *self, const void *heap, unsigned long length, unsigned flags, unsigned long alignment) {
+    (void)self; (void)heap; (void)flags; (void)alignment;
+    return ashmem_create_region("dmabuf", (length + 4095) & ~4095UL);
+}
+
 int ashmem_set_prot_region(int fd, int prot) {
     /* Dropping PROT_WRITE means "read-only from now on": seal future writable mappings. */
     if (!(prot & PROT_WRITE_BIT)) syscall(FCNTL, fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);

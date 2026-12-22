@@ -24,13 +24,14 @@ global_asm!(
     "lea r13, [r8*8 + 15]",
     "and r13, -16",
     "sub rsp, r13",
+    // Whole pairs of words; the space is rounded up, and so is the source.
     "xor r13, r13",
     "2:",
     "cmp r13, r8",
     "jae 3f",
-    "mov r9, [rcx + r13*8]",
-    "mov [rsp + r13*8], r9",
-    "inc r13",
+    "movups xmm0, [rcx + r13*8]",
+    "movaps [rsp + r13*8], xmm0",
+    "add r13, 2",
     "jmp 2b",
     "3:",
     "movups xmm0, [rax]",
@@ -71,6 +72,16 @@ extern "C" {
 /// `f` must be a valid host function accepting these arguments.
 pub unsafe fn host_call(f: u64, gp: &[u64; 6], xmm: &[[u64; 2]; 8], stack: &[u64]) -> (u64, [u64; 2]) {
     let mut out = [0u64; 3];
+    // The copy goes by pairs: an odd last word is moved to a pair of its own.
+    let mut padded;
+    let stack = if stack.len() % 2 == 1 {
+        padded = [0u64; 64];
+        assert!(stack.len() < padded.len());
+        padded[..stack.len()].copy_from_slice(stack);
+        &padded[..stack.len() + 1]
+    } else {
+        stack
+    };
     tachyon_host_call(f, gp.as_ptr(), xmm.as_ptr(), stack.as_ptr(), stack.len() as u64, out.as_mut_ptr());
     (out[0], [out[1], out[2]])
 }

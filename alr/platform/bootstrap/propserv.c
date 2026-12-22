@@ -91,6 +91,7 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("sys.use_memfd", "true");
     addz("ro.dalvik.vm.native.bridge", "0");
     addz("ro.property_service.version", "2");
+    addz("media.c2.hal.selection", "aidl"); // there is no hwservicemanager for the HIDL codecs
     // Emulator/GSI HAL selection (init.ranchu.rc normally sets these from bootconfig).
     {
         // GLES goes through ANGLE (on the Vulkan HAL) whenever the host Vulkan bridge is

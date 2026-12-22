@@ -135,7 +135,11 @@ static u32 bpp_for_format(u32 format) {
     /* android.hardware.graphics.common.PixelFormat */
     switch (format) {
         case 0x38: /* R_8 */
+        case 0x23: /* YCBCR_420_888: bytes per luma sample */
+        case 0x32315659: /* YV12 */
             return 1;
+        case 0x36: /* YCBCR_P010 */
+            return 2;
         case 4:  /* RGB_565 */
         case 0x10: /* YCBCR_422_SP */
         case 0x11: /* YCRCB_420_SP */
@@ -159,11 +163,24 @@ static u32 bpp_for_format(u32 format) {
     }
 }
 
+/* 4:2:0 video. The allocator makes the stride a multiple of 32 pixels.
+ *   YV12 and flexible YUV: Y, then Cr, then Cb, chroma rows half the stride
+ *   P010: 16-bit Y, then interleaved CbCr
+ * Either way chroma takes stride * ((height + 1) / 2) samples. */
+#define FORMAT_YUV_420 0x23
+#define FORMAT_P010 0x36
+#define FORMAT_YV12 0x32315659
+static int is_yuv(u32 format) {
+    return format == FORMAT_YUV_420 || format == FORMAT_P010 || format == FORMAT_YV12;
+}
+
+static u64 bytes_for(const i32* m) {
+    u64 rows = is_yuv((u32)m[2]) ? (u64)m[1] + ((u64)m[1] + 1) / 2 : (u64)m[1];
+    return (u64)m[3] * rows * bpp_for_format((u32)m[2]) * (m[4] > 0 ? (u64)m[4] : 1);
+}
+
 static u64 handle_size(buffer_handle_t h) {
-    const i32* m = handle_ints(h);
-    u32 bpp = bpp_for_format((u32)m[2]);
-    u32 layers = m[4] > 0 ? (u32)m[4] : 1;
-    return (u64)m[3] * (u64)m[1] * (u64)bpp * (u64)layers;
+    return bytes_for(handle_ints(h));
 }
 
 /* ------------------------------------------------------- metadata encoding */
@@ -212,6 +229,49 @@ static i32 encode_header(struct writer* w, i64 type) {
 #define SMT_BLEND_MODE 18
 #define SMT_STRIDE 23
 
+static void encode_component(struct writer* w, u64 channel, u64 offset, u64 bits) {
+    w_str(w, "android.hardware.graphics.common.PlaneLayoutComponentType");
+    w_u64(w, channel);
+    w_u64(w, offset);
+    w_u64(w, bits);
+}
+
+static void encode_plane(struct writer* w, u64 offset, u64 increment, u64 stride, u64 width, u64 height, u64 sub) {
+    w_u64(w, offset);
+    w_u64(w, increment);
+    w_u64(w, stride);
+    w_u64(w, width);
+    w_u64(w, height);
+    w_u64(w, stride * height);
+    w_u64(w, sub);
+    w_u64(w, sub);
+}
+
+static void encode_yuv_planes(struct writer* w, const i32* m) {
+    enum { Y = 1, CB = 2, CR = 4 };
+    u64 width = m[0], height = m[1], stride = m[3], cw = (width + 1) / 2, ch = (height + 1) / 2;
+    if (m[2] == FORMAT_P010) {
+        w_u64(w, 2);
+        w_u64(w, 1);
+        encode_component(w, Y, 6, 10);
+        encode_plane(w, 0, 16, stride * 2, width, height, 1);
+        w_u64(w, 2);
+        encode_component(w, CB, 6, 10);
+        encode_component(w, CR, 22, 10);
+        encode_plane(w, stride * 2 * height, 32, stride * 2, cw, ch, 2);
+        return;
+    }
+    w_u64(w, 3);
+    w_u64(w, 1);
+    encode_component(w, Y, 0, 8);
+    encode_plane(w, 0, 8, stride, width, height, 1);
+    for (int i = 0; i < 2; i++) {
+        w_u64(w, 1);
+        encode_component(w, i ? CB : CR, 0, 8);
+        encode_plane(w, stride * height + i * (stride / 2 * ch), 8, stride / 2, cw, ch, 2);
+    }
+}
+
 static i32 mapper_getStandardMetadata(buffer_handle_t h, i64 type, void* dest, usize destSize) {
     if (!h || h->numFds < 1 || h->numInts < 8) return -AIMAPPER_ERROR_BAD_BUFFER;
     const i32* m = handle_ints(h);
@@ -219,13 +279,18 @@ static i32 mapper_getStandardMetadata(buffer_handle_t h, i64 type, void* dest, u
 
     switch (type) {
         case SMT_PLANE_LAYOUTS: {
+            if (is_yuv(m[2])) {
+                encode_header(&w, type);
+                encode_yuv_planes(&w, m);
+                break;
+            }
             // Gralloc5 packed RGB plane, in Android's StandardMetadataType encoding.
             u32 format = m[2], bytes = bpp_for_format(format);
             u32 bits[] = {8, 8, 8, 8};
             u32 channel[] = {1U << 10, 1U << 11, 1U << 12, 1U << 30};
             u32 count = 4;
             switch (format) {
-                case 1: break; // RGBA8888
+                case 1: case 0x22: break; // RGBA8888, also for "implementation defined"
                 case 2: case 3: count = 3; break;
                 case 4: // RGB565, low bits first
                     count = 3;
@@ -348,7 +413,8 @@ static i32 m_importBuffer(const native_handle_t* raw, buffer_handle_t* out) {
         raw->numFds != 1 || raw->numInts != 8) return AIMAPPER_ERROR_BAD_BUFFER;
     const i32* m = handle_ints(raw);
     if (m[0] <= 0 || m[1] <= 0 || m[3] < m[0] || m[4] <= 0 ||
-        (u64)m[3] * m[1] > 0x7fffffffU / bpp_for_format(m[2]) / m[4])
+        (u64)m[3] * m[1] > 0x7fffffffU / (is_yuv(m[2]) ? 4 : bpp_for_format(m[2])) / m[4] ||
+        (is_yuv(m[2]) && (m[3] & 31)))
         return AIMAPPER_ERROR_BAD_BUFFER;
     // Reject truncated backing storage before mmap can fault on first use.
     int fd = handle_fd(raw);
