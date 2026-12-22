@@ -643,6 +643,63 @@ final class SystemStubs {
         }
     }
 
+    /** Native IMediaPlayerService ("media.player"). android.media.MediaPlayer waits for it forever,
+     *  often on the main thread. There is no media server here, so every player refuses its data
+     *  source, which the app sees as MediaPlayer's usual IOException. */
+    static Binder mediaPlayerService() {
+        // Every IMediaPlayer call answers with a status first.
+        final Binder player = new Binder() {
+            @Override
+            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                    throws android.os.RemoteException {
+                if (code > LAST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                if (reply != null) reply.writeInt(-38); // INVALID_OPERATION
+                return true;
+            }
+        };
+        return new Binder() {
+            @Override
+            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                    throws android.os.RemoteException {
+                if (code > 7) return super.onTransact(code, data, reply, flags);
+                // CREATE's caller uses the player unchecked. The others (recorder, metadata, remote
+                // display, codec list) take null for "not available".
+                if (reply != null) reply.writeStrongBinder(code == 1 ? player : null);
+                if (code == 1) Log.w("ALRMini", "MediaPlayer is not supported: setDataSource will fail");
+                return true;
+            }
+        };
+    }
+
+    /** Native IPermissionController ("permission"). Native code such as SensorManager asks it, and
+     *  sleeps five seconds in getService() when it is not registered. */
+    static Binder nativePermissionController() {
+        return new Binder() {
+            @Override
+            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                    throws android.os.RemoteException {
+                if (code > 5 || reply == null) return super.onTransact(code, data, reply, flags);
+                data.enforceInterface("android.os.IPermissionController");
+                String name = code == 3 ? null : data.readString();
+                reply.writeNoException();
+                switch (code) {
+                    case 1: // checkPermission (name, pid, uid)
+                        data.readInt();
+                        reply.writeInt(permission(name, packageForUid(data.readInt())) == GRANTED ? 1 : 0);
+                        break;
+                    case 2: reply.writeInt(0); break; // noteOp: MODE_ALLOWED
+                    case 3: reply.writeInt(0); break; // getPackagesForUid: none
+                    case 4: // isRuntimePermission
+                        reply.writeInt(name.startsWith("android.permission.")
+                                && RUNTIME.contains(name.substring("android.permission.".length())) ? 1 : 0);
+                        break;
+                    default: reply.writeInt(android.os.Process.myUid()); // getPackageUid
+                }
+                return true;
+            }
+        };
+    }
+
     static Binder permissionManager() {
         return service("permissionmgr", "android.permission.IPermissionManager", (m, data, reply) -> {
             switch (m) {
@@ -666,19 +723,47 @@ final class SystemStubs {
         });
     }
 
-    /** One input device: the built-in virtual keyboard that key events come from. */
+    /** The built-in virtual keyboard that key events come from, and the host's controller. */
     static Binder input() {
         return service("input", "android.hardware.input.IInputManager", (m, data, reply) -> {
             android.view.InputDevice keyboard = KeyMaps.virtualKeyboard();
             switch (m) {
                 case "getInputDeviceIds":
                     reply.writeNoException();
-                    reply.writeIntArray(keyboard == null ? new int[0] : new int[] { keyboard.getId() });
+                    reply.writeIntArray(java.util.stream.Stream.of(keyboard, HostInput.pad())
+                            .filter(d -> d != null).mapToInt(d -> d.getId()).toArray());
+                    return true;
+                case "hasKeys": { // the answer must be as long as the question, or the caller throws
+                    int device = data.readInt();
+                    data.readInt(); // source mask
+                    int[] codes = data.createIntArray();
+                    boolean[] has = new boolean[Math.max(0, data.readInt())];
+                    boolean pad = HostInput.pad() != null && device == HostInput.pad().getId();
+                    for (int i = 0; i < has.length && codes != null && i < codes.length; i++)
+                        has[i] = pad ? HostInput.padHas(codes[i])
+                                : keyboard != null && device == keyboard.getId() && !android.view.KeyEvent.isGamepadButton(codes[i]);
+                    reply.writeNoException();
+                    reply.writeInt(1);
+                    reply.writeBooleanArray(has);
+                    return true;
+                }
+                case "getKeyCodeForKeyLocation": { // US layout: every key is where its name says
+                    data.readInt();
+                    int code = data.readInt();
+                    reply.writeNoException();
+                    reply.writeInt(code);
+                    return true;
+                }
+                case "registerInputDevicesChangedListener":
+                    HostInput.listen(data.readStrongBinder());
+                    reply.writeNoException();
                     return true;
                 case "getInputDevice": {
                     int id = data.readInt();
                     reply.writeNoException();
-                    reply.writeTypedObject(keyboard != null && keyboard.getId() == id ? keyboard : null, 1);
+                    android.view.InputDevice pad = HostInput.pad();
+                    reply.writeTypedObject(keyboard != null && keyboard.getId() == id ? keyboard
+                            : pad != null && pad.getId() == id ? pad : null, 1);
                     return true;
                 }
                 default:

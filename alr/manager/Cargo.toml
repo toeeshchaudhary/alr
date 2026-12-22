@@ -17,5 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 libc = "0.2"
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+# "system" exposes the raw wl_display/wl_surface pointers Vulkan needs; libwayland is loaded lazily.
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+# Text on the controls overlay.
+fontdue = { version = "0.9", default-features = false, features = ["std"] }

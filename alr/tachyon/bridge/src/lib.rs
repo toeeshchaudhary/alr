@@ -54,6 +54,17 @@ static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
 });
 
 static LOADER: RwLock<Option<Arc<dyn Loader>>> = RwLock::new(None);
+/// The loader in `LOADER`, for readers that cannot afford its lock and reference count: every
+/// thread asks "is this guest code?" on each return to the dispatcher, and shared writes there
+/// make them wait for each other. Each installed loader's box is leaked, so it stays readable.
+static LOADER_FAST: std::sync::atomic::AtomicPtr<Arc<dyn Loader>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Call with `LOADER` write-locked.
+fn publish_loader(l: Option<&Arc<dyn Loader>>) {
+    let p = l.map_or(std::ptr::null_mut(), |l| Box::into_raw(Box::new(l.clone())));
+    LOADER_FAST.store(p, std::sync::atomic::Ordering::Release);
+}
 static EXECUTOR: RwLock<Option<Arc<dyn Executor>>> = RwLock::new(None);
 
 fn lock_state() -> std::sync::MutexGuard<'static, BridgeState> {
@@ -72,6 +83,7 @@ fn current_loader() -> Arc<dyn Loader> {
         return l.clone();
     }
     let l: Arc<dyn Loader> = Arc::new(ElfLoader::new());
+    publish_loader(Some(&l));
     *g = Some(l.clone());
     l
 }
@@ -113,12 +125,14 @@ pub fn set_loader<L: Loader + 'static>(loader: L) {
 
 pub fn set_loader_arc(loader: Arc<dyn Loader>) {
     let mut g = LOADER.write().unwrap_or_else(|e| e.into_inner());
+    publish_loader(Some(&loader));
     *g = Some(loader);
 }
 
 /// Reset the loader to the built-in ELF loader.
 pub fn clear_loader() {
     let mut g = LOADER.write().unwrap_or_else(|e| e.into_inner());
+    publish_loader(None);
     *g = None;
 }
 
@@ -465,7 +479,12 @@ pub fn is_bridge_function_pointer(addr: u64) -> bool {
     if addr == 0 {
         return false;
     }
-    current_loader().contains_address(addr)
+    let p = LOADER_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if p.is_null() {
+        return current_loader().contains_address(addr);
+    }
+    // SAFETY: published from Box::into_raw and never freed.
+    unsafe { &*p }.contains_address(addr)
 }
 
 // ---------------------------------------------------------------------------

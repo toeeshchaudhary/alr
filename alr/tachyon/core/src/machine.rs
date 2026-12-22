@@ -255,7 +255,7 @@ pub unsafe fn run_signal_handler(
     let _restore = Restore(outer);
     RUNNING.with(|r| r.set(&cpu as *const Cpu));
     while cpu.pc != SENTINEL && cpu.exit.is_none() {
-        if is_guest(cpu.pc) {
+        if is_guest(cpu.pc) || crate::guestmem::is_code(cpu.pc) {
             cpu.step()?;
         } else {
             host_call_at(&mut cpu);

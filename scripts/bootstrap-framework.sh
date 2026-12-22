@@ -146,7 +146,11 @@ OpenSLES_Platform.h:993bd76a087fd99e12205b9872c19567b0a17098f124ff71800bb1a3e5fe
 EOF
 }
 
+# AudioTrack needs the JNI declarations of any JDK (the function table is the same on Android).
+JNI_H="$(dirname "$(readlink -f "$(command -v javac)")")/../include"
+[ "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" -nt "$OUT/libaaudio.so" ] && rm -f "$OUT/libaaudio.so"
 build_so "$ROOT/alr/platform/bootstrap/aaudio_alr.c" "$OUT/libaaudio.so" \
+  "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" -I"$JNI_H" -I"$JNI_H/linux" \
   -U_FORTIFY_SOURCE -fvisibility=hidden -Wl,-soname,libaaudio.so
 
 if [ "$ARM" = true ]; then
@@ -170,7 +174,7 @@ if [ "$ARM" = true ]; then
     VK="$ROOT/alr/bridges/graphics/vk"
     GEN="$(mktemp -d "$B/vkbuild.XXXXXX")"
     python3 "$VK/generate.py" "${ALR_VK_XML:-/usr/share/vulkan/registry/vk.xml}" > "$GEN/generated.h"
-    gcc -O2 -fno-strict-aliasing -I"$GEN" "$VK/bridge.c" -lvulkan -o "$GEN/alr-vk-host"
+    gcc -O3 -fno-strict-aliasing -I"$GEN" "$VK/bridge.c" -lvulkan -lpthread -o "$GEN/alr-vk-host"
     "$CC" -shared -fPIC -O2 -fno-stack-protector -fno-strict-aliasing -DGUEST \
       -I"$GEN" -isystem /usr/include "$VK/bridge.c" "$ROOT/alr/platform/bootstrap/vulkan_alr.c" \
       -L"$BLIB" -lc -L"$S/system/lib64" -llog -lnativewindow -lsync \

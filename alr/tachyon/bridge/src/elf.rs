@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 // ELF constants
@@ -223,7 +223,15 @@ pub struct ElfLoader {
 struct RangeTable {
     slots: Box<[(AtomicU64, AtomicU64)]>,
     used: AtomicUsize,
+    /// One byte per 4 KiB page, in lazily allocated leaves of 4 GiB: PAGE_NONE, PAGE_GUEST, or
+    /// PAGE_MIXED where a segment ends inside the page and `slots` decide.
+    pages: Box<[AtomicPtr<AtomicU8>]>,
 }
+
+const PAGE_NONE: u8 = 0;
+const PAGE_GUEST: u8 = 1;
+const PAGE_MIXED: u8 = 2;
+const LEAF_PAGES: usize = 1 << 20;
 
 impl RangeTable {
     const SLOTS: usize = 8192;
@@ -232,6 +240,33 @@ impl RangeTable {
         RangeTable {
             slots: (0..Self::SLOTS).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect(),
             used: AtomicUsize::new(0),
+            pages: (0..1 << 15).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        }
+    }
+
+    /// The state byte for the page of `addr`; None outside user space or in an untouched leaf.
+    fn page(&self, addr: u64) -> Option<&AtomicU8> {
+        let leaf = self.pages.get((addr >> 32) as usize)?.load(Ordering::Acquire);
+        // SAFETY: a non-null leaf has LEAF_PAGES bytes and lives as long as the table.
+        (!leaf.is_null()).then(|| unsafe { &*leaf.add((addr >> 12) as usize & (LEAF_PAGES - 1)) })
+    }
+
+    /// Set the state of every page `[start, end)` touches. Writers are serialised by the caller.
+    fn mark(&self, start: u64, end: u64, whole: u8) {
+        let mut p = start & !0xFFF;
+        while p < end {
+            if let Some(l) = self.pages.get((p >> 32) as usize) {
+                if l.load(Ordering::Relaxed).is_null() {
+                    let leaf = Box::leak(vec![0u8; LEAF_PAGES].into_boxed_slice());
+                    l.store(leaf.as_mut_ptr() as *mut AtomicU8, Ordering::Release);
+                }
+            }
+            if let Some(b) = self.page(p) {
+                let inside = p >= start && p + 0x1000 <= end;
+                // A partly covered page may be shared with another segment, so it stays mixed.
+                b.store(if inside { whole } else { PAGE_MIXED }, Ordering::Release);
+            }
+            p += 0x1000;
         }
     }
 
@@ -246,12 +281,14 @@ impl RangeTable {
         if i == used {
             self.used.store(used + 1, Ordering::Release);
         }
+        self.mark(start, end, PAGE_GUEST);
         Ok(())
     }
 
     fn remove(&self, start: u64, end: u64) {
         for s in &self.slots[..self.used.load(Ordering::Relaxed)] {
             if s.0.load(Ordering::Relaxed) == start && s.1.load(Ordering::Relaxed) == end {
+                self.mark(start, end, PAGE_NONE);
                 s.1.store(0, Ordering::Release);
                 return;
             }
@@ -259,9 +296,49 @@ impl RangeTable {
     }
 
     fn contains(&self, addr: u64) -> bool {
+        match self.page(addr).map_or(PAGE_NONE, |b| b.load(Ordering::Acquire)) {
+            PAGE_NONE => return false,
+            PAGE_GUEST => return true,
+            _ => {}
+        }
         self.slots[..self.used.load(Ordering::Acquire)]
             .iter()
             .any(|s| addr < s.1.load(Ordering::Acquire) && addr >= s.0.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for RangeTable {
+    fn drop(&mut self) {
+        for l in self.pages.iter_mut().map(|l| *l.get_mut()).filter(|l| !l.is_null()) {
+            // SAFETY: leaked in `mark` as a boxed slice of LEAF_PAGES bytes.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(l as *mut u8, LEAF_PAGES)) });
+        }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::RangeTable;
+
+    #[test]
+    fn pages_agree_with_segments() {
+        let t = RangeTable::new();
+        let base = 0x7f42_ffff_e000; // crosses a leaf boundary
+        t.add(base, base + 0x3000).unwrap();
+        t.add(base + 0x3800, base + 0x5000).unwrap(); // starts inside a page
+        t.add(base + 0x3000, base + 0x3400).unwrap(); // shares that page
+        let expect = |list: &[(u64, bool)]| {
+            for &(o, want) in list {
+                assert_eq!(t.contains(base.wrapping_add(o)), want, "offset {o:#x}");
+            }
+        };
+        expect(&[(u64::MAX, false), (0, true), (0x2fff, true), (0x3000, true), (0x33ff, true)]);
+        expect(&[(0x3400, false), (0x37ff, false), (0x3800, true), (0x4fff, true), (0x5000, false)]);
+        t.remove(base + 0x3000, base + 0x3400);
+        expect(&[(0x3000, false), (0x3800, true), (0x2fff, true)]);
+        t.remove(base, base + 0x3000);
+        expect(&[(0, false), (0x2000, false), (0x4000, true)]);
+        assert!(!t.contains(0) && !t.contains(u64::MAX));
     }
 }
 

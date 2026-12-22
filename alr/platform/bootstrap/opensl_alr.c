@@ -8,6 +8,7 @@ extern void free(void *);
 extern void *memcpy(void *, const void *, word);
 extern int socket(int, int, int);
 extern int connect(int, const void *, unsigned);
+extern int bind(int, const void *, unsigned);
 extern long send(int, const void *, word, int);
 extern int close(int);
 extern int *__errno(void);
@@ -247,6 +248,7 @@ static SLresult create(SLObjectItf *out, enum Kind kind, unsigned capacity) {
     if (kind == PLAYER) {
         struct { unsigned short family; char path[108]; } addr = {1, "/dev/socket/alr-audio"};
         p->fd = socket(1, 2 | 0x80000, 0);
+        if (p->fd >= 0) bind(p->fd, &addr, 2); // family only: tells the mixer this stream from others
         if (p->fd < 0 || connect(p->fd, &addr, sizeof(addr)) ||
             pthread_create(&p->thread, 0, pump, p)) {
             dispose(p);

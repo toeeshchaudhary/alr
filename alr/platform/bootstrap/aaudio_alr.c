@@ -14,6 +14,7 @@
 
 extern int socket(int, int, int);
 extern int connect(int, const void *, unsigned);
+extern int bind(int, const void *, unsigned);
 extern long send(int, const void *, unsigned long, int);
 extern int close(int);
 
@@ -54,7 +55,7 @@ struct Stream {
     int64_t written;     /* frames accepted */
     int64_t frozen_read; /* frames played, while not started */
     double resample_pos;
-    float last[2];
+    float last[2], gain[2];
 };
 
 static int64_t now_ns(void) {
@@ -98,7 +99,7 @@ static void emit(Stream *s, const void *data, int32_t frames) {
         cur[1] = s->c.channels > 1 ? sample(s, f + bytes) : cur[0];
         while (s->resample_pos < 1.0) {
             for (int c = 0; c < 2; c++) {
-                float v = s->last[c] + (cur[c] - s->last[c]) * (float)s->resample_pos;
+                float v = s->gain[c] * (s->last[c] + (cur[c] - s->last[c]) * (float)s->resample_pos);
                 v = v > 1 ? 1 : v < -1 ? -1 : v;
                 out[2 * n + c] = (int16_t)(v * 32767.0f);
             }
@@ -237,10 +238,12 @@ API result_t AAudioStreamBuilder_openStream(Builder *b, Stream **out) {
     s->buffer_size = 2 * unit;
     s->c = c;
     s->state = S_OPEN;
+    s->gain[0] = s->gain[1] = 1;
     pthread_mutex_init(&s->lock, 0);
     pthread_cond_init(&s->changed, 0);
     struct { unsigned short family; char path[108]; } addr = {1, "/dev/socket/alr-audio"};
     s->fd = socket(1, 2 | 0x80000, 0); /* AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC */
+    if (s->fd >= 0) bind(s->fd, &addr, 2); /* family only: an address of its own, so the mixer can tell streams apart */
     if (s->fd >= 0 && connect(s->fd, &addr, sizeof addr) != 0) {
         close(s->fd);
         s->fd = -1;
@@ -373,6 +376,22 @@ API result_t AAudioStream_write(Stream *s, const void *data, int32_t frames, int
 API result_t AAudioStream_read(Stream *s, void *d, int32_t n, int64_t t) {
     (void)s; (void)d; (void)n; (void)t;
     return E_STATE;
+}
+
+/* ---- for audiotrack_alr.c ---- */
+__attribute__((visibility("hidden"))) void alr_stream_set_gain(Stream *s, float left, float right) {
+    s->gain[0] = left;
+    s->gain[1] = right;
+}
+__attribute__((visibility("hidden"))) void alr_stream_set_rate(Stream *s, int32_t rate) {
+    if (rate < 1000 || rate > 1600000) return;
+    pthread_mutex_lock(&s->lock);
+    if (s->state == S_STARTED) {
+        s->base_frame = frames_read(s);
+        s->base_ns = now_ns();
+    }
+    s->c.rate = rate;
+    pthread_mutex_unlock(&s->lock);
 }
 
 /* ---- stream properties ---- */

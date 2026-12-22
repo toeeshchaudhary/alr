@@ -33,6 +33,20 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
+    zwp_pointer_constraints_v1::{self, Lifetime, ZwpPointerConstraintsV1},
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1::{self, ZwpRelativePointerManagerV1},
+    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
+};
+use wayland_client::protocol::{wl_region::{self, WlRegion}, wl_subcompositor::{self, WlSubcompositor}, wl_subsurface::{self, WlSubsurface}};
+use crate::controls::{gamepad::Gamepad, Controls};
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -111,6 +125,16 @@ struct State {
     surface_size: (i32, i32),
     image_size: (i32, i32),
     touching: bool,
+    /// Keyboard, mouse and gamepad controls; only for a streamed app window.
+    controls: Option<Controls>,
+    /// Pointer position in window pixels.
+    pointer_at: (f32, f32),
+    pointer_serial: u32,
+    focused: bool,
+    constraints: Option<ZwpPointerConstraintsV1>,
+    relative: Option<ZwpRelativePointerManagerV1>,
+    cursor_shapes: Option<WpCursorShapeManagerV1>,
+    capture: Option<(ZwpLockedPointerV1, ZwpRelativePointerV1)>,
     held: std::collections::BTreeSet<u32>,
     configured: bool,
     close_requested: bool,
@@ -448,17 +472,29 @@ impl Dispatch<WlSeat, ()> for State {
 
 impl Dispatch<WlPointer, ()> for State {
     fn event(state: &mut Self, pointer: &WlPointer, event: wl_pointer::Event,
-             _: &(), _: &Connection, _: &QueueHandle<Self>) {
+             _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if state.pointer.as_ref() != Some(pointer) { return; }
         use wl_pointer::Event::*;
+        let editing = state.controls.as_ref().is_some_and(|c| c.ui.open);
         match event {
-            Enter { surface_x, surface_y, .. } => state.set_cursor(surface_x, surface_y),
+            Enter { serial, surface_x, surface_y, .. } => {
+                state.pointer_serial = serial;
+                state.show_cursor(true, qh);
+                state.set_cursor(surface_x, surface_y);
+            }
             Motion { surface_x, surface_y, .. } => {
                 state.set_cursor(surface_x, surface_y);
-                state.touch(2);
+                if editing { state.edit(|c, (x, y), w, h| c.ui_mouse_move(x, y, w, h)); } else { state.touch(2); }
             }
-            Button { button: 0x110, state: WEnum::Value(ButtonState::Pressed), .. } => state.touch(0),
-            Button { button: 0x110, state: WEnum::Value(ButtonState::Released), .. } => state.touch(1),
+            Button { button, state: WEnum::Value(action), .. } => {
+                let down = action == ButtonState::Pressed;
+                if editing { return state.edit(|c, _, w, h| c.ui_button(button, down, w, h)); }
+                let taken = state.controls.as_mut().is_some_and(|c| c.key(button, down));
+                state.flush_controls();
+                if !taken && button == 0x110 { state.touch(!down as u8); }
+            }
+            Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } if editing && value != 0.0 =>
+                state.edit(|c, _, _, _| c.ui_wheel(value < 0.0)),
             Leave { .. } => {
                 state.touch(3);
                 state.cursor = None;
@@ -466,6 +502,33 @@ impl Dispatch<WlPointer, ()> for State {
             _ => {}
         }
     }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for State {
+    fn event(state: &mut Self, _: &ZwpRelativePointerV1, event: zwp_relative_pointer_v1::Event,
+             _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event else { return };
+        if state.capture.is_none() { return; }
+        if let Some(c) = state.controls.as_mut() { c.look(dx as f32, dy as f32); }
+        state.flush_controls();
+    }
+}
+
+/// Protocol objects whose events, if any, need no answer.
+macro_rules! silent {
+    ($($t:ty, $e:ty;)*) => { $(impl Dispatch<$t, ()> for State {
+        fn event(_: &mut Self, _: &$t, _: $e, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    })* };
+}
+silent! {
+    WlSubcompositor, wl_subcompositor::Event;
+    WlSubsurface, wl_subsurface::Event;
+    WlRegion, wl_region::Event;
+    ZwpPointerConstraintsV1, zwp_pointer_constraints_v1::Event;
+    ZwpLockedPointerV1, zwp_locked_pointer_v1::Event;
+    ZwpRelativePointerManagerV1, zwp_relative_pointer_manager_v1::Event;
+    WpCursorShapeManagerV1, wp_cursor_shape_manager_v1::Event;
+    WpCursorShapeDeviceV1, wp_cursor_shape_device_v1::Event;
 }
 
 // Wayland reports Linux evdev codes. Android letter codes start at KEYCODE_A.
@@ -489,6 +552,81 @@ fn android_key(scan: u32) -> Option<u32> {
 }
 
 impl State {
+    /// Hand the editor an event: pointer position and window size in window pixels.
+    fn edit(&mut self, f: impl FnOnce(&mut Controls, (f32, f32), f32, f32)) {
+        let (at, (w, h)) = (self.pointer_at, self.surface_size);
+        if let Some(c) = self.controls.as_mut() { f(c, at, w as f32, h as f32); }
+        self.flush_controls();
+    }
+
+    fn flush_controls(&mut self) {
+        let Some(c) = self.controls.as_mut() else { return };
+        for (kind, action, a, b) in std::mem::take(&mut c.out) { self.send_input(kind, action, a, b); }
+    }
+
+    /// F1 opens the controls editor, F2 turns controls off for typing. Everything else goes to the
+    /// controls first and to the app if they have no use for it.
+    fn input_key(&mut self, code: u32, down: bool) {
+        let Some(c) = self.controls.as_mut() else { return self.forward_key(code, down) };
+        let mut taken = true;
+        if code == 59 || code == 60 {
+            if down {
+                self.touch(3);
+                self.release_keys();
+                let c = self.controls.as_mut().unwrap();
+                if code == 59 {
+                    c.open_editor(!c.ui.open);
+                } else if !c.ui.open {
+                    c.set_enabled(!c.profile.enabled);
+                    c.ui.say(if c.profile.enabled { "Controls on" } else { "Controls off, keys type. F2 turns them on" });
+                }
+            }
+        } else if c.ui.open {
+            if down { c.ui_key(code); }
+        } else {
+            taken = c.key(code, down);
+        }
+        self.flush_controls();
+        // A key that went down in the app must also come up there.
+        if !taken || !down && self.held.contains(&code) { self.forward_key(code, down); }
+    }
+
+    fn show_cursor(&mut self, on: bool, qh: &QueueHandle<Self>) {
+        // Without the shape protocol there is no way to bring the cursor back, so never hide it.
+        let (Some(p), Some(m)) = (&self.pointer, &self.cursor_shapes) else { return };
+        if on {
+            let d = m.get_pointer(p, qh, ());
+            d.set_shape(self.pointer_serial, wp_cursor_shape_device_v1::Shape::Default);
+            d.destroy();
+        } else {
+            p.set_cursor(self.pointer_serial, None, 0, 0);
+        }
+    }
+
+    /// Capture or free the mouse to match the controls.
+    fn sync_capture(&mut self, surface: &WlSurface, qh: &QueueHandle<Self>) {
+        let want = self.controls.as_ref().is_some_and(|c| c.locked);
+        if want == self.capture.is_some() { return; }
+        if let Some((lock, motion)) = self.capture.take() {
+            motion.destroy();
+            lock.destroy();
+            self.show_cursor(true, qh);
+            return;
+        }
+        self.touch(3);
+        match (&self.pointer, &self.constraints, &self.relative) {
+            (Some(p), Some(c), Some(r)) => {
+                self.capture = Some((c.lock_pointer(surface, p, None, Lifetime::Persistent, qh, ()),
+                    r.get_relative_pointer(p, qh, ())));
+                self.show_cursor(false, qh);
+            }
+            _ => if let Some(c) = self.controls.as_mut() {
+                c.locked = false;
+                c.ui.say("This desktop cannot capture the mouse");
+            },
+        }
+    }
+
     // Six-byte records: kind, Android action, two big-endian unsigned shorts.
     fn send_input(&mut self, kind: u8, action: u8, a: u16, b: u16) {
         if let Some(file) = &mut self.input {
@@ -504,6 +642,7 @@ impl State {
     /// Convert surface-local pointer coordinates to image pixels when the event
     /// arrives, so later resizes do not reinterpret the stored position.
     fn set_cursor(&mut self, surface_x: f64, surface_y: f64) {
+        self.pointer_at = (surface_x as f32, surface_y as f32);
         let (sw, sh) = self.surface_size;
         let (iw, ih) = self.image_size;
         if iw > 0 && ih > 0 {
@@ -573,13 +712,21 @@ impl Dispatch<WlKeyboard, ()> for State {
                     }
                 }
                 if let WEnum::Value(action) = ks {
-                    state.forward_key(key, action == KeyState::Pressed);
+                    state.input_key(key, action == KeyState::Pressed);
                 }
             }
-            wl_keyboard::Event::Leave { .. } => state.release_keys(),
+            wl_keyboard::Event::Leave { .. } => {
+                state.focused = false;
+                state.release_keys();
+                if let Some(c) = state.controls.as_mut() { c.release(); }
+                state.flush_controls();
+            }
             wl_keyboard::Event::Keymap { .. } => {}
             // New focus: release anything still held from a previous focus.
-            wl_keyboard::Event::Enter { .. } => state.release_keys(),
+            wl_keyboard::Event::Enter { .. } => {
+                state.focused = true;
+                state.release_keys();
+            }
             wl_keyboard::Event::Modifiers { .. }
             | wl_keyboard::Event::RepeatInfo { .. } => {}
             _ => {}
@@ -937,6 +1084,57 @@ fn destroy_file_slot(slot: FileSlot) {
     drop(slot.file);
 }
 
+/// The controls layer: a subsurface above the app's picture, so it works with every way of
+/// presenting frames and is only redrawn when it changes.
+struct Overlay { surface: WlSurface, sub: WlSubsurface, slots: Vec<ShmSlot>, shown: bool, size: (i32, i32) }
+
+impl Overlay {
+    fn new(subs: &WlSubcompositor, compositor: &WlCompositor, parent: &WlSurface, qh: &QueueHandle<State>) -> Overlay {
+        let surface = compositor.create_surface(qh, ());
+        let sub = subs.get_subsurface(&surface, parent, qh, ());
+        sub.set_desync();
+        // An empty input region: the pointer always belongs to the app's surface.
+        let none = compositor.create_region(qh, ());
+        surface.set_input_region(Some(&none));
+        none.destroy();
+        Overlay { surface, sub, slots: vec![], shown: false, size: (0, 0) }
+    }
+
+    fn update(&mut self, c: &mut Controls, shm: &WlShm, qh: &QueueHandle<State>, size: (i32, i32)) -> Result<(), String> {
+        if !c.visible() {
+            if std::mem::take(&mut self.shown) {
+                self.surface.attach(None, 0, 0);
+                self.surface.commit();
+            }
+            return Ok(());
+        }
+        if self.shown && !c.ui.dirty && self.size == size { return Ok(()); }
+        // Buffers of another size go as soon as the compositor is done with them.
+        while let Some(i) = self.slots.iter().position(|s| (s.width, s.height) != size && !s.busy.load(Ordering::Acquire)) {
+            destroy_slot(self.slots.swap_remove(i));
+        }
+        let mut free = self.slots.iter().position(|s| (s.width, s.height) == size && !s.busy.load(Ordering::Acquire));
+        if free.is_none() && self.slots.len() < 4 {
+            self.slots.push(create_shm_slot(shm, qh, size.0, size.1)?);
+            free = Some(self.slots.len() - 1);
+        }
+        let Some(i) = free else { return Ok(()) }; // still dirty: drawn once a buffer comes back
+        c.draw(self.slots[i].pixels(), size.0, size.1);
+        self.slots[i].busy.store(true, Ordering::Release);
+        self.surface.attach(Some(&self.slots[i].buffer), 0, 0);
+        self.surface.damage(0, 0, size.0, size.1);
+        self.surface.commit();
+        (self.shown, self.size) = (true, size);
+        Ok(())
+    }
+
+    fn destroy(self) {
+        self.sub.destroy();
+        self.surface.destroy();
+        for s in self.slots { destroy_slot(s); }
+    }
+}
+
 fn watch_frame_file(path: &std::path::Path) -> Option<(i32, Vec<u8>)> {
     let name = path.file_name()?.as_bytes().to_vec();
     let dir = path.parent()?;
@@ -1023,10 +1221,10 @@ const MAX_FREE_BUFFERS: usize = 4;
 /// Open an xdg-shell toplevel titled `opts.title`, present a rendered frame for
 /// `opts.seconds`, then close. Returns what happened for logs/tests.
 pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
-    present(opts, None, None)
+    present(opts, None, None, false, None)
 }
 
-pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>) -> Result<WindowReport, String> {
+pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: bool, package: Option<&str>) -> Result<WindowReport, String> {
     let t0 = Instant::now();
     let conn = Connection::connect_to_env().map_err(|e| {
         format!("Wayland connect failed ({e}); is WAYLAND_DISPLAY set and a compositor running?")
@@ -1067,6 +1265,14 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             state.input = Some(File::options().append(true).open(path.with_file_name("input.events"))
                 .map_err(|e| format!("open input stream: {e}"))?);
         }
+        if let (true, Some(package)) = (stream.is_some(), package) {
+            let mut c = Controls::load(package, opts.width, opts.height);
+            if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
+            state.controls = Some(c);
+            state.constraints = globals.bind(&qh, 1..=1, ()).ok();
+            state.relative = globals.bind(&qh, 1..=1, ()).ok();
+            state.cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
+        }
         state.seat = globals.bind::<WlSeat, _, _>(&qh, 1..=7, ()).ok();
         state
     };
@@ -1082,8 +1288,6 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let toplevel: XdgToplevel = xdg_surface.get_toplevel(&qh, ());
     toplevel.set_title(opts.title.clone());
     toplevel.set_app_id("alr".into());
-    let viewport: Option<WpViewport> = state.viewporter.as_ref()
-        .map(|vp| vp.get_viewport(&surface, &qh, ()));
     surface.commit();
 
     // wait for the first configure event
@@ -1102,6 +1306,25 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         let (fw, fh) = (opts.width.max(160) as i64, opts.height.max(120) as i64);
         if fh > cap_h { (((fw * cap_h) / fh).max(160) as i32, cap_h as i32) } else { (fw as i32, fh as i32) }
     };
+    state.surface_size = (w, h); // pointer positions are scaled from this to the frame
+    // MangoHud needs a Vulkan swapchain; without the overlay (or if this fails) frames use wl_shm.
+    let mut gpu = if mangohud && stream.is_some() {
+        use crate::gpu_present::GpuPresenter;
+        // SAFETY: `conn` and `surface` outlive the presenter, which is dropped before teardown.
+        match unsafe { GpuPresenter::new(conn.backend().display_ptr().cast(), surface.id().as_ptr().cast(),
+            (opts.width, opts.height), (w, h)) } {
+            Ok(g) => Some(g),
+            Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); None }
+        }
+    } else { None };
+    // The Vulkan driver may create its own viewport, and a surface can only have one.
+    let viewport: Option<WpViewport> = if gpu.is_some() { None } else {
+        state.viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()))
+    };
+    let mut overlay = if state.controls.is_some() {
+        globals.bind::<WlSubcompositor, _, _>(&qh, 1..=1, ()).ok().map(|s| Overlay::new(&s, &compositor, &surface, &qh))
+    } else { None };
+    let mut pad = Gamepad::default();
     let mut resize_configured: Option<[i32; 2]> = None;
     if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
         eprintln!("alr-window: shm formats {:?}", state.shm_formats);
@@ -1165,7 +1388,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut have_image = false;
     let mut direct_active = direct_capable;
     let mut poll_stamp: Option<(u64, std::time::SystemTime)> = None;
-    let mut current = if direct_active {
+    let mut gpu_shown = Instant::now();
+    let mut gpu_retry = false;
+    let mut current = if direct_active || gpu.is_some() {
         None
     } else {
         Some(acquire_frame(&shm, &qh, &mut free, w, h, None)?)
@@ -1215,7 +1440,55 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        if image_ready && !direct_active {
+        if gpu.is_some() {
+            if let Some((nw, nh)) = state.pending_size.take() {
+                let size = (nw.max(160), nh.max(120));
+                if size != (w, h) {
+                    (w, h) = size;
+                    state.surface_size = size;
+                    resize_configured = Some([w, h]);
+                    if let Some(g) = gpu.as_mut() { g.resize(w, h); }
+                    gpu_retry = true;
+                }
+            }
+        }
+        if let (Some(g), Some(path), true) = (gpu.as_mut(), stream, state.configured) {
+            let fresh = image_ready && (!paced || pace_ready(state.timing.pending, last_commit.elapsed()));
+            // Redraw an idle app twice a second so the overlay's clock and sensors stay live.
+            // These redraws are not counted as app frames.
+            let idle = have_image && gpu_shown.elapsed() >= Duration::from_millis(500);
+            let result = (|| {
+                let mut new = false;
+                if fresh {
+                    let stamp = frame_file_stamp(path);
+                    new = g.load(path)?;
+                    image_ready = false;
+                    have_image |= new;
+                    if frame_watch.is_none() { poll_stamp = stamp; }
+                }
+                if !new && !gpu_retry && !idle { return Ok(()); }
+                if new {
+                    if let Some(p) = &state.presentation {
+                        p.feedback(&surface, &qh, ());
+                        state.timing.feedback_created();
+                    }
+                }
+                gpu_retry = !g.present()?;
+                gpu_shown = Instant::now();
+                if new {
+                    frames += 1;
+                    last_commit = Instant::now();
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(e) = result {
+                eprintln!("alr: MangoHud overlay off: {e}");
+                gpu = None;
+                direct_active = false;
+                image_ready = true;
+            }
+        }
+        if image_ready && !direct_active && gpu.is_none() {
             image_ready = false;
             if let Some(path) = stream {
                 if let Ok(mut source) = File::open(path) {
@@ -1245,7 +1518,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        if direct_active && image_ready && state.configured && file_slots.len() < 6
+        if gpu.is_none() && direct_active && image_ready && state.configured && file_slots.len() < 6
             && (!paced || pace_ready(state.timing.pending, last_commit.elapsed())) {
             if let (Some(path), Some(format)) = (stream, direct_format) {
                 let mut opened = None;
@@ -1305,7 +1578,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        if !direct_active {
+        if !direct_active && gpu.is_none() {
             if dirty {
                 if let Some(old) = current.take() {
                     recycle(&mut free, old, MAX_FREE_BUFFERS);
@@ -1329,6 +1602,23 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
+        let focused = state.focused;
+        if let Some(c) = state.controls.as_mut() {
+            use crate::controls::gamepad::Event::{Connected, Disconnected};
+            for e in pad.read() {
+                // Another window's controller input is not ours.
+                if focused || matches!(e, Connected(_) | Disconnected) { c.pad_event(e); }
+            }
+            c.tick();
+            if let (true, Some(o)) = (state.configured, overlay.as_mut()) {
+                if let Err(e) = o.update(c, &shm, &qh, (w, h)) {
+                    eprintln!("alr: controls overlay off: {e}");
+                    overlay.take().unwrap().destroy();
+                }
+            }
+            state.flush_controls();
+            state.sync_capture(&surface, &qh);
+        }
         if let Err(e) = event_queue.flush() {
             teardown_error = Some(format!("Wayland flush failed: {e}"));
             break;
@@ -1338,7 +1628,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         if remaining.is_zero() {
             break;
         }
-        let max_wait = if stream.is_some() && frame_watch.is_none() { 4 } else { 20 };
+        let max_wait = if stream.is_some() && frame_watch.is_none() { 4 }
+            else if state.controls.as_ref().is_some_and(|c| c.busy()) { 8 } else { 20 };
         let timeout_ms = remaining.as_millis().clamp(1, max_wait) as i32;
         let mut guard = event_queue.prepare_read();
         let wayland_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd()).unwrap_or(-1);
@@ -1347,8 +1638,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             let mut fds = [
                 libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: inotify_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: pad.fd(), events: libc::POLLIN, revents: 0 },
             ];
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
@@ -1406,6 +1698,15 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     }
     state.touch(3);
     state.release_keys();
+    if let Some(mut c) = state.controls.take() {
+        c.release();
+        c.save_if_used();
+        state.controls = Some(c);
+        state.flush_controls();
+        state.controls = None;
+    }
+    state.sync_capture(&surface, &qh);
+    if let Some(o) = overlay.take() { o.destroy(); }
     let configured = state.configured;
     let keyboard_bound = state.keyboard.is_some();
     let stride = w * 4;
@@ -1418,6 +1719,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         if p.version() >= 3 { p.release(); }
     }
     state.input = None;
+    let used_gpu = gpu.is_some();
+    drop(gpu);
     if let Some(vp) = viewport {
         vp.destroy();
     }
@@ -1478,7 +1781,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         presented_hitches_over_33ms: stats_present.then(|| interval_stats.as_ref().map_or(0, |s| s.hitches_over_33ms)),
         presented_pending_feedback: stats_present.then(|| state.timing.pending),
         duration_ms: t0.elapsed().as_millis() as u64,
-        mode: if direct_active { "xdg-shell toplevel with direct wl_shm and viewporter" }
+        mode: if used_gpu { "xdg-shell toplevel with Vulkan swapchain (MangoHud)" }
+            else if direct_active { "xdg-shell toplevel with direct wl_shm and viewporter" }
             else { "xdg-shell toplevel with wl_shm ARGB8888 buffer (rendered locally)" }.into(),
         compositor: state.compositor.is_some(),
         shm: state.shm.is_some(),
@@ -1680,6 +1984,33 @@ mod tests {
     }
 
     #[test]
+    fn keys_go_to_the_editor_the_controls_or_the_app() {
+        use crate::controls::{Item, Kind, Profile};
+        let dir = temp_dir("controls");
+        let path = dir.join("input.events");
+        let items = vec![Item { keys: vec![36], ..Item::new(Kind::Tap, 0.5, 0.5) }];
+        let mut state = State {
+            input: Some(File::create(&path).unwrap()), surface_size: (100, 100), image_size: (200, 200),
+            controls: Some(Controls::new(Profile { items, ..Profile::default() }, None, 200, 200)),
+            ..State::default()
+        };
+        let mut sent = |state: &mut State, code, down| {
+            let from = std::fs::read(&path).unwrap().len();
+            state.input_key(code, down);
+            std::fs::read(&path).unwrap()[from..].chunks(6).map(|r| (r[0], r[1])).collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&mut state, 36, true), [(2, 0x10)], "J presses the button on screen");
+        assert_eq!(sent(&mut state, 60, true), [(2, 0x11)], "F2 lifts it");
+        assert_eq!(sent(&mut state, 36, false), []);
+        assert_eq!(sent(&mut state, 36, true), [(1, 0)], "and J types");
+        assert_eq!(sent(&mut state, 59, true), [(1, 1)], "F1 opens the editor and releases J");
+        assert_eq!(sent(&mut state, 30, true), [], "the app hears nothing meanwhile");
+        assert_eq!(sent(&mut state, 59, true), []);
+        assert_eq!(sent(&mut state, 30, true), [(1, 0)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn frame_stamp_changes_after_rewrite() {
         let dir = temp_dir("stamp");
         let frame = dir.join("frame.rgba");
@@ -1692,5 +2023,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(first.0, second.0);
         assert_ne!(first, second, "rewrite must change mtime stamp");
+    }
+
+    /// Needs a Wayland compositor and a GPU: streams synthetic frames through the MangoHud path.
+    /// `cargo test -p alr mangohud_overlay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mangohud_overlay_presents_streamed_frames() {
+        let dir = std::env::temp_dir().join(format!("alr-mangohud-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frame.rgba");
+        std::fs::write(dir.join("input.events"), b"").unwrap();
+        let (w, h) = (1600usize, 900usize);
+        let publish = move |n: usize, path: &std::path::Path| {
+            let mut px = vec![255u8; w * h * 4];
+            for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                // Red top half, blue bottom half, and a moving white bar.
+                let y = i / w;
+                let c = if y.abs_diff((n * 16) % h) < 8 { [255; 3] } else if y < h / 2 { [160, 0, 0] } else { [0, 0, 160] };
+                p[..3].copy_from_slice(&c);
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, px).unwrap();
+            std::fs::rename(tmp, path).unwrap();
+        };
+        publish(0, &path);
+        assert!(crate::gpu_present::enable_mangohud(), "MangoHud is not installed");
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let feed = { let path = path.clone(); std::thread::spawn(move || {
+            let (mut n, start) = (1, Instant::now());
+            // Stop publishing after ~5 s so the idle redraw path runs too.
+            while start.elapsed().as_secs() < 5 && matches!(stopped.recv_timeout(Duration::from_millis(33)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                publish(n, &path);
+                n += 1;
+            }
+        }) };
+        let report = present(&WindowOptions { title: "ALR overlay test".into(), width: w as i32, height: h as i32,
+            seconds: 8.0, draw_ops: vec![] }, Some(&path), None, true, None);
+        drop(stop);
+        feed.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let report = report.unwrap();
+        eprintln!("{report:?}");
+        assert!(report.frames_committed > 30);
     }
 }

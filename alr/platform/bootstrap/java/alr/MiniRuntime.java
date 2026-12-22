@@ -251,8 +251,12 @@ public class MiniRuntime {
     private static volatile ApplicationInfo launchAppInfo;
     private static volatile Configuration launchConfig;
     private static volatile String launchPkg;
-    /** Token of the most recently launched activity: that is the one on screen. */
-    static volatile IBinder latestToken;
+    private static volatile android.os.Handler main;
+
+    static android.os.Handler mainHandler() {
+        if (main == null) main = new SystemStubs.RuntimeHandler(android.os.Looper.getMainLooper());
+        return main;
+    }
     /** Manifest providers of every hosted package, keyed "package/class" (served to PackageManager.getProviderInfo). */
     private static final java.util.Map<String, ProviderInfo> hostedProviders =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -316,6 +320,7 @@ public class MiniRuntime {
             appInfo.appComponentFactory = System.getenv("ALR_COMPONENT_FACTORY");
         }
         new File(appInfo.dataDir).mkdirs();
+        if (pkg.equals(System.getenv("ALR_APP_PKG"))) KeyStoreProvider.install(new File(appInfo.dataDir));
         return appInfo;
     }
 
@@ -445,6 +450,7 @@ public class MiniRuntime {
                 appInfo.nativeLibraryDir = GMS_DIR + "/lib";
                 setField(appInfo,"credentialProtectedDataDir",appInfo.dataDir);
                 setField(appInfo,"deviceProtectedDataDir",appInfo.dataDir);
+                if (android.os.Process.myUid() == GMS_UID) KeyStoreProvider.install(new File(appInfo.dataDir));
                 if (parsed.services != null) for (android.content.pm.ServiceInfo service : parsed.services)
                     service.applicationInfo = appInfo;
                 if (parsed.providers != null) for (ProviderInfo provider : parsed.providers)
@@ -1546,7 +1552,10 @@ public class MiniRuntime {
                     }
                     if (code == 55) { // getOverlaySupport
                         reply.writeNoException();
-                        reply.writeTypedObject(null, 0);
+                        try { // never null: HardwareRenderer asks it without checking
+                            reply.writeTypedObject((android.os.Parcelable) Class
+                                    .forName("android.hardware.OverlayProperties").getMethod("getDefault").invoke(null), 0);
+                        } catch (Throwable t) { Log.w(TAG, "OverlayProperties: " + t); reply.writeTypedObject(null, 0); }
                         return true;
                     }
                     SystemStubs.unhandled("display", "android.hardware.display.IDisplayManager", code);
@@ -1715,7 +1724,8 @@ public class MiniRuntime {
                 // An empty reply reads as 0 / null: sensorservice then reports no sensors (native
                 // SensorManager otherwise waits ~5 minutes for the service, e.g. inside
                 // ASensorManager_getInstance on a game engine's main thread).
-                "media.audio_policy", "media.audio_flinger", "sensorservice"
+                "media.audio_policy", "media.audio_flinger", "sensorservice",
+                "media.metrics" // every native audio or codec object reports to it
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
             final int startActivityTxn;
@@ -1770,9 +1780,13 @@ public class MiniRuntime {
                                     }
                                 }
                                 final String clsFinal = cls;
+                                data.readString(); // resolvedType
+                                final IBinder resultTo = data.readStrongBinder();
+                                final String who = data.readString();
+                                final int request = data.readInt();
                                 new Thread(() -> {
                                     try {
-                                        launchActivity(clsFinal, target);
+                                        launchActivity(clsFinal, target, resultTo, who, request);
                                     } catch (Throwable t) {
                                         Log.e(TAG, "startActivity launch failed", t);
                                     }
@@ -1830,7 +1844,15 @@ public class MiniRuntime {
                 };
                 add.invoke(null, dn, d);
             }
+            add.invoke(null, "permission", SystemStubs.nativePermissionController());
+            add.invoke(null, "media.player", SystemStubs.mediaPlayerService());
             Log.i(TAG, "addService(activity,package,+dummies) done");
+            // Our libaaudio also carries AudioTrack natives that need no audioserver.
+            try {
+                System.loadLibrary("aaudio");
+            } catch (Throwable t) {
+                Log.w(TAG, "AudioTrack backend: " + t);
+            }
             // Debug hook: run a native probe library's JNI_OnLoad with all fake services up
             // (e.g. the EGL/GLES probe under alr/tachyon/nb/e2e/glprobe).
             String preload = System.getenv("ALR_PRELOAD_SO");
@@ -1838,6 +1860,12 @@ public class MiniRuntime {
                 Log.i(TAG, "preloading " + preload);
                 System.load(preload);
             }
+            // Windows are drawn in software. An activity's manifest flag is cleared at launch, but any
+            // window can still ask for a hardware renderer through its LayoutParams.
+            try {
+                java.lang.reflect.Field hw = Class.forName("android.view.ThreadedRenderer").getField("sRendererEnabled");
+                hw.setBoolean(null, false);
+            } catch (Throwable t) { Log.w(TAG, "software windows: " + t); }
             Class<?> at = Class.forName("android.app.ActivityThread");
             Method main = at.getMethod("main", String[].class);
             main.invoke(null, (Object) new String[0]);
@@ -2029,12 +2057,13 @@ public class MiniRuntime {
         launchAppInfo = appInfo;
         launchConfig = config;
         launchPkg = pkg;
-        launchActivity(act, null);
+        launchActivity(act, null, null, null, -1);
         scheduleRender();
     }
 
     /** Launch `act` of the hosted app through the app thread (LaunchActivityItem). */
-    static void launchActivity(String act, Intent fromIntent) throws Exception {
+    static void launchActivity(String act, Intent fromIntent, IBinder resultTo, String who, int request)
+            throws Exception {
         final Object proxy = launchProxy;
         final Class<?> proxyCls = launchProxyCls;
         final ApplicationInfo appInfo = launchAppInfo;
@@ -2058,7 +2087,7 @@ public class MiniRuntime {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
         IBinder token = new Binder();
-        latestToken = token;
+        BackStack.push(token, resultTo, who, request);
         IBinder assist = new Binder();
         IBinder shareable = new Binder();
         IBinder initialCaller = new Binder();
@@ -2066,6 +2095,8 @@ public class MiniRuntime {
 
         Class<?> accStub = Class.forName("android.app.IActivityClientController$Stub");
         final int T_GET_DISPLAY_ID = (Integer) getStatic(accStub, "TRANSACTION_getDisplayId");
+        final int T_FINISH = (Integer) getStatic(accStub, "TRANSACTION_finishActivity");
+        final int T_FINISH_AFFINITY = (Integer) getStatic(accStub, "TRANSACTION_finishActivityAffinity");
         Binder acc = new Binder() {
             @Override
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
@@ -2076,6 +2107,15 @@ public class MiniRuntime {
                     data.readStrongBinder();
                     reply.writeNoException();
                     reply.writeInt(0);
+                    return true;
+                }
+                if (code == T_FINISH || code == T_FINISH_AFFINITY) {
+                    data.enforceInterface("android.app.IActivityClientController");
+                    IBinder which = data.readStrongBinder();
+                    boolean done = code == T_FINISH_AFFINITY ? BackStack.finishAffinity(which)
+                            : BackStack.finish(which, data.readInt(), data.readTypedObject(Intent.CREATOR));
+                    reply.writeNoException();
+                    reply.writeInt(done ? 1 : 0);
                     return true;
                 }
                 SystemStubs.unhandled("activityClient", "android.app.IActivityClientController", code);
@@ -2145,6 +2185,7 @@ public class MiniRuntime {
         f.setAccessible(true);
         Object map = f.get(at);
         Object first = null;
+        IBinder latestToken = BackStack.top();
         if (map instanceof java.util.Map && latestToken != null) {
             Object rec = ((java.util.Map<?, ?>) map).get(latestToken);
             if (rec == null && "1".equals(System.getenv("ALR_DEBUG_ACTIVITIES"))) {
@@ -2309,14 +2350,14 @@ public class MiniRuntime {
                             final boolean live = new File("/dev/alr-frames/input.events").isFile();
                             final int[] left = {live ? Integer.MAX_VALUE : 25};
                             if (live) startJavaInput(handler);
-                            final java.util.Set<Object> resumed = new java.util.HashSet<>();
                             Runnable[] again = new Runnable[1];
                             again[0] = () -> {
+                                boolean animating = false;
                                 try {
                                     Object cur = findActivity();
                                     if (cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)) {
                                         android.app.Activity a = (android.app.Activity) cur;
-                                        if (resumed.add(a)) {
+                                        if (BackStack.start(a)) {
                                             loadPostLaunchProbe(a);
                                             Log.i(TAG, "on screen: " + a.getClass().getName());
                                             try {
@@ -2328,11 +2369,12 @@ public class MiniRuntime {
                                             }
                                         }
                                         renderJavaDecor(a);
+                                        animating = SubWindows.animating(a.getWindow().getDecorView());
                                     }
                                 } catch (Throwable t) {
                                     Log.e(TAG, "render failed", t);
                                 }
-                                if (--left[0] > 0) handler.postDelayed(again[0], live ? 100 : 1000);
+                                if (--left[0] > 0) handler.postDelayed(again[0], !live ? 1000 : animating ? 16 : 100);
                             };
                             again[0].run();
                         });
@@ -2387,7 +2429,18 @@ public class MiniRuntime {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < depth; i++) sb.append("  ");
         sb.append(v.getClass().getSimpleName()).append(' ').append(v.getWidth()).append('x').append(v.getHeight())
-                .append(" vis=").append(v.getVisibility());
+                .append(" vis=").append(v.getVisibility()).append(" alpha=").append(v.getAlpha())
+                .append(" at=").append(v.getX()).append(',').append(v.getY());
+        if (v instanceof android.webkit.WebView) {
+            android.webkit.WebView web = (android.webkit.WebView) v;
+            if ("1".equals(System.getenv("ALR_DEBUG_WEBVIEW"))) // DevTools on @webview_devtools_remote_<pid>
+                android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+            String url = web.getUrl();
+            int query = url == null ? -1 : url.indexOf('?'); // queries can carry tickets
+            sb.append(" url=").append(query < 0 ? url : url.substring(0, query)).append(" progress=")
+                    .append(web.getProgress()).append(" content=").append(web.getContentHeight())
+                    .append(" window=").append(web.getWindowVisibility()).append(" focus=").append(web.hasWindowFocus());
+        }
         Log.i(TAG, "VIEW " + sb);
         if (v instanceof android.view.ViewGroup && depth < 40) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
@@ -2603,7 +2656,9 @@ public class MiniRuntime {
         android.view.Choreographer.getInstance();
     }
 
-    /** Intercept MSG_DO_FRAME on `ch`'s own handler and run the pending frame callbacks. */
+    /** Intercept MSG_DO_FRAME on `ch`'s own handler and run the pending frame callbacks at the
+     *  display's refresh rate. Without vsync Choreographer posts that message 10 ms after the last
+     *  frame, so an early one is put off to the next refresh; frame times lie on that grid. */
     static void shimChoreographer(final android.view.Choreographer ch) {
         try {
             Class<?> cc = android.view.Choreographer.class;
@@ -2627,16 +2682,26 @@ public class MiniRuntime {
             doCallbacks.setAccessible(true);
             java.lang.reflect.Field fcb = android.os.Handler.class.getDeclaredField("mCallback");
             fcb.setAccessible(true);
+            final long period = Math.round(1e9 / DISPLAY_REFRESH);
+            final long[] last = {0}; // time of the last refresh that ran callbacks
             fcb.set(handler, (android.os.Handler.Callback) msg -> {
                 if (msg.what != 0) return false; // only MSG_DO_FRAME
                 try {
-                    long now = System.nanoTime();
+                    long real = System.nanoTime(), early = last[0] + period - real;
+                    if (early > 500_000) {
+                        android.os.Message again = handler.obtainMessage(0);
+                        again.setAsynchronous(true);
+                        handler.sendMessageDelayed(again, Math.max(1, (early + 500_000) / 1_000_000));
+                        return true;
+                    }
+                    long now = last[0] == 0 ? real : last[0] + Math.max(1, (real - last[0]) / period) * period;
+                    last[0] = now;
                     synchronized (lock) {
                         scheduled.setBoolean(ch, false);
                         lastFrame.setLong(ch, now);
                         frameTime.setLong(frameData, now);
                     }
-                    for (int type = 0; type <= 4; type++) doCallbacks.invoke(ch, type, 16_666_667L);
+                    for (int type = 0; type <= 4; type++) doCallbacks.invoke(ch, type, period);
                 } catch (Throwable t) {
                     Log.e(TAG, "synthetic frame failed", t);
                 }
@@ -2740,9 +2805,12 @@ public class MiniRuntime {
                     View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
             decor.layout(0, 0, w, h);
         }
-        if ("1".equals(System.getenv("ALR_DUMP_VIEWS")) && (pngTick == 0 || pngTick % 300 == 0)) dumpViews(decor, 0);
-        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        if (DUMP_VIEWS && dumpTick++ % 50 == 0) dumpViews(decor, 0);
+        if (decorBitmap == null) decorBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        else decorBitmap.eraseColor(0);
+        Bitmap bmp = decorBitmap;
         Canvas canvas = new Canvas(bmp);
+        SubWindows.beginDraw(decor);
         decor.draw(canvas);
         SubWindows.update(decor, w, h);
         SubWindows.draw(canvas);
@@ -2765,6 +2833,8 @@ public class MiniRuntime {
         }
         int[] pixels = new int[w * h];
         bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+        if (java.util.Arrays.equals(pixels, publishedDecor)) return; // nothing new to show
+        publishedDecor = pixels;
         ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
         for (int px : pixels) {
             raw.put((byte) ((px >> 16) & 0xff));
@@ -2780,14 +2850,17 @@ public class MiniRuntime {
         Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
     }
 
+    private static final boolean DUMP_VIEWS = "1".equals(System.getenv("ALR_DUMP_VIEWS"));
+    private static int dumpTick;
     private static int pngTick;
+    static int[] publishedDecor; // pixels of the last frame this path wrote
+    private static Bitmap decorBitmap; // frame-sized, reused by every decor draw
 
     /** Feed host window input (6-byte records: kind, action, a, b; kind 1 = key scan/keycode,
-     *  kind 2 = touch x/y in frame pixels) to whichever Java activity is on screen. Main looper. */
+     *  kind 2 = touch x/y in frame pixels, 3-5 = controller, see HostInput) to whichever Java activity is on screen. Main looper. */
     static void startJavaInput(final android.os.Handler handler) {
         try {
             final RandomAccessFile input = new RandomAccessFile("/dev/alr-frames/input.events", "r");
-            final long[] touchStart = {-1};
             final java.util.Map<Integer, HeldKey> down = new java.util.HashMap<>();
             final boolean trace = System.getenv("ALR_INPUT_TRACE") != null;
             final boolean[] capsLock = {false};
@@ -2805,19 +2878,24 @@ public class MiniRuntime {
                         int b = input.readUnsignedShort();
                         long now = android.os.SystemClock.uptimeMillis();
                         if (trace) Log.i(TAG, "java input kind=" + kind + " action=" + action + " a=" + a + " b=" + b);
+                        if (kind == HostInput.PAD_PRESENT) { HostInput.pad(kind, action, a, b, now); continue; }
                         if (act == null) continue;
                         if (kind == 2) {
-                            if (action == android.view.MotionEvent.ACTION_DOWN) touchStart[0] = now;
-                            if (touchStart[0] < 0 || action > android.view.MotionEvent.ACTION_CANCEL) continue;
-                            android.view.MotionEvent ev = android.view.MotionEvent.obtain(
-                                    touchStart[0], now, action, (float) a, (float) b, 0);
-                            ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            android.view.MotionEvent ev = HostInput.touch(action, a, b, now);
+                            if (ev == null) continue;
                             try {
                                 boolean handled = SubWindows.touch(ev) || act.dispatchTouchEvent(ev);
-                                if (trace) Log.i(TAG, "touch dispatched to " + act.getClass().getSimpleName() + " handled=" + handled);
+                                if (trace) Log.i(TAG, "touch dispatched to " + act.getClass().getSimpleName() + " handled=" + handled + " " + ev);
                             } finally { ev.recycle(); }
-                            if (action == android.view.MotionEvent.ACTION_UP
-                                    || action == android.view.MotionEvent.ACTION_CANCEL) touchStart[0] = -1;
+                        } else if (kind >= HostInput.PAD_KEY) {
+                            android.view.InputEvent ev = HostInput.pad(kind, action, a, b, now);
+                            boolean handled = false;
+                            if (ev instanceof android.view.KeyEvent) {
+                                handled = SubWindows.key((android.view.KeyEvent) ev) || act.dispatchKeyEvent((android.view.KeyEvent) ev);
+                            } else if (ev != null) {
+                                handled = act.dispatchGenericMotionEvent((android.view.MotionEvent) ev);
+                            }
+                            if (trace && ev != null) Log.i(TAG, "controller event handled=" + handled + " " + ev);
                         } else if (kind == 1 && action <= 1) {
                             int scan = a, code = b;
                             boolean pressed = action == android.view.KeyEvent.ACTION_DOWN;
@@ -2903,7 +2981,6 @@ public class MiniRuntime {
 
         class InputPump implements Runnable {
             final java.util.Map<Integer, HeldKey> down = new java.util.HashMap<>();
-            long touchStart = -1;
             boolean cleaned;
             boolean hadFocus;
             android.os.FileObserver observer;
@@ -2997,19 +3074,19 @@ public class MiniRuntime {
                         if (System.getenv("ALR_INPUT_TRACE") != null)
                             Log.i(TAG, "input record kind=" + kind + " action=" + action + " a=" + a + " b=" + b);
                         if (kind == 2) {
-                            if (action == android.view.MotionEvent.ACTION_DOWN) touchStart = now;
-                            if (touchStart < 0 || action > android.view.MotionEvent.ACTION_CANCEL) continue;
-                            android.view.MotionEvent motion = android.view.MotionEvent.obtain(
-                                    touchStart, now, action, (float) a, (float) b, 0);
-                            motion.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            android.view.MotionEvent motion = HostInput.touch(action, a, b, now);
+                            if (motion == null) continue;
                             try {
                                 sendEvent(motion);
                             } catch (Throwable t) {
                                 try { motion.recycle(); } catch (Throwable ignored) {}
                                 throw t;
                             }
-                            if (action == android.view.MotionEvent.ACTION_UP
-                                    || action == android.view.MotionEvent.ACTION_CANCEL) touchStart = -1;
+                            continue;
+                        }
+                        if (kind >= HostInput.PAD_KEY) {
+                            android.view.InputEvent event = HostInput.pad(kind, action, a, b, now);
+                            if (event != null) sendEvent(event);
                             continue;
                         }
                         if (kind != 1 || action > 1) continue;

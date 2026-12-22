@@ -97,6 +97,8 @@ for t in sorted(needed):
     print(f'static void walk_{t}({t}*s,int out)'+'{')
     if t=='VkBufferMemoryRequirementsInfo2': print('#ifndef GUEST\ncurrent_buffer=(uint64_t)s->buffer;\n#endif')
     if t=='VkImageMemoryRequirementsInfo2': print('#ifndef GUEST\ncurrent_image=(uint64_t)s->image;\n#endif')
+    if t=='VkBindBufferMemoryInfo': print('#ifndef GUEST\nastc_bind((uint64_t)s->buffer,(uint64_t)s->memory,s->memoryOffset);\n#endif')
+    if t=='VkCopyBufferToImageInfo2': print('#ifndef GUEST\ncopy_source=(uint64_t)s->srcBuffer;copy_image=(uint64_t)s->dstImage;\n#endif')
     if t=='VkMappedMemoryRange': print('#ifndef GUEST\nif(range_count>=MAX_RANGES)fail();\nrange_ids[range_count++]=(uint64_t)s->memory;\n#endif')
     if t in ('VkCommandBufferAllocateInfo','VkDescriptorSetAllocateInfo'):
         field='commandPool' if t=='VkCommandBufferAllocateInfo' else 'descriptorPool'
@@ -123,6 +125,11 @@ for i,c in enumerate(sorted(core),1):
     print(f'{tp} *a=begin({i},sizeof({tp})); *a=({tp})'+'{'+','.join(name(p) for p in params)+'};')
     if c in ('vkUnmapMemory','vkFreeMemory'):print('forget((uint64_t)memory);')
     if c.startswith('vkCreate') or c=='vkAllocateCommandBuffers': print('fresh_dispatch=1;')
+    if c in ('vkEnumeratePhysicalDevices','vkEnumeratePhysicalDeviceGroups'): print('box_owner=((Box*)instance)->token;')
+    if c in ('vkGetDeviceQueue','vkGetDeviceQueue2'): print('box_owner=((Box*)device)->token;')
+    if c in ('vkDestroyInstance','vkDestroyDevice'):
+        owner=c[9:].lower()
+        print(f'uint64_t gone={owner}?((Box*){owner})->token:0;')
     deferred = c.startswith('vkCmd') and ret == 'void'
     # No result or guest output, and no asynchronous update-after-bind
     # semantics. Keep memory, device and instance teardown synchronous.
@@ -144,12 +151,15 @@ for i,c in enumerate(sorted(core),1):
         'vkResetFences'}
     if release: assert ret == 'void'
     if coalesce: assert ret == 'void'
-    if deferred: action = 'record()'
+    compiles = c in ('vkCreateGraphicsPipelines', 'vkCreateComputePipelines')
+    if compiles: action = 'return compile_call()'
+    elif deferred: action = 'record()'
     elif release: action = 'release_packet()'
     elif coalesce: action = 'if(coalesce)release_packet();else transact()'
     elif assume_ok: action = 'if(coalesce){release_packet();if(header.copy_back==NO_REPLY)header.result=0;}else transact()'
     else: action = 'transact()'
     print(f'visit_{c}(a); {action};')
+    if c in ('vkDestroyInstance','vkDestroyDevice'): print('forget_boxes(gone);')
     if c=='vkMapMemory':print('if(!header.result) *ppData=mirror((uint64_t)memory,(uint64_t)*ppData);')
     print('return finish();}' if ret!='void' else 'finish();}')
     if c=='vkWaitForFences':
@@ -179,16 +189,49 @@ for i,c in enumerate(sorted(core),1):
     if c=='vkGetImageMemoryRequirements':print('uint64_t img_id=(uint64_t)a->image;')
     if c=='vkGetImageMemoryRequirements2':print('current_image=0;')
     if c in ('vkCreateBuffer','vkCreateImage'):print('int eligible=0;')
+    # ASTC emulation (astc_emul.h): these need the packet's tokens, before visit translates them.
+    if c=='vkBindBufferMemory':print('astc_bind((uint64_t)a->buffer,(uint64_t)a->memory,a->memoryOffset);')
+    if c=='vkCmdCopyBufferToImage':print('copy_source=(uint64_t)a->srcBuffer;copy_image=(uint64_t)a->dstImage;')
+    if c in ('vkCmdCopyBufferToImage','vkCmdCopyBufferToImage2'):print('uint64_t cb_id=(uint64_t)a->commandBuffer;')
+    if c in ('vkResetCommandPool','vkDestroyCommandPool'):print('uint64_t cb_pool=(uint64_t)a->commandPool;')
     print(f'visit_{c}(a);checked();')
     if c in ('vkInvalidateMappedMemoryRanges','vkFlushMappedMemoryRanges'): print('if(range_count!=a->memoryRangeCount)fail();')
     if c in ('vkQueueSubmit','vkQueueSubmit2'): print('if(!header.internal_submit)flush_all();')
+    if c in ('vkResetCommandPool','vkDestroyCommandPool'):print('if(cb_pool)astc_forget(NULL,cb_pool);')
+    if c in ('vkBeginCommandBuffer','vkResetCommandBuffer'):print('astc_forget(a->commandBuffer,0);')
+    if c=='vkFreeCommandBuffers':print('for(uint32_t i=0;i<a->commandBufferCount;i++)if(a->pCommandBuffers[i])astc_forget(a->pCommandBuffers[i],0);')
+    if c=='vkCmdExecuteCommands':print('for(uint32_t i=0;i<a->commandBufferCount;i++)astc_submit(a->pCommandBuffers[i]);')
+    if c=='vkQueueSubmit':print('astc_submits(a->submitCount,a->pSubmits);')
+    if c=='vkQueueSubmit2':print('astc_submits2(a->submitCount,a->pSubmits);')
+    if c=='vkDestroyDevice':print('if(a->device)astc_reset(a->device);')
+    if c=='vkCreateDevice':print('if(astc_emulated(a->physicalDevice))astc_enable(a->pCreateInfo);')
+    if c=='vkCreateImage':print('AstcFormat astc=astc_image_info(a->device,a->pCreateInfo);')
+    if c=='vkGetDeviceImageMemoryRequirements':print('astc_image_info(a->device,a->pInfo->pCreateInfo);')
+    if c=='vkCreateImageView':print('astc_swap((VkFormat*)&a->pCreateInfo->format);')
+    if c=='vkGetPhysicalDeviceFormatProperties' or c=='vkGetPhysicalDeviceFormatProperties2':
+        print('int astc=astc_emulated(a->physicalDevice) && astc_swap(&a->format);')
+    if c=='vkGetPhysicalDeviceImageFormatProperties':
+        print('if(astc_emulated(a->physicalDevice) && astc_swap(&a->format) && astc_unsupported(a->tiling,a->usage,a->flags)){header.result=VK_ERROR_FORMAT_NOT_SUPPORTED;return;}')
+    if c=='vkGetPhysicalDeviceImageFormatProperties2':
+        print('VkPhysicalDeviceImageFormatInfo2 *fi=(void*)a->pImageFormatInfo;')
+        print('if(astc_emulated(a->physicalDevice) && astc_swap(&fi->format)){if(astc_unsupported(fi->tiling,fi->usage,fi->flags)){header.result=VK_ERROR_FORMAT_NOT_SUPPORTED;return;}fi->flags&=~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;}')
     if c in ('vkFreeMemory','vkUnmapMemory'):print(f'release_map(id,{int(c=="vkUnmapMemory")});')
     if c=='vkFlushMappedMemoryRanges': print('for(unsigned i=0;i<a->memoryRangeCount;i++) sync_range(range_ids[i],&a->pMemoryRanges[i],0);')
-    target={'vkAllocateMemory':'allocate_memory','vkCreateBuffer':'create_buffer','vkCreateImage':'create_image','vkCreateDevice':'create_device'}.get(c,c)
+    target={'vkAllocateMemory':'allocate_memory','vkCreateBuffer':'create_buffer','vkCreateImage':'create_image','vkCreateDevice':'create_device',
+            'vkCmdCopyBufferToImage':'astc_buffer_to_image','vkCmdCopyBufferToImage2':'astc_buffer_to_image2'}.get(c,c)
     args=','.join('a->'+name(p) for p in params)
     if c in ('vkCreateBuffer','vkCreateImage'):args+=',&eligible'
+    if c in ('vkCmdCopyBufferToImage','vkCmdCopyBufferToImage2'):args='tokens[cb_id].parent,'+args
+    # These can take long; other lanes may use the handle table meanwhile.
+    blocks=compiles or c in ('vkWaitForFences','vkWaitSemaphores','vkDeviceWaitIdle','vkQueueWaitIdle')
+    if blocks: print('pthread_mutex_unlock(&table);')
     print(('header.result=' if ret!='void' else '')+target+'('+args+');')
+    if blocks: print('pthread_mutex_lock(&table);')
     if c=='vkFreeMemory':print('drop_import(&imports[id]);')
+    if c=='vkGetPhysicalDeviceFeatures':print('astc_features(a->physicalDevice,a->pFeatures);')
+    if c=='vkGetPhysicalDeviceFeatures2':print('astc_features(a->physicalDevice,&a->pFeatures->features);')
+    if c=='vkGetPhysicalDeviceFormatProperties':print('if(astc)astc_properties(a->pFormatProperties);')
+    if c=='vkGetPhysicalDeviceFormatProperties2':print('if(astc)astc_properties(&a->pFormatProperties->formatProperties);')
     if c=='vkDestroyDevice': print('if(a->device==direct.device){direct.device=NULL; direct.query=NULL;}')
     if c=='vkGetPhysicalDeviceMemoryProperties':print('memory_types(a->physicalDevice,a->pMemoryProperties);')
     if c=='vkGetPhysicalDeviceMemoryProperties2':print('memory_types(a->physicalDevice,&a->pMemoryProperties->memoryProperties);')
@@ -200,7 +243,7 @@ for i,c in enumerate(sorted(core),1):
     if c=='vkResetDescriptorPool':print('if(!header.result)while(tokens[reset_pool].first)recycle(tokens[reset_pool].first);')
     print('encode_outputs();')
     if c=='vkCreateBuffer':print('if(!header.result) can_import[(uint64_t)*a->pBuffer]=eligible;')
-    if c=='vkCreateImage':print('if(!header.result) can_import[(uint64_t)*a->pImage]=eligible;')
+    if c=='vkCreateImage':print('if(!header.result){can_import[(uint64_t)*a->pImage]=eligible;astc_images[(uint64_t)*a->pImage]=astc;}')
     if c=='vkAllocateMemory':print('if(!header.result){imports[(uint64_t)*a->pMemory]=pending_import;pending_import=(Imported){0};}')
     if c=='vkAllocateMemory':print('if(!header.result && getenv("ALR_VK_PROFILE") && a->pAllocateInfo->allocationSize>=1048576)fprintf(stderr,"alr-vk: alloc id=%lu type=%u size=%lu\\n",(uint64_t)*a->pMemory,a->pAllocateInfo->memoryTypeIndex,a->pAllocateInfo->allocationSize);')
     if c=='vkAllocateMemory':print('if(!header.result) sizes[(uint64_t)*a->pMemory]=a->pAllocateInfo->allocationSize;')

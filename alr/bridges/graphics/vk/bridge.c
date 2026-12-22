@@ -12,9 +12,10 @@ typedef unsigned short uint16_t;
 typedef short int16_t;
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
+typedef unsigned long uintptr_t;
 extern int socket(int,int,int),connect(int,const void*,unsigned),close(int);
 extern long send(int,const void*,size_t,int),recv(int,void*,size_t,int);
-extern int pthread_mutex_lock(void*),pthread_mutex_unlock(void*);
+extern int pthread_mutex_lock(void*),pthread_mutex_unlock(void*),pthread_mutex_trylock(void*);
 extern void *calloc(size_t,size_t),*malloc(size_t),*memcpy(void*,const void*,size_t);
 extern void free(void*),abort(void);
 extern int strcmp(const char*,const char*);
@@ -33,18 +34,33 @@ extern int __android_log_print(int,const char*,const char*,...);
 #include <sys/stat.h>
 #include <sys/prctl.h>
 #include <signal.h>
+#include <pthread.h>
 #endif
 #include <vulkan/vulkan_core.h>
 
 #ifndef ALR_VK_SOCKET
 #define ALR_VK_SOCKET "/dev/socket/alr-vulkan"
 #endif
-#define CAP (32u<<20)
+// Largest packet. A big game's pipeline cache is one blob of hundreds of MiB. This only reserves
+// address space; `trim` returns what an unusually large packet touched.
+#define CAP (1u<<30)
+#define KEEP (32u<<20)
 #define LIMIT 262144
 #define MAX_RANGES 65536
 #define MAGIC 0x01cdc0de
 _Static_assert(sizeof(void*)==8,"LP64 required");
-static struct Header {
+// Compiling a pipeline can take the driver 100 ms or more, and apps do it on worker threads while
+// another thread keeps drawing. Those calls therefore travel on their own connections ("lanes"),
+// each served by its own host thread, so that they run in parallel and never hold up a frame.
+// What a host thread needs to decode one packet is thread-local; the handle table is shared and
+// guarded by `table`, which is released during driver calls that may block.
+#ifdef GUEST
+#define PER_LANE
+#else
+#define PER_LANE __thread
+#endif
+#define LANES 4
+static PER_LANE struct Header {
     uint32_t command, length;
     int64_t result;
     uint64_t internal_submit,copy_back,map_offset;
@@ -53,14 +69,22 @@ static struct Header {
 // Requests use copy_back=2 only after negotiation for ordered void releases.
 #define CAP_RELEASE_BATCH (1ULL << 63)
 #define NO_REPLY 2
-static int fd=-1;
-static int batch_io;
+static PER_LANE int fd=-1;
+static PER_LANE int batch_io;
 static int coalesce;
-static size_t used,depth,limit;
-static uint8_t *arena;
+static PER_LANE size_t used,depth,limit;
+static PER_LANE uint8_t *arena;
 typedef struct {uint64_t *p; size_t count; unsigned kind,dispatch;} Objects;
+#ifdef GUEST
 static Objects outputs[MAX_RANGES];
-static size_t nobj;
+#else
+// Behind a pointer: driver threads with small stacks have to fit the thread-local block too.
+static Objects main_outputs[MAX_RANGES];
+static __thread Objects *outputs=main_outputs;
+static __thread int lane; // this thread serves a lane, not the main connection
+static pthread_mutex_t table=PTHREAD_MUTEX_INITIALIZER;
+#endif
+static PER_LANE size_t nobj;
 static void fail(void) {
 #ifdef GUEST
     __android_log_print(6,"ALR-VK","bridge failure op=%u offset=%lu",header.command,used);
@@ -69,6 +93,16 @@ static void fail(void) {
     fprintf(stderr,"alr-vk: invalid packet op=%u offset=%zu size=%u\n",header.command,used,header.length);
     exit(2);
 #endif
+}
+#ifdef GUEST
+extern int madvise(void*,size_t,int);
+#else
+#include <sys/mman.h>
+#endif
+static void trim(uint8_t *packet,size_t bytes) {
+    if(bytes<=KEEP)return;
+    uintptr_t from=((uintptr_t)packet+KEEP+4095)&~4095UL, to=((uintptr_t)packet+bytes)&~4095UL;
+    if(to>from)madvise((void*)from,to-from,4); // MADV_DONTNEED: private memory, contents are done with
 }
 #ifdef GUEST
 /* Opt-in reply spin: after writing a request the helper is usually fast
@@ -88,7 +122,7 @@ static int spin_parse(void) {
     return n;
 }
 #endif
-static void transfer(void *p,size_t n,int write_op) {
+static void transfer_on(int fd,void *p,size_t n,int write_op) {
     while(n){
         long r=0;
 #ifdef GUEST
@@ -104,13 +138,20 @@ static void transfer(void *p,size_t n,int write_op) {
             r=write_op?send(fd,p,n,0x4000):recv(fd,p,n,0);
         if(r<=0) {
 #ifndef GUEST
-            if(!r && p==&header) exit(0);
+            if(!r && p==&header) {
+                if(lane) { close(fd); pthread_exit(NULL); }
+                // The app is gone. Lanes may still be compiling, so leave without running the
+                // driver's exit handlers under them.
+                fflush(NULL);
+                _exit(0);
+            }
 #endif
             fail();
         }
         p=(uint8_t*)p+r; n-=r;
     }
 }
+static void transfer(void *p,size_t n,int write_op) { transfer_on(fd,p,n,write_op); }
 #ifndef GUEST
 // Guest command batches are a byte stream. Read ahead on the host only:
 // in the other direction vkMapMemory carries ancillary data after its reply.
@@ -182,7 +223,9 @@ static void *take(size_t count,size_t size){
     return p;
 }
 #ifdef GUEST
-typedef struct {uint64_t magic,token;} Box;
+// The loader overwrites magic with its own data for the handle's instance or device (owner). That data
+// is freed with the owner, and the host can hand out the same token again afterwards.
+typedef struct {uint64_t magic,token,owner;} Box;
 static Box boxes[LIMIT];
 static struct {void *to,*from;size_t count,size,skip;} copies[MAX_RANGES];
 static unsigned ncopy;
@@ -199,6 +242,9 @@ static void guest_note_reply(unsigned op,uint64_t start);
 #define GUEST_OP_MAX 512
 static uint64_t guest_marshal_ns[GUEST_OP_MAX],guest_call_start;
 #include "packets.h"
+static struct {unsigned long mutex[5];int fd;} lanes[LANES]; // fd 0: not connected yet
+static int lane_count;
+static unsigned lane_next;
 static void *begin(unsigned op,size_t size){
     uint64_t lock_start=guest_profile?guest_now():0;
     pthread_mutex_lock(mutex);
@@ -216,6 +262,8 @@ static void *begin(unsigned op,size_t size){
         guest_profile=getenv("ALR_VK_GUEST_PROFILE")!=0;
         spin_tries=spin_parse();
         if(guest_profile)guest_profile_init();
+        const char *l=getenv("ALR_VK_LANES");
+        lane_count=l && *l>='0' && *l<='0'+LANES ? *l-'0' : LANES;
         const char *pack=getenv("ALR_VK_DIRECT_PACK");
         direct_pack=pack && !strcmp(pack,"1");
         pending=malloc(QUEUE_BYTES+sizeof(header)+CAP);
@@ -227,11 +275,70 @@ static void *begin(unsigned op,size_t size){
     return take(1,size);
 }
 static unsigned fresh_dispatch;
+static uint64_t box_owner; // token of the instance or device whose existing child is being queried
+static void forget_boxes(uint64_t owner){
+    for(size_t i=0;owner && i<LIMIT;i++)if(boxes[i].owner==owner)boxes[i]=(Box){0};
+}
 static int64_t finish(void){
-    fresh_dispatch=0;
+    fresh_dispatch=0;box_owner=0;
     int64_t result=header.result;
+    trim(arena,used);
     pthread_mutex_unlock(mutex);
     return result;
+}
+static void transact(void);
+// Send the packet in the arena on a lane and wait for its answer without holding the bridge mutex.
+// Everything it refers to was created by calls that have already returned, so it needs no ordering
+// with the main connection. Called with the mutex held, in place of transact() and finish().
+static int64_t compile_call(void){
+    struct {void *to;size_t from,size,count,skip;} out[8];
+    size_t n=ncopy,bytes=sizeof(header)+used;
+    int direct=lane_count>0 && n<=sizeof(out)/sizeof(out[0]);
+    for(size_t i=0;i<nobj;i++)if(outputs[i].dispatch)direct=0;
+    uint8_t *packet=direct?malloc(bytes):0;
+    if(!packet){ transact(); return finish(); }
+    header.length=used;
+    header.copy_back=n!=0;
+    memcpy(packet,&header,sizeof(header));
+    memcpy(packet+sizeof(header),arena,used);
+    for(size_t i=0;i<n;i++){
+        out[i].to=copies[i].to; out[i].from=(size_t)((uint8_t*)copies[i].from-arena);
+        out[i].size=copies[i].size; out[i].count=copies[i].count; out[i].skip=copies[i].skip;
+    }
+    finish();
+    int count=lane_count,k;
+    for(k=0;k<count;k++)if(!pthread_mutex_trylock(lanes[k].mutex))break;
+    if(k>=count){ // all busy: queue up behind one of them
+        k=(int)(__atomic_fetch_add(&lane_next,1,__ATOMIC_RELAXED)%LANES);
+        pthread_mutex_lock(lanes[k].mutex);
+    }
+    if(!lanes[k].fd){
+        struct {uint16_t family;char path[108];} addr={1,ALR_VK_SOCKET};
+        int s=socket(1,1|0x80000,0);
+        if(s>=0 && connect(s,&addr,sizeof(addr))){ close(s); s=-1; }
+        lanes[k].fd=s>0?s:-1;
+    }
+    int s=lanes[k].fd;
+    if(s<0){ // a helper without lanes: use the main connection after all
+        pthread_mutex_unlock(lanes[k].mutex);
+        pthread_mutex_lock(mutex);
+        lane_count=0;
+        drain();
+        s=fd;
+        k=-1;
+    }
+    struct Header sent=*(struct Header*)packet,answer;
+    transfer_on(s,packet,bytes,1);
+    transfer_on(s,&answer,sizeof(answer),0);
+    if(answer.command!=sent.command || answer.length!=sent.length || answer.copy_back!=sent.copy_back)fail();
+    if(n)transfer_on(s,packet+sizeof(header),sent.length,0);
+    pthread_mutex_unlock(k<0?mutex:lanes[k].mutex);
+    for(size_t i=0;answer.result>=0 && i<n;i++)for(size_t j=0;j<out[i].count;j++){
+        size_t at=j*out[i].size+out[i].skip;
+        memcpy((uint8_t*)out[i].to+at,packet+sizeof(header)+out[i].from+at,out[i].size-out[i].skip);
+    }
+    free(packet);
+    return answer.result;
 }
 static void record(void){
     if(ncopy || nobj)fail();
@@ -268,7 +375,7 @@ static void transact(void){
             uint64_t id=o.p[k];
             if(!id)continue;
             if(id>=LIMIT)fail();
-            if(fresh_dispatch || !boxes[id].token) boxes[id]=(Box){MAGIC,id};
+            if(fresh_dispatch || !boxes[id].token || boxes[id].owner!=box_owner) boxes[id]=(Box){MAGIC,id,box_owner};
             o.p[k]=(uint64_t)&boxes[id];
         }
     }
@@ -297,9 +404,10 @@ typedef struct Token {
     unsigned kind,first,parent,next,prev;
 } Token;
 static Token tokens[LIMIT];
-static unsigned last,free_head,pool_id;
-static unsigned retiring[MAX_RANGES],retire_count,retire_kind;
-static const char *current;
+static unsigned last,free_head;
+static __thread unsigned pool_id,retire_count,retire_kind;
+static unsigned retiring[MAX_RANGES]; // main connection only: nothing sent on a lane frees handles
+static __thread const char *current;
 static int tracing;
 static void checked(void){
     if(used!=limit)fail();
@@ -410,6 +518,7 @@ static void objects(uint64_t *p,size_t count,unsigned kind,unsigned dispatch,int
 #include "mapped.h"
 #ifndef GUEST
 static uint64_t current_buffer,current_image;
+#include "astc_emul.h"
 #endif
 #ifndef GUEST
 static void gpu(VkPhysicalDeviceProperties *p){
@@ -553,6 +662,42 @@ static void report(uint64_t elapsed) {
     memset(blocking,0,sizeof(blocking));
 }
 #include "dump.h"
+static void *serve_lane(void *arg){
+    lane=1;
+    fd=(int)(long)arg;
+    arena=malloc(CAP);
+    outputs=malloc(sizeof(main_outputs));
+    if(!arena || !outputs)fail();
+    for(;;){
+        receive_request(&header,sizeof(header));
+        if(!header.command||header.command>=NOPS||header.length>CAP)fail();
+        current=entries[header.command].name;
+        if(strcmp(current,"vkCreateGraphicsPipelines") && strcmp(current,"vkCreateComputePipelines")){
+            // Another process of the app: this helper serves one, and its Vulkan stops here.
+            fprintf(stderr,"alr-vk: %s on a compile connection, closing it\n",current);
+            close(fd); free(arena); free(outputs);
+            return NULL;
+        }
+        nobj=depth=used=0;limit=header.length;header.result=0;
+        receive_request(arena,limit);
+        pthread_mutex_lock(&table);
+        entries[header.command].run();
+        pthread_mutex_unlock(&table);
+        if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld\n",current,header.result);
+        reply();
+        trim(arena,limit);
+    }
+}
+static void *accept_lanes(void *arg){
+    for(;;){
+        int s=accept4((int)(long)arg,NULL,NULL,SOCK_CLOEXEC);
+        pthread_t t;
+        if(s<0){ usleep(10000); continue; }
+        if(pthread_create(&t,NULL,serve_lane,(void*)(long)s))close(s);
+        else pthread_detach(t);
+    }
+    return NULL;
+}
 int main(int argc,char **argv){
     if(argc!=2)return 2;
     prctl(PR_SET_PDEATHSIG,SIGTERM);
@@ -563,10 +708,11 @@ int main(int argc,char **argv){
     strcpy(addr.sun_path,argv[1]);
     umask(0077);
     int server=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
-    if(bind(server,(void*)&addr,sizeof(addr))||listen(server,1)){perror("alr-vk");return 1;}
+    if(bind(server,(void*)&addr,sizeof(addr))||listen(server,8)){perror("alr-vk");return 1;}
     fd=accept(server,NULL,NULL);
     if(fd<0)return 1;
-    close(server);
+    pthread_t acceptor;
+    if(pthread_create(&acceptor,NULL,accept_lanes,(void*)(long)server))close(server);
     arena=malloc(CAP);
     if(!arena)fail();
     unsigned submits=0;
@@ -586,7 +732,9 @@ int main(int argc,char **argv){
         int waiting=profile && !strcmp(current,"vkWaitForFences");
         uint64_t cpu=waiting?thread_ns():0;
         uint64_t before=profile?now_ns():0;
+        pthread_mutex_lock(&table);
         entries[header.command].run();
+        pthread_mutex_unlock(&table);
         if(dump_out)dump(current);
         if(profile) {
             calls[header.command]++;
@@ -618,6 +766,7 @@ int main(int argc,char **argv){
         blocking[header.command]++;
         reply();
         if(map_fd>=0)send_map_fd();
+        trim(arena,limit);
     }
 }
 #endif

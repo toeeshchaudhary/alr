@@ -1,5 +1,6 @@
 //! Tachyon core: guest CPU state and the reference interpreter.
 pub mod cpu;
+pub mod guestmem;
 pub mod hostcall;
 pub mod interp;
 pub mod jit;

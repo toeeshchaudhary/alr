@@ -264,7 +264,9 @@ pub fn app_uid_for(package: &str) -> u32 {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    10000 + (h % 30000) as u32
+    // Installed apps are 10000..=19999. The framework gives the ids above a meaning: 20000..=29999 is
+    // an SDK sandbox, where WebView for one refuses the app's own assets. Leave room for system apps.
+    10100 + (h % 9900) as u32
 }
 
 /// Mount a fresh /proc for the worker's PID namespace (call from the worker process,
@@ -967,6 +969,13 @@ fn read_once(fd: c_int) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_uids_are_those_of_installed_apps() {
+        for p in ["com.HoYoverse.Nap", "org.fdroid.fdroid", "com.google.android.youtube", "a", ""] {
+            assert!((10100..20000).contains(&app_uid_for(p)), "{p}: {}", app_uid_for(p));
+        }
+    }
 
     #[test]
     fn ioctl_constants_match_expected_values() {

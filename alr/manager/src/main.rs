@@ -8,9 +8,11 @@ mod bench;
 mod binder_ipc;
 mod gpu;
 mod gpu_bridge;
+mod gpu_present;
 mod microg;
 mod dns;
 mod sys;
+mod controls;
 mod window;
 
 use alr_apk::model::{analyze_package, PackageSet};
@@ -3395,6 +3397,8 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         let strict_shutdown = std::env::var_os("ALR_SHUTDOWN_STRICT").is_some();
         let strict_close = strict_shutdown;
         let title = format!("ALR — {pkg}");
+        let controls_for = pkg.to_string();
+        let mangohud = gpu_present::enable_mangohud();
         let presenter = std::thread::spawn(move || {
             // Wait for the first atomic publication, or stop if the guest exits.
             while !path.is_file() {
@@ -3406,7 +3410,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             }
             let result = window::present(&window::WindowOptions {
                 title, width: fw, height: fh, seconds: window_seconds, draw_ops: vec![],
-            }, Some(&path), Some(&finished)).map(Some);
+            }, Some(&path), Some(&finished), mangohud, Some(&controls_for)).map(Some);
             // Also stop the guest if Wayland fails before the first presentation.
             if let Err(e) = fs::File::create_new(&close) {
                 if !strict_close || e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -3801,6 +3805,15 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         }
         Some(audio_stream::Output::start(&sockdir)?)
     } else { None };
+    // libhidlbase waits forever for hwservicemanager.ready while its binary is installed; without the
+    // binary it knows there are no HIDL services (current phones ship none) and answers at once.
+    // Nothing here runs it. A thread stuck there blocks whatever shares it, such as WebView's scripts.
+    for bin in ["system/bin/hwservicemanager", "system_ext/bin/hwservicemanager"] {
+        let path = sysroot.join(bin);
+        if path.symlink_metadata().is_ok() {
+            let _ = fs::rename(&path, sysroot.join(format!("{bin}.unused")));
+        }
+    }
     // The platform's libaaudio aborts without an audioserver; ours plays to the --audio socket, or
     // silently in real time without it.
     if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join("libaaudio.so")) {

@@ -7,6 +7,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -141,6 +142,44 @@ final class SubWindows {
         return View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY);
     }
 
+    private static Field attachInfo, drawingTime;
+
+    /** ViewRootImpl's part of a draw: view animations read their clock from the window's drawing
+     *  time, and stay on their first frame when it does not move. */
+    static void beginDraw(View root) {
+        try {
+            if (attachInfo == null) {
+                Field ai = View.class.getDeclaredField("mAttachInfo");
+                ai.setAccessible(true);
+                drawingTime = ai.getType().getDeclaredField("mDrawingTime");
+                drawingTime.setAccessible(true);
+                attachInfo = ai;
+            }
+            Object info = attachInfo.get(root);
+            // The activity's decor is not attached itself, only its children are.
+            if (info == null && root instanceof ViewGroup && ((ViewGroup) root).getChildCount() > 0)
+                info = attachInfo.get(((ViewGroup) root).getChildAt(0));
+            if (info != null) drawingTime.setLong(info, android.os.SystemClock.uptimeMillis());
+        } catch (Throwable t) { Log.w(TAG, "drawing time: " + t); }
+    }
+
+    /** Whether `decor` or a window over it has a running view animation. */
+    static boolean animating(View decor) {
+        if (hasAnimation(decor)) return true;
+        for (Win win : windows) if (hasAnimation(win.root)) return true;
+        return false;
+    }
+
+    private static boolean hasAnimation(View v) {
+        if (v.getVisibility() != View.VISIBLE && v.getAnimation() == null) return false;
+        if (v.getAnimation() != null && !v.getAnimation().hasEnded()) return true;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) if (hasAnimation(g.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
     private static void windowFocus(View root, boolean has) {
         try {
             Field ai = View.class.getDeclaredField("mAttachInfo");
@@ -165,6 +204,7 @@ final class SubWindows {
             int save = canvas.save();
             canvas.translate(win.frame.left, win.frame.top);
             canvas.clipRect(0, 0, win.frame.width(), win.frame.height());
+            beginDraw(win.root);
             win.root.draw(canvas);
             canvas.restoreToCount(save);
         }

@@ -82,3 +82,36 @@ fn bench_call_ret() {
     assert_eq!(ri, rj);
     println!("call/ret interp {:?}, jit {:?} ({:.1}x)", ti, tj, ti.as_secs_f64() / tj.as_secs_f64());
 }
+
+// Two callees whose addresses share an indirect-branch table slot, called in turn: the table must
+// keep serving both correctly, whichever was looked up last.
+#[test]
+fn bench_colliding_callees() {
+    const APART: usize = 4 * 16384 / 4; // words; one table length
+    let mut w = common::assemble(&[
+        "mov x19, x30", "mov x1, #0",
+        "blr x2", "blr x3", "blr x2", "blr x2", "blr x2", "blr x2",
+        "subs x0, x0, #1", "b.ne #-28", "mov x30, x19", "ret",
+    ]);
+    let f = common::assemble(&["add x1, x1, x0", "ret"]);
+    let g = common::assemble(&["eor x1, x1, x0, lsl #3", "ret"]);
+    let nop = common::assemble(&["nop"])[0];
+    w.resize(16 + APART + 2, nop);
+    w[16..18].copy_from_slice(&f);
+    w[16 + APART..18 + APART].copy_from_slice(&g);
+    let base = w.as_ptr() as u64;
+    let end = base + 4 * 11;
+    let mut run = |jit: bool| {
+        let mut c = Cpu::default();
+        c.x[0] = 2_000_000;
+        c.x[2] = base + 4 * 16;
+        c.x[3] = c.x[2] + 4 * APART as u64;
+        c.pc = base;
+        let t = Instant::now();
+        if jit { Jit::new().run_until(&mut c, end).unwrap() } else { c.run_until(end).unwrap() }
+        (c.x[1], t.elapsed())
+    };
+    let ((ri, _), (rj, tj)) = (run(false), run(true));
+    assert_eq!(ri, rj);
+    println!("colliding callees jit {tj:?}");
+}

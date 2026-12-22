@@ -16,7 +16,7 @@ cp "$ROOT/alr/target/release/alr" "$STAGE/alr"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
 cp "$ROOT/README.md" "$STAGE/README.md"
 cp "$ROOT"/scripts/fetch-android16-sysroot.sh "$ROOT"/scripts/assemble_sysroot.py \
-   "$ROOT"/scripts/fetch-qemu-aarch64.sh "$ROOT"/scripts/fetch-arm64-cross.sh "$STAGE/scripts/"
+   "$ROOT"/scripts/fetch-qemu-aarch64.sh "$ROOT"/scripts/fetch-arm64-cross.sh "$ROOT"/scripts/fetch-mangohud.sh "$STAGE/scripts/"
 chmod +x "$STAGE/alr" "$STAGE/scripts/"*.sh
 # signed, versioned runtime manifest
 python3 - "$STAGE" "$VER" "$ARCH" <<'PY'

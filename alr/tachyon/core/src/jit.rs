@@ -31,7 +31,36 @@ const R10_: u8 = 10;
 const R11_: u8 = 11;
 /// Bytes of block prologue (`push rbx; mov rbx, rdi`) that chained jumps skip.
 const PROLOGUE: u64 = 4;
-const IBTC_SIZE: usize = 4096;
+const IBTC_SIZE: usize = 16384;
+
+/// Guest block addresses are not attacker-chosen keys worth a keyed hash; one multiply spreads them.
+#[derive(Default, Clone, Copy)]
+struct PcHasher(u64);
+
+impl std::hash::Hasher for PcHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let h = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32); // the table indexes with the low bits
+    }
+}
+
+type PcMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PcHasher>>;
+
+/// An empty lookup table. Zeroed so the kernel supplies pages only as they are used; key 0 can
+/// only be looked up in slot 0, which holds a key no aligned address matches.
+fn empty_ibtc() -> Box<[[u64; 2]]> {
+    let mut t = vec![[0u64; 2]; IBTC_SIZE].into_boxed_slice();
+    t[0] = [1, 0];
+    t
+}
 const MAX_BLOCK_INSNS: usize = 200;
 
 thread_local! {
@@ -151,9 +180,9 @@ fn cpu_mem(off: i32) -> Mem {
 
 pub struct Jit {
     cache: CodeCache,
-    blocks: HashMap<u64, BlockFn>,
+    blocks: PcMap<BlockFn>,
     /// Direct exits waiting for their target block: target pc -> (rw site, rx site).
-    pending: HashMap<u64, Vec<(*mut u8, *mut u8)>>,
+    pending: PcMap<Vec<(*mut u8, *mut u8)>>,
     pub chained: usize,
     /// Direct-mapped (guest pc, host entry past the prologue) pairs for indirect branches.
     ibtc: Box<[[u64; 2]]>,
@@ -1804,17 +1833,19 @@ impl Gen {
 
 impl Jit {
     pub fn new() -> Jit {
-        Self::new_with_cache(64 << 20)
+        // Sparse: only what is translated uses memory. The main thread of a large game fills 64 MiB
+        // within minutes, and a full cache means translating everything again mid-frame.
+        Self::new_with_cache(256 << 20)
     }
 
     /// A JIT with a code cache of `capacity` bytes (tests use small caches to exercise flushing).
     pub fn new_with_cache(capacity: usize) -> Jit {
         Jit {
             cache: CodeCache::new(capacity).expect("code cache"),
-            blocks: HashMap::new(),
-            pending: HashMap::new(),
+            blocks: PcMap::default(),
+            pending: PcMap::default(),
             chained: 0,
-            ibtc: vec![[1u64, 0u64]; IBTC_SIZE].into_boxed_slice(),
+            ibtc: empty_ibtc(),
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             sse41: std::arch::is_x86_feature_detected!("sse4.2"),
             fma: std::arch::is_x86_feature_detected!("fma"),
@@ -1830,9 +1861,9 @@ impl Jit {
         self.cache.reset();
         self.blocks.clear();
         self.pending.clear();
-        for e in self.ibtc.iter_mut() {
-            *e = [1, 0];
-        }
+        // In place: translated code holds this table's address.
+        self.ibtc.fill([0, 0]);
+        self.ibtc[0] = [1, 0];
         self.chained = 0;
     }
 
@@ -1848,14 +1879,22 @@ impl Jit {
         } else if self.cache.remaining() < (4usize << 20).min(self.cache.capacity() / 8) {
             self.flush_all(); // retranslate on demand instead of dying with "code cache full"
         }
-        if let Some(f) = self.blocks.get(&pc) {
-            return *f;
+        let slot = ((pc >> 2) as usize) & (IBTC_SIZE - 1);
+        if self.ibtc[slot][0] == pc {
+            let f = self.ibtc[slot][1] - PROLOGUE;
+            return unsafe { std::mem::transmute::<usize, BlockFn>(f as usize) };
+        }
+        if let Some(&f) = self.blocks.get(&pc) {
+            // Another block took this one's slot; take it back, or every later indirect branch
+            // here would leave translated code.
+            self.ibtc[slot] = [pc, f as usize as u64 + PROLOGUE];
+            return f;
         }
         let (f, truncated, sites) = self.translate_block(pc, stop);
         note_translated(pc, self.last_end);
         if !truncated {
             self.blocks.insert(pc, f);
-            self.ibtc[((pc >> 2) as usize) & (IBTC_SIZE - 1)] = [pc, f as usize as u64 + PROLOGUE];
+            self.ibtc[slot] = [pc, f as usize as u64 + PROLOGUE];
             // Chain: everyone already waiting for this block jumps straight in (past the prologue).
             if let Some(list) = self.pending.remove(&pc) {
                 for (rw, rx) in list {

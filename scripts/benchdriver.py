@@ -647,6 +647,7 @@ def launch_alr(alr_bin: str, out_registry: str, package: str, seconds: int,
     })
     if window:
         env["ALR_PRESENT_STATS"] = "1"
+        env.setdefault("ALR_MANGOHUD", "0")  # the overlay changes the presentation path being timed
     else:
         # ensure not inherited as enabled accidentally
         env.pop("ALR_PRESENT_STATS", None)

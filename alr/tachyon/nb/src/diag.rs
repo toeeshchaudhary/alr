@@ -289,6 +289,47 @@ impl Drop for SafeRead {
     }
 }
 
+/// The same for the host stack: words that point just after an x86-64 call instruction in a loaded
+/// library. For crashes in host code, where the guest registers say nothing.
+pub fn host_return_addresses(sp: u64) -> String {
+    let Some(mem) = SafeRead::new() else { return String::new() };
+    let mut out = String::new();
+    let mut found = 0;
+    for page in 0..8u64 {
+        let mut words = [0u64; 64];
+        let n = mem.read((sp & !7) + page * 512, &mut words);
+        for &w in &words[..n] {
+            let mut code = [0u64; 1];
+            if w < 0x10000 || w >> 47 != 0 || mem.read(w - 8, &mut code) != 1 {
+                continue;
+            }
+            let b = code[0].to_le_bytes(); // the eight bytes before the return address
+            let indirect = |at: usize, modes: &[u8]| b[at] == 0xFF && b[at + 1] >> 3 & 7 == 2 && modes.contains(&(b[at + 1] >> 6));
+            let call = b[3] == 0xE8 || indirect(6, &[0, 3]) || indirect(5, &[0, 1]) || indirect(4, &[1]) || indirect(2, &[0, 2]) || indirect(1, &[2]);
+            let Some(name) = call.then(|| module_offset(w)).flatten() else { continue };
+            out.push_str(&format!(" {name}"));
+            found += 1;
+            if found == 40 {
+                return out;
+            }
+        }
+        if n < 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// "library+offset" for an address in a loaded host library.
+fn module_offset(addr: u64) -> Option<String> {
+    let mut info: DlInfo = unsafe { std::mem::zeroed() };
+    if unsafe { dladdr(addr as *const c_void, &mut info) } == 0 || info.fname.is_null() {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(info.fname) }.to_string_lossy();
+    Some(format!("{}+{:#x}", path.rsplit('/').next().unwrap_or(&path), addr - info.fbase as u64))
+}
+
 /// Return addresses found on the guest stack above `sp` (words that point just after a call
 /// instruction in a guest module). Works without frame pointers, but can list stale frames.
 pub fn return_addresses(sp: u64) -> String {

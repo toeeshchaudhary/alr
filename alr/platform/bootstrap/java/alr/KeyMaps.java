@@ -50,6 +50,34 @@ final class KeyMaps {
         return virtual;
     }
 
+    /** A standard game controller, described the way the kernel's Xbox pad driver appears on a phone. */
+    static InputDevice gamepad(int id, int[] axes) {
+        try {
+            Class<?> builder = Class.forName("android.view.InputDevice$Builder");
+            Object b = builder.getConstructor().newInstance();
+            int sources = InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK;
+            set(b, "setId", id);
+            set(b, "setGeneration", 1);
+            set(b, "setName", "Microsoft X-Box 360 pad");
+            set(b, "setVendorId", 0x045e);
+            set(b, "setProductId", 0x028e);
+            set(b, "setControllerNumber", 1);
+            set(b, "setExternal", true);
+            set(b, "setDescriptor", "alr-controller-1");
+            set(b, "setSources", sources);
+            set(b, "setKeyboardType", InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC);
+            set(b, "setKeyCharacterMap", empty());
+            for (java.lang.reflect.Method m : builder.getMethods()) {
+                if (!m.getName().equals("addMotionRange")) continue;
+                for (int axis : axes) {
+                    boolean trigger = axis == android.view.MotionEvent.AXIS_LTRIGGER || axis == android.view.MotionEvent.AXIS_RTRIGGER;
+                    m.invoke(b, axis, InputDevice.SOURCE_JOYSTICK, trigger ? 0f : -1f, 1f, 0f, 0f, 0f);
+                }
+            }
+            return (InputDevice) builder.getMethod("build").invoke(b);
+        } catch (Throwable t) { Log.w(TAG, "no controller: " + t); return null; }
+    }
+
     private static void set(Object builder, String method, Object value) throws Exception {
         for (java.lang.reflect.Method m : builder.getClass().getMethods())
             if (m.getName().equals(method)) m.invoke(builder, value);

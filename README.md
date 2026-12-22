@@ -117,6 +117,17 @@ cover the last 4,096 valid presentation intervals. Pending feedback at shutdown
 can leave fewer results than commits. `ALR_DISPLAY_REFRESH` sets both the
 Android display mode and display stats period (default 60 Hz).
 
+Live app windows show a MangoHud overlay by default. Run
+`scripts/fetch-mangohud.sh` once to unpack the pinned layer without root, or
+install your distribution's package. Nearly every useful option is on; copy
+`alr/manager/assets/MangoHud.conf` to `~/.config/alr/MangoHud.conf` to change
+them. `MANGOHUD_CONFIG` and `MANGOHUD_CONFIGFILE` also work. Right Shift+F12
+toggles the overlay. MangoHud needs a Vulkan swapchain, so with it on the
+manager uploads each frame and presents it through Vulkan instead of wl_shm.
+FPS counts published app frames; an idle app is redrawn twice a second to keep
+the sensors live, so it reads about 2 FPS. Set `ALR_MANGOHUD=0` for the wl_shm
+path, for example when benchmarking. ALR also uses it if Vulkan setup fails.
+
 For guest Vulkan timing, set `ALR_VK_GUEST_PROFILE=1` and look for
 `ALR-VK` in the Android logs. To test input wakeups or background frame
 file preparation independently, set `ALR_INPUT_INOTIFY=1` or

@@ -165,7 +165,7 @@ impl Process {
 
     /// True if `addr` holds guest (AArch64) code.
     pub fn is_guest(&self, addr: u64) -> bool {
-        (self.is_guest)(addr)
+        (self.is_guest)(addr) || crate::guestmem::is_code(addr)
     }
 
     pub fn exited(&self) -> bool {

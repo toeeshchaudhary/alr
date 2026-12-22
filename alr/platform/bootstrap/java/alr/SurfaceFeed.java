@@ -40,6 +40,7 @@ final class SurfaceFeed {
         final int bw, bh;
         final Set<SurfaceHolder.Callback> told = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         volatile int frames;
+        boolean holeSeen; // main thread: its window has been transparent over it at least once
         Feed(SurfaceView view, ImageReader reader, Rect area, int bw, int bh) {
             this.view = view; this.reader = reader; this.area = area; this.bw = bw; this.bh = bh;
         }
@@ -47,8 +48,34 @@ final class SurfaceFeed {
 
     private static final Map<SurfaceView, Feed> feeds = new IdentityHashMap<>();
     private static volatile Feed current;
-    private static volatile int[] decor;          // ARGB, frame-sized; last Java decor draw
-    private static volatile boolean decorPunched; // the decor really is transparent over the surface
+    private static volatile Decor decor; // last Java decor draw
+    private static int[] spare;          // main thread: pixels to read the next decor draw into
+
+    /** An immutable copy of the decor, with the extent of what it draws in each row: usually nothing,
+     *  so that composing a frame touches few pixels. */
+    private static final class Decor {
+        final int[] px;          // ARGB, frame-sized
+        final int[] left, right; // non-transparent columns of each row: [left, right)
+        final boolean punched;   // blend the decor over the surface; otherwise the surface wins its rectangle
+        Decor(int[] px, int fw, int fh, Feed f, boolean own) {
+            this.px = px;
+            left = new int[fh];
+            right = new int[fh];
+            int cx = Math.min(fw - 1, Math.max(0, f.area.centerX())), cy = Math.min(fh - 1, Math.max(0, f.area.centerY()));
+            // Opaque pixels over the surface are a missing hole only in the surface's own window, and
+            // only until that window has shown one. Otherwise they are content on top of it: another
+            // activity, or an opaque view such as a web page.
+            if (own && (px[cy * fw + cx] >>> 24) < 255) f.holeSeen = true;
+            punched = !own || f.holeSeen;
+            for (int y = 0; y < fh; y++) {
+                int from = y * fw, l = 0, r = fw;
+                while (l < r && px[from + l] >>> 24 == 0) l++;
+                while (r > l && px[from + r - 1] >>> 24 == 0) r--;
+                left[y] = l;
+                right[y] = r;
+            }
+        }
+    }
 
     /** True once a SurfaceView produced a frame: the surface publisher owns frame.rgba from then on. */
     static boolean active() {
@@ -78,13 +105,35 @@ final class SurfaceFeed {
         }
         Feed f = current;
         if (f != null && drawn != null) {
-            int[] px = new int[fw * fh];
+            int[] px = spare != null ? spare : new int[fw * fh];
             drawn.getPixels(px, 0, fw, 0, 0, fw, fh);
-            Rect a = f.area;
-            int cx = Math.min(fw - 1, Math.max(0, a.centerX())), cy = Math.min(fh - 1, Math.max(0, a.centerY()));
-            decorPunched = (px[cy * fw + cx] >>> 24) < 255;
-            decor = px;
+            Decor old = decor;
+            if (old != null && java.util.Arrays.equals(old.px, px)) {
+                spare = px;
+            } else {
+                spare = null;
+                decor = new Decor(px, fw, fh, f, found.contains(f.view));
+            }
         }
+    }
+
+    /** Main thread: the window of `root` is going away, and its surfaces with it. */
+    static void forget(View root) {
+        List<SurfaceView> gone = new ArrayList<>();
+        collect(root, gone);
+        for (SurfaceView sv : gone) {
+            Feed f = feeds.remove(sv);
+            if (f == null) continue;
+            if (current == f) current = null; // the next window with a surface takes over
+            f.reader.setOnImageAvailableListener(null, null);
+            for (SurfaceHolder.Callback cb : f.told) {
+                try { cb.surfaceDestroyed(sv.getHolder()); }
+                catch (Throwable t) { Log.w(TAG, "surfaceDestroyed failed: " + t); }
+            }
+        }
+        if (current == null)
+            for (Feed f : feeds.values()) if (f != null) { current = f; break; }
+        MiniRuntime.publishedDecor = null; // the last frame on screen was not a decor frame
     }
 
     /** View.isShown() needs a ViewRootImpl parent, which this decor does not have. */
@@ -181,7 +230,52 @@ final class SurfaceFeed {
         }
     }
 
-    private static byte[] out;
+    /** ABGR (RGBA bytes) of an ARGB decor pixel over an ABGR surface pixel. */
+    private static int over(int dc, int under) {
+        int da = dc >>> 24, ia = 255 - da;
+        if (da == 255) return 0xff000000 | (dc & 0xff00) | (dc >> 16 & 0xff) | (dc & 0xff) << 16;
+        int r = ((dc >> 16 & 0xff) * da + (under & 0xff) * ia) / 255;
+        int g = ((dc >> 8 & 0xff) * da + (under >> 8 & 0xff) * ia) / 255;
+        int b = ((dc & 0xff) * da + (under >> 16 & 0xff) * ia) / 255;
+        return 0xff000000 | b << 16 | g << 8 | r;
+    }
+
+    /** Fill `out`: surface (scaled when its size differs from the view's), black around it, decor on top. */
+    private static void compose(ByteBuffer buf, int stride, int iw, int ih, Rect a, Decor d, boolean punched, int fw, int fh) {
+        java.nio.IntBuffer to = out.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
+        java.nio.IntBuffer from = buf.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
+        int aw = Math.max(1, a.width()), ah = Math.max(1, a.height()), pitch = stride / 4;
+        int x0 = Math.max(0, a.left), x1 = Math.min(fw, a.right);
+        int[] row = new int[fw], src = new int[pitch];
+        int[] col = new int[fw];
+        for (int x = x0; x < x1; x++) col[x] = Math.min(iw - 1, (int) ((long) (x - a.left) * iw / aw));
+        int have = -1;
+        for (int y = 0; y < fh; y++) {
+            boolean in = y >= a.top && y < a.bottom && x0 < x1;
+            java.util.Arrays.fill(row, 0xff000000);
+            if (in) {
+                int sy = Math.min(ih - 1, (int) ((long) (y - a.top) * ih / ah));
+                if (sy != have) {
+                    from.position(sy * pitch);
+                    from.get(src, 0, Math.min(iw, from.remaining()));
+                    have = sy;
+                }
+                if (iw == aw) System.arraycopy(src, x0 - a.left, row, x0, x1 - x0);
+                else for (int x = x0; x < x1; x++) row[x] = src[col[x]];
+            }
+            if (d != null) {
+                for (int x = d.left[y], p = y * fw + x; x < d.right[y]; x++, p++) {
+                    // Without a hole in the decor the surface wins its rectangle.
+                    if (!punched && in && x >= x0 && x < x1) continue;
+                    int dc = d.px[p];
+                    if (dc >>> 24 != 0) row[x] = over(dc, row[x]);
+                }
+            }
+            to.put(row);
+        }
+    }
+
+    private static ByteBuffer out; // direct, frame-sized; frame thread only
 
     /** Frame thread: newest buffer, scaled into the SurfaceView rect, decor on top, publish. */
     private static void publish(Feed f, int fw, int fh) {
@@ -191,41 +285,25 @@ final class SurfaceFeed {
             if (img == null) return;
             Image.Plane plane = img.getPlanes()[0];
             ByteBuffer buf = plane.getBuffer();
-            int stride = plane.getRowStride(), ps = plane.getPixelStride();
-            int iw = img.getWidth(), ih = img.getHeight();
-            if (out == null) out = new byte[fw * fh * 4];
-            byte[] o = out;
-            int[] d = decor;
-            boolean punched = decorPunched;
+            int stride = plane.getRowStride(), iw = img.getWidth(), ih = img.getHeight(), size = fw * fh * 4;
+            Decor d = decor;
             Rect a = f.area;
-            int aw = Math.max(1, a.width()), ah = Math.max(1, a.height());
-            int[] colSrc = new int[fw];
-            for (int x = 0; x < fw; x++) colSrc[x] = Math.min(iw - 1, Math.max(0, (x - a.left) * iw / aw)) * ps;
-            for (int y = 0; y < fh; y++) {
-                boolean rowIn = y >= a.top && y < a.bottom;
-                int srcRow = rowIn ? Math.min(ih - 1, (y - a.top) * ih / ah) * stride : 0;
-                for (int x = 0, p = y * fw * 4; x < fw; x++, p += 4) {
-                    boolean in = rowIn && x >= a.left && x < a.right;
-                    int dc = d == null ? 0xff000000 : d[y * fw + x];
-                    int da = dc >>> 24;
-                    if (in && !punched) da = 0; // no hole in the decor: the surface wins its rectangle
-                    int r, g, b;
-                    if (in) {
-                        int i = srcRow + colSrc[x];
-                        r = buf.get(i) & 0xff; g = buf.get(i + 1) & 0xff; b = buf.get(i + 2) & 0xff;
-                    } else { r = g = b = 0; }
-                    if (da == 255 || (!in && d != null)) {
-                        r = (dc >> 16) & 0xff; g = (dc >> 8) & 0xff; b = dc & 0xff;
-                    } else if (da > 0) {
-                        int ia = 255 - da;
-                        r = (((dc >> 16) & 0xff) * da + r * ia) / 255;
-                        g = (((dc >> 8) & 0xff) * da + g * ia) / 255;
-                        b = ((dc & 0xff) * da + b * ia) / 255;
-                    }
-                    o[p] = (byte) r; o[p + 1] = (byte) g; o[p + 2] = (byte) b; o[p + 3] = (byte) 0xff;
-                }
+            boolean punched = d == null || d.punched, whole = a.left <= 0 && a.top <= 0 && a.right >= fw && a.bottom >= fh;
+            boolean plain = d == null || !punched;
+            for (int y = 0; !plain && y < fh && d.left[y] >= d.right[y]; y++) plain = y == fh - 1;
+            ByteBuffer frame;
+            if (plain && whole && iw == fw && ih == fh && a.width() == fw && a.height() == fh && stride == fw * 4) {
+                frame = buf; // the surface is the frame
+            } else {
+                if (out == null) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                compose(buf, stride, iw, ih, a, d, punched, fw, fh);
+                frame = out;
             }
-            try (FileOutputStream fo = new FileOutputStream(FRAME + ".stmp")) { fo.write(o); }
+            frame.limit(size).position(0);
+            try (FileOutputStream fo = new FileOutputStream(FRAME + ".stmp")) {
+                java.nio.channels.FileChannel ch = fo.getChannel();
+                while (frame.hasRemaining()) ch.write(frame);
+            }
             android.system.Os.rename(FRAME + ".stmp", FRAME);
             int n = ++f.frames;
             MiniRuntime.everRendered = true;

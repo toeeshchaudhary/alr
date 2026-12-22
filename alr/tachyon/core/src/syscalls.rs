@@ -78,7 +78,8 @@ pub fn svc(cpu: &mut Cpu) -> SvcOutcome {
             if touches_code {
                 cpu.flush_jit = true;
             }
-            tachyon_sys::translate_and_call(nr, args) as i64
+            // SAFETY: the guest's own system call.
+            unsafe { crate::guestmem::syscall(nr, args) as i64 }
         }
     };
     cpu.x[0] = r as u64;

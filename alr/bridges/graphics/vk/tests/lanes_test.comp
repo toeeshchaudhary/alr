@@ -1,0 +1,23 @@
+#version 450
+// Slow to compile on purpose; `seed` makes every pipeline a new one for the driver's cache.
+layout(local_size_x=1) in;
+layout(constant_id=0) const uint seed=1;
+layout(push_constant) uniform P { vec4 p; };
+shared vec4 result;
+vec4 f(vec4 a,float k) {
+    for(int i=0;i<16;i++) a=sin(a.yzwx*k+float(i))*a.wxyz+sqrt(abs(a))+pow(abs(a.zwxy)+0.1,vec4(k));
+    return a;
+}
+void main() {
+    vec4 v=p+float(seed);
+    v=f(v,0.5+float(seed%7));
+    v=f(v,1.5+float(seed%8));
+    v=f(v,2.5+float(seed%9));
+    v=f(v,3.5+float(seed%10));
+    v=f(v,4.5+float(seed%11));
+    v=f(v,5.5+float(seed%12));
+    v=f(v,6.5+float(seed%13));
+    v=f(v,7.5+float(seed%14));
+    result=v;
+    if(result.x>1e9) barrier();
+}

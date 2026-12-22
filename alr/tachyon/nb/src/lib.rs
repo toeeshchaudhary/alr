@@ -242,6 +242,7 @@ mod crash {
             put(b" addr ");
             hex(*info.add(2)); // si_addr
             put(b"\n");
+            super::trace(&format!("[tachyon-crash] host stack: {}", crate::diag::host_return_addresses(*uc.add(20))));
             let cpu = tachyon_core::jit::last_cpu();
             if !cpu.is_null() {
                 let c = &*cpu;

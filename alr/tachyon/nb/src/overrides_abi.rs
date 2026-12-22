@@ -167,7 +167,11 @@ unsafe fn finish_int(r: isize) -> i32 {
 /// kernel's (futex, clone, openat, ... all differ between arm64 and x86-64) and run it.
 pub unsafe extern "C" fn abi_syscall(nr: i64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     // a5 arrives as the first SysV stack word (guest x6).
-    let r = tachyon_sys::translate_and_call(nr as _, [a0, a1, a2, a3, a4, a5]);
+    // mmap, mprotect, munmap, mremap over translated code.
+    if matches!(nr, 215 | 216 | 222 | 226 | 288) {
+        tachyon_core::jit::invalidate_code_range(a0, a1);
+    }
+    let r = tachyon_core::guestmem::syscall(nr as u64, [a0, a1, a2, a3, a4, a5]) as _;
     finish_i64(r)
 }
 
@@ -412,8 +416,8 @@ pub unsafe extern "C" fn abi_mmap(
     if len >= 1 << 30 {
         crate::trace(&format!("[mmap] {len:#x} bytes prot {prot:#x} flags {flags:#x} from {}", crate::diag::guest_backtrace()));
     }
-    let r = tachyon_sys::translate_and_call(
-        NR_MMAP,
+    let r = tachyon_core::guestmem::syscall(
+        NR_MMAP as u64,
         [
             addr as u64,
             len as u64,
@@ -437,8 +441,8 @@ pub unsafe extern "C" fn abi_mprotect(
     prot: c_int,
 ) -> c_int {
     tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
-    let r = tachyon_sys::translate_and_call(
-        NR_MPROTECT,
+    let r = tachyon_core::guestmem::syscall(
+        NR_MPROTECT as u64,
         [addr as u64, len as u64, prot as u32 as u64, 0, 0, 0],
     );
     finish_int(r)
@@ -450,8 +454,9 @@ pub unsafe extern "C" fn abi_pkey_mprotect(
     prot: c_int,
     pkey: c_int,
 ) -> c_int {
-    let r = tachyon_sys::translate_and_call(
-        NR_PKEY_MPROTECT,
+    tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
+    let r = tachyon_core::guestmem::syscall(
+        NR_PKEY_MPROTECT as u64,
         [
             addr as u64,
             len as u64,
@@ -466,8 +471,8 @@ pub unsafe extern "C" fn abi_pkey_mprotect(
 
 pub unsafe extern "C" fn abi_munmap(addr: *mut c_void, len: usize) -> c_int {
     tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
-    let r = tachyon_sys::translate_and_call(
-        NR_MUNMAP,
+    let r = tachyon_core::guestmem::syscall(
+        NR_MUNMAP as u64,
         [addr as u64, len as u64, 0, 0, 0, 0],
     );
     finish_int(r)

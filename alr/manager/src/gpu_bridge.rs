@@ -30,6 +30,8 @@ impl Bridge {
         let mut child = Command::new(binary)
             .arg(&socket)
             .stdin(Stdio::null())
+            // The overlay belongs in the window process; this one only renders offscreen.
+            .env_remove("MANGOHUD")
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", binary.display()))?;
 
