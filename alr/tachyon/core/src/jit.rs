@@ -17,6 +17,7 @@ use tachyon_a64::{
 use tachyon_rt::CodeCache;
 use tachyon_x86emit::{Code, Cond as X, Label, Mem, Xmm, R16, R32, R64, R8};
 
+mod neon;
 type BlockFn = unsafe extern "C" fn(*mut Cpu) -> u64;
 
 const RAX: u8 = 0;
@@ -158,6 +159,7 @@ pub struct Jit {
     ibtc: Box<[[u64; 2]]>,
     lzcnt: bool,
     sse41: bool,
+    fma: bool,
     /// Blocks translated (for tests/profiling).
     pub translated: usize,
     /// `CODE_EPOCH` value this JIT's translations are valid for.
@@ -175,6 +177,7 @@ struct Gen {
     /// Address of the indirect-branch lookup table.
     ibtc: u64,
     sse41: bool,
+    fma: bool,
     /// Fast FP ops have run since the last MXCSR -> FPSR sync (compile-time state).
     fp_dirty: bool,
 }
@@ -631,6 +634,13 @@ impl Gen {
                     self.st(RAX, rd);
                     Some(false)
                 }
+                Dp1Op::Rev32 if sf => {
+                    self.ld(RAX, rn);
+                    self.c.bswap(R64(RAX));
+                    self.c.ror_ri(R64(RAX), 32);
+                    self.st(RAX, rd);
+                    Some(false)
+                }
                 Dp1Op::Rev32 if !sf => {
                     self.ld(RAX, rn);
                     self.c.bswap(R32(RAX));
@@ -780,7 +790,7 @@ impl Gen {
                 Some(false)
             }
             Insn::FpBinary { .. } | Insn::FpUnary { .. } | Insn::FpCompare { .. } | Insn::FpFromInt { .. } | Insn::FpToInt { .. } | Insn::FpCvt { .. } => self.fp_scalar(insn, pc),
-            Insn::SimdThreeSame { arr, op, rm, rn, rd } => self.simd_three_same(arr, op, rm, rn, rd),
+            Insn::SimdThreeSame { arr, op, rm, rn, rd } => self.simd_three_same(arr, op, rm, rn, rd).or_else(|| self.neon(insn, pc)),
             Insn::LoadStoreImm { fp: true, size, kind, mode, offset, rn, rt } => {
                 if !matches!(kind, MemKind::Load | MemKind::Store) {
                     return None;
@@ -1280,7 +1290,7 @@ impl Gen {
                 }
                 _ => None,
             },
-            _ => None,
+            _ => self.neon(insn, pc),
         }
     }
 
@@ -1807,6 +1817,7 @@ impl Jit {
             ibtc: vec![[1u64, 0u64]; IBTC_SIZE].into_boxed_slice(),
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             sse41: std::arch::is_x86_feature_detected!("sse4.2"),
+            fma: std::arch::is_x86_feature_detected!("fma"),
             translated: 0,
             epoch: CODE_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
             last_end: 0,
@@ -1879,7 +1890,7 @@ impl Jit {
         let exit = c.new_label();
         c.push_r64(R64::RBX);
         c.mov_rr(R64::RBX, R64::RDI);
-        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, fp_dirty: false, ibtc: self.ibtc.as_ptr() as u64 };
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, fma: self.fma, fp_dirty: false, ibtc: self.ibtc.as_ptr() as u64 };
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;

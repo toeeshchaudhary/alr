@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::mem::size_of;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
@@ -112,7 +113,7 @@ extern "C" {
 // Optional host symbol resolution (dlsym)
 // ---------------------------------------------------------------------------
 
-fn host_sym(name: &'static str) -> usize {
+pub(crate) fn host_sym(name: &'static str) -> usize {
     static SYMS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
     let map = SYMS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,8 +411,8 @@ extern "C" fn cb_pthread_cleanup_pop(_buffer: *mut c_void, execute: c_int) {
 }
 
 // ---------------------------------------------------------------------------
-// Signal handlers (recorded only; guest handler addresses are never handed to
-// the kernel)
+// Signal handlers. The host kernel gets `deliver_signal`, which runs the guest
+// handler; synchronous fault signals stay with ART and the crash reporter.
 // ---------------------------------------------------------------------------
 
 /// Bionic's LP64 user-visible `struct sigaction` (32 bytes):
@@ -426,10 +427,6 @@ struct BionicSigaction {
     sa_restorer: u64,
 }
 
-struct SignalState {
-    actions: [BionicSigaction; 65],
-}
-
 const SIGACTION_ZERO: BionicSigaction = BionicSigaction {
     sa_flags: 0,
     _pad: 0,
@@ -438,35 +435,118 @@ const SIGACTION_ZERO: BionicSigaction = BionicSigaction {
     sa_restorer: 0,
 };
 
-static SIGNALS: Mutex<SignalState> = Mutex::new(SignalState {
-    actions: [SIGACTION_ZERO; 65],
-});
+/// What the guest installed, as `sigaction` reports it back.
+static SIGNALS: Mutex<[BionicSigaction; 65]> = Mutex::new([SIGACTION_ZERO; 65]);
+
+/// Guest handler addresses again, for `deliver_signal`, which cannot take a lock.
+static HANDLERS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 
 const SIG_ERR: u64 = u64::MAX;
+const SIG_IGN: u64 = 1;
+const SA_SIGINFO: i32 = 4;
 
 #[inline]
 fn valid_sig(sig: c_int) -> bool {
     sig >= 1 && sig <= 64
 }
 
-extern "C" fn cb_signal(sig: c_int, handler: u64) -> u64 {
+/// Signals raised by the executing instruction (and abort): the context they interrupt is
+/// translated or host code, which a guest handler cannot repair, and ART uses them itself.
+/// Guest handlers for these are recorded but never run. SIGKILL and SIGSTOP cannot be caught.
+fn record_only(sig: c_int) -> bool {
+    matches!(sig, 4 | 5 | 6 | 7 | 8 | 9 | 11 | 19 | 31)
+}
+
+/// Host libc `struct sigaction`.
+#[cfg(target_os = "android")]
+type HostSigaction = BionicSigaction;
+#[cfg(not(target_os = "android"))]
+#[repr(C)]
+struct HostSigaction {
+    sa_handler: u64,
+    sa_mask: [u64; 16],
+    sa_flags: i32,
+    sa_restorer: u64,
+}
+
+fn host_sigaction(handler: u64, mask: u64, flags: i32) -> HostSigaction {
+    #[cfg(target_os = "android")]
+    return BionicSigaction { sa_flags: flags, _pad: 0, sa_handler: handler, sa_mask: mask, sa_restorer: 0 };
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut m = [0u64; 16];
+        m[0] = mask;
+        HostSigaction { sa_handler: handler, sa_mask: m, sa_flags: flags, sa_restorer: 0 }
+    }
+}
+
+extern "C" {
+    fn sigaction(sig: c_int, act: *const HostSigaction, old: *mut HostSigaction) -> c_int;
+}
+
+/// Host handler for every signal the guest handles.
+extern "C" fn deliver_signal(sig: c_int, info: *mut c_void, uc: *const u64) {
+    let handler = HANDLERS[sig as usize].load(Ordering::Acquire);
+    if handler <= SIG_IGN {
+        return; // reset by another thread while this signal was on its way
+    }
+    let errno_at = errno_ptr();
+    let errno = if errno_at.is_null() { 0 } else { unsafe { *errno_at } };
+    // x86-64 ucontext: uc_sigmask follows flags, link, stack, 23 gregs, fpregs, 8 reserved words.
+    let mask = unsafe { *uc.add(37) };
+    let r = unsafe {
+        tachyon_core::machine::run_signal_handler(
+            tachyon_bridge::is_bridge_function_pointer,
+            handler,
+            sig,
+            info as u64,
+            mask,
+            crate::thread_tls(),
+        )
+    };
+    if let Err(fault) = r {
+        crate::trace(&format!("guest handler {handler:#x} for signal {sig}: FAULT {fault:?}"));
+    }
+    set_errno(errno);
+}
+
+/// Whether the guest installed a handler for `sig` (async-signal-safe).
+pub(crate) fn guest_handles(sig: c_int) -> bool {
+    HANDLERS[sig as usize].load(Ordering::Acquire) > SIG_IGN
+}
+
+/// Install `act` for `sig`; returns the previous guest action, or None with errno set.
+fn set_action(sig: c_int, act: Option<BionicSigaction>) -> Option<BionicSigaction> {
     if !valid_sig(sig) {
         set_errno(EINVAL);
-        return SIG_ERR;
+        return None;
     }
+    errno_ptr(); // resolve it now: the lookup allocates, and deliver_signal needs it
     let mut g = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut g.actions[sig as usize];
-    let old = slot.sa_handler;
+    let old = g[sig as usize];
+    if let Some(a) = act {
+        if !record_only(sig) {
+            let prev = HANDLERS[sig as usize].swap(a.sa_handler, Ordering::AcqRel);
+            let host = if a.sa_handler <= SIG_IGN {
+                host_sigaction(a.sa_handler, a.sa_mask, a.sa_flags)
+            } else {
+                host_sigaction(deliver_signal as *const () as usize as u64, a.sa_mask, a.sa_flags | SA_SIGINFO)
+            };
+            if unsafe { sigaction(sig, &host, std::ptr::null_mut()) } != 0 {
+                HANDLERS[sig as usize].store(prev, Ordering::Release);
+                return None;
+            }
+        }
+        g[sig as usize] = a;
+    }
+    Some(old)
+}
+
+extern "C" fn cb_signal(sig: c_int, handler: u64) -> u64 {
     // Bionic's signal() is sigaction() with SA_RESTART, an empty mask and no
     // restorer.
-    *slot = BionicSigaction {
-        sa_flags: 0x1000_0000, // SA_RESTART
-        _pad: 0,
-        sa_handler: handler,
-        sa_mask: 0,
-        sa_restorer: 0,
-    };
-    old
+    let act = BionicSigaction { sa_flags: 0x1000_0000, sa_handler: handler, ..SIGACTION_ZERO };
+    set_action(sig, Some(act)).map_or(SIG_ERR, |old| old.sa_handler)
 }
 
 extern "C" fn cb_sigaction(
@@ -474,18 +554,10 @@ extern "C" fn cb_sigaction(
     act: *const BionicSigaction,
     oldact: *mut BionicSigaction,
 ) -> c_int {
-    if !valid_sig(sig) {
-        set_errno(EINVAL);
-        return -1;
-    }
-    let mut g = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut g.actions[sig as usize];
+    let new = (!act.is_null()).then(|| unsafe { std::ptr::read_unaligned(act) });
+    let Some(old) = set_action(sig, new) else { return -1 };
     if !oldact.is_null() {
-        unsafe { std::ptr::write_unaligned(oldact, *slot) };
-    }
-    if !act.is_null() {
-        let a = unsafe { std::ptr::read_unaligned(act) };
-        *slot = a;
+        unsafe { std::ptr::write_unaligned(oldact, old) };
     }
     0
 }

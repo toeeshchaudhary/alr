@@ -114,14 +114,56 @@ final class SystemStubs {
         return false;
     }
 
+    /** Runs the runtime's own work (rendering, input) on an app thread, outside the app's StrictMode policy. */
+    static final class RuntimeHandler extends android.os.Handler {
+        RuntimeHandler(android.os.Looper looper) { super(looper); }
+
+        @Override
+        public void dispatchMessage(android.os.Message msg) {
+            android.os.StrictMode.ThreadPolicy app = android.os.StrictMode.getThreadPolicy();
+            String lax = android.os.StrictMode.ThreadPolicy.LAX.toString();
+            android.os.StrictMode.setThreadPolicy(android.os.StrictMode.ThreadPolicy.LAX);
+            try {
+                super.dispatchMessage(msg);
+            } finally {
+                // App callbacks run from here too and may have set a policy of their own.
+                if (android.os.StrictMode.getThreadPolicy().toString().equals(lax))
+                    android.os.StrictMode.setThreadPolicy(app);
+            }
+        }
+    }
+
+    /**
+     * A system service living in the app's process. Calls arrive on the app's own threads, so the app's
+     * StrictMode policy must not apply to the work done here (on a device it happens elsewhere).
+     */
+    abstract static class ServiceBinder extends Binder {
+        abstract boolean answer(int code, Parcel data, Parcel reply, int flags) throws RemoteException;
+
+        final boolean unanswered(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            return super.onTransact(code, data, reply, flags);
+        }
+
+        @Override
+        protected final boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            android.os.StrictMode.ThreadPolicy app = android.os.StrictMode.getThreadPolicy();
+            android.os.StrictMode.setThreadPolicy(android.os.StrictMode.ThreadPolicy.LAX);
+            try {
+                return answer(code, data, reply, flags);
+            } finally {
+                android.os.StrictMode.setThreadPolicy(app);
+            }
+        }
+    }
+
     /** A complete service: named dispatch, neutral replies for everything not handled. */
     static Binder service(final String svc, final String iface, final Handler h) {
-        return new Binder() {
+        return new ServiceBinder() {
             { attachInterface(null, iface); }
             @Override
-            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            boolean answer(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
                 if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
-                    return super.onTransact(code, data, reply, flags);
+                    return unanswered(code, data, reply, flags);
                 String name = methodName(iface, code);
                 if (name == null) {
                     Log.i(TAG, svc + " txn code=" + code);
@@ -229,6 +271,8 @@ final class SystemStubs {
         FEATURES.put("android.hardware.vulkan.version", 0x403000); // the bridge caps at Vulkan 1.3
         FEATURES.put("android.hardware.vulkan.level", 0);
         FEATURES.put("android.hardware.vulkan.compute", 0);
+        for (String f : MiniRuntime.WEBVIEW_APKS)
+            if (new java.io.File(f).isFile()) FEATURES.put("android.software.webview", 0);
     }
 
     static boolean hasFeature(String name, int version) {
@@ -622,6 +666,102 @@ final class SystemStubs {
         });
     }
 
+    /** One input device: the built-in virtual keyboard that key events come from. */
+    static Binder input() {
+        return service("input", "android.hardware.input.IInputManager", (m, data, reply) -> {
+            android.view.InputDevice keyboard = KeyMaps.virtualKeyboard();
+            switch (m) {
+                case "getInputDeviceIds":
+                    reply.writeNoException();
+                    reply.writeIntArray(keyboard == null ? new int[0] : new int[] { keyboard.getId() });
+                    return true;
+                case "getInputDevice": {
+                    int id = data.readInt();
+                    reply.writeNoException();
+                    reply.writeTypedObject(keyboard != null && keyboard.getId() == id ? keyboard : null, 1);
+                    return true;
+                }
+                default:
+                    return false;
+            }
+        });
+    }
+
+    /** No input method is installed: lists are empty, never null. */
+    static Binder inputMethod() {
+        return service("input_method", "com.android.internal.view.IInputMethodManager", (m, data, reply) -> {
+            switch (m) {
+                case "getInputMethodList":
+                case "getEnabledInputMethodList": {
+                    Object empty = Class.forName("com.android.internal.inputmethod.InputMethodInfoSafeList")
+                            .getMethod("empty").invoke(null);
+                    reply.writeNoException();
+                    reply.writeTypedObject((android.os.Parcelable) empty, 1);
+                    return true;
+                }
+                default:
+                    return false;
+            }
+        });
+    }
+
+    /** No throttling, ever. A listener is told the current status when it registers, as on a device. */
+    static Binder thermal() {
+        return service("thermalservice", "android.os.IThermalService", (m, data, reply) -> {
+            switch (m) {
+                case "registerThermalStatusListener": {
+                    IBinder listener = data.readStrongBinder();
+                    reply.writeNoException();
+                    reply.writeBoolean(true);
+                    Object l = Class.forName("android.os.IThermalStatusListener$Stub")
+                            .getMethod("asInterface", IBinder.class).invoke(null, listener);
+                    Class.forName("android.os.IThermalStatusListener").getMethod("onStatusChange", int.class)
+                            .invoke(l, 0 /* THERMAL_STATUS_NONE */);
+                    return true;
+                }
+                case "unregisterThermalStatusListener":
+                case "registerThermalEventListener":
+                case "registerThermalEventListenerWithType":
+                case "unregisterThermalEventListener":
+                case "registerThermalHeadroomListener":
+                case "unregisterThermalHeadroomListener":
+                    reply.writeNoException();
+                    reply.writeBoolean(true);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    /** WebViewFactory asks which package implements WebView and waits for it to be prepared. */
+    static Binder webViewUpdate() {
+        return service("webviewupdate", "android.webkit.IWebViewUpdateService", (m, data, reply) -> {
+            PackageInfo pi = MiniRuntime.webViewPackageInfo();
+            switch (m) {
+                case "waitForAndGetProvider": {
+                    java.lang.reflect.Constructor<?> c = Class.forName("android.webkit.WebViewProviderResponse")
+                            .getDeclaredConstructor(PackageInfo.class, int.class);
+                    c.setAccessible(true);
+                    reply.writeNoException();
+                    reply.writeTypedObject((android.os.Parcelable) c.newInstance(pi,
+                            pi == null ? 4 /* STATUS_FAILED_LISTING_WEBVIEW_PACKAGES */ : 0 /* STATUS_SUCCESS */), 1);
+                    return true;
+                }
+                case "getCurrentWebViewPackage":
+                    reply.writeNoException();
+                    reply.writeTypedObject(pi, 1);
+                    return true;
+                case "getCurrentWebViewPackageName":
+                    reply.writeNoException();
+                    reply.writeString(pi == null ? null : pi.packageName);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
     static Binder permissionChecker() {
         return service("permission_checker", "android.permission.IPermissionChecker", (m, data, reply) -> {
             if (!"checkPermission".equals(m)) return false;
@@ -740,8 +880,6 @@ final class SystemStubs {
     /** Service name -> AIDL descriptor, for services whose neutral answers are right. */
     static final String[][] NEUTRAL = {
         {"netstats", "android.net.INetworkStatsService"},
-        {"input", "android.hardware.input.IInputManager"},
-        {"input_method", "com.android.internal.view.IInputMethodManager"},
         {"overlay", "android.content.om.IOverlayManager"},
         {"graphicsstats", "android.view.IGraphicsStats"},
         {"alarm", "android.app.IAlarmManager"},
@@ -756,12 +894,10 @@ final class SystemStubs {
         {"vibrator_manager", "android.os.IVibratorManagerService"},
         {"account", "android.accounts.IAccountManager"},
         {"trust", "android.app.trust.ITrustManager"},
-        {"thermalservice", "android.os.IThermalService"},
         {"media_router", "android.media.IMediaRouterService"},
         {"media_session", "android.media.session.ISessionManager"},
         {"media.camera", "android.hardware.ICameraService"},
         // Previously absent: lookups returned null and callers crashed on the manager.
-        {"webviewupdate", "android.webkit.IWebViewUpdateService"},
         {"role", "android.app.role.IRoleManager"},
         {"uri_grants", "android.app.IUriGrantsManager"},
         {"device_policy", "android.app.admin.IDevicePolicyManager"},
@@ -777,6 +913,10 @@ final class SystemStubs {
         add.invoke(null, "notification", notification());
         add.invoke(null, "uimode", uiMode());
         add.invoke(null, "game", game());
+        add.invoke(null, "webviewupdate", webViewUpdate());
+        add.invoke(null, "thermalservice", thermal());
+        add.invoke(null, "input_method", inputMethod());
+        add.invoke(null, "input", input());
         for (String[] s : NEUTRAL) add.invoke(null, s[0], service(s[0], s[1], null));
     }
 }

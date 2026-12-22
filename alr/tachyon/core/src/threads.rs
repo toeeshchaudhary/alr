@@ -48,10 +48,15 @@ pub const EFAULT: i64 = 14;
 pub const TLS_BLOCK_SIZE: usize = 4096;
 /// Offset 0: Bionic `TLS_SLOT_SELF` — pointer to this block itself.
 pub const TLS_SELF_OFFSET: usize = 0x00;
-/// Offset 8: `TLS_SLOT_DTV` — kept zero (no dynamic thread-vector modules yet).
-pub const TLS_DTV_OFFSET: usize = 0x08;
 /// Offset 0x28: stack-protector canary.
 pub const TLS_CANARY_OFFSET: usize = 0x28;
+
+/// Offset of Bionic's `TLS_SLOT_THREAD_ID` (slot 1) in the guest TLS block.
+pub const TLS_THREAD_ID_OFFSET: usize = 0x08;
+
+extern "C" {
+    fn pthread_self() -> usize;
+}
 
 /// A zeroed 4 KiB guest TLS block (Bionic TCB) owned by a thread.
 ///
@@ -60,8 +65,14 @@ pub const TLS_CANARY_OFFSET: usize = 0x28;
 /// | offset | meaning                                  |
 /// |--------|------------------------------------------|
 /// | 0x00   | self pointer = address of this block     |
-/// | 0x08   | DTV pointer (0)                          |
+/// | 0x08   | TLS_SLOT_THREAD_ID: the owning host thread's `pthread_self()` |
 /// | 0x28   | 64-bit random stack-protector canary     |
+///
+/// Slot 1 must be unique and non-zero per thread: code reads it directly as the thread's
+/// identity (mimalloc's `_mi_thread_id()` is `tpidr_el0[1]`, and a zero id marks a segment
+/// abandoned, so every allocation took a fresh segment and memory grew without bound). The
+/// host value is what Bionic itself keeps there, and what bridged `pthread_self()` returns.
+/// Create the block on the thread that will use it.
 pub struct GuestTls {
     block: Box<[u8; TLS_BLOCK_SIZE]>,
 }
@@ -78,6 +89,7 @@ impl GuestTls {
         let addr = block.as_ptr() as u64;
         unsafe {
             std::ptr::write_unaligned(block.as_mut_ptr() as *mut u64, addr);
+            std::ptr::write_unaligned(block.as_mut_ptr().add(TLS_THREAD_ID_OFFSET) as *mut u64, pthread_self() as u64);
             let canary = random_u64() | 1; // never zero so a zeroed slot is detectable
             std::ptr::write_unaligned(
                 block.as_mut_ptr().add(TLS_CANARY_OFFSET) as *mut u64,

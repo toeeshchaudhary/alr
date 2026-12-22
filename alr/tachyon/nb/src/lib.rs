@@ -17,11 +17,19 @@ fn trace(msg: &str) {
     }
 }
 
+/// TACHYON_TRACE_CALLS=1: log every guest call with its result (megabytes per second).
+fn trace_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TACHYON_TRACE_CALLS").is_some())
+}
+
 mod diag;
 mod jni_va;
+mod va_format;
 mod overrides;
 mod overrides_abi;
 pub mod overrides_cb;
+pub mod overrides_ndk;
 
 pub(crate) struct Interp;
 
@@ -38,7 +46,7 @@ impl Interp {
             shorty: String::new(),
             len: 0,
             jni_call_type: tachyon_bridge::abi::JNI_CALL_TYPE_REGULAR,
-            kind: CallKind::NativeMethod,
+            kind: CallKind::Callback,
         };
         let p = tachyon_bridge::thunk::make_trampoline(ctx)?;
         Ok(p as usize as u64)
@@ -50,6 +58,7 @@ impl Interp {
         // callback invoked while another guest call is on this thread's stack) take another one
         // from the pool and share the thread's TLS.
         crash::ensure_altstack();
+        diag::start_stall_dumper();
         let mut m = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| {
             let mut m = Machine::new(bridge::is_bridge_function_pointer);
             if std::path::Path::new("/data/tachyon-nojit").exists() {
@@ -68,7 +77,9 @@ impl Interp {
         POOL.with(|p| p.borrow_mut().push(m));
         match result {
             Ok(r) => {
-                trace(&format!("{what}: entry={entry:#x} -> x0={:#x} ({steps} insns)", r.x0));
+                if trace_calls() {
+                    trace(&format!("{what}: entry={entry:#x} -> x0={:#x} ({steps} blocks)", r.x0));
+                }
                 (r.x0, r.v0)
             }
             Err(fault) => {
@@ -82,6 +93,11 @@ impl Interp {
 thread_local! {
     static POOL: std::cell::RefCell<Vec<Machine>> = const { std::cell::RefCell::new(Vec::new()) };
     static THREAD_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's guest TLS block address, or 0 before its first guest call.
+pub(crate) fn thread_tls() -> u64 {
+    THREAD_TLS.with(|t| t.get())
 }
 
 impl Interp {
@@ -118,7 +134,13 @@ impl Executor for Interp {
         }
         // Learn the host JNI table (JavaVM* for JNI_OnLoad, JNIEnv* for native methods) so the
         // va_list variants of the JNI calls can be translated.
-        jni_va::learn(call.kind == CallKind::JniOnLoad, x[0]);
+        if call.kind != CallKind::Callback {
+            jni_va::learn(call.kind == CallKind::JniOnLoad, x[0]);
+        }
+        if call.kind == CallKind::JniOnLoad {
+            let slot6 = if x[0] != 0 { unsafe { *(*(x[0] as *const *const u64)).add(6) } } else { 0 };
+            trace(&format!("JNI_OnLoad {} vm={:#x} GetEnv={slot6:#x}", diag::describe(call.entry), x[0]));
+        }
         let (x0, v0) = self.run(call.entry, x, v, &extra, call.name);
         if call.kind == CallKind::JniOnLoad && diag::describe(call.entry).starts_with("libelements.so+") {
             self.load_elements2(x);
@@ -147,6 +169,7 @@ mod crash {
         fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
         fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
         fn close(fd: i32) -> i32;
+        fn prctl(op: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
         fn dlsym(h: *mut c_void, name: *const u8) -> *mut c_void;
     }
     #[repr(C)]
@@ -226,12 +249,27 @@ mod crash {
                 hex(c.pc);
                 put(b" sp ");
                 hex(c.sp);
+                put(b" tpidr ");
+                hex(c.tpidr_el0);
+                put(b" thread ");
+                let mut name = [0u8; 17];
+                prctl(16 /* PR_GET_NAME */, name.as_mut_ptr() as usize, 0, 0, 0);
+                let n = name.iter().position(|&b| b == 0).unwrap_or(16);
+                put(&name[..n]);
                 put(b"\n");
                 // Which guest libraries were running (file-backed maps name the .so).
                 put(b"[tachyon-crash] guest pc in ");
                 print_map_for(c.pc);
                 // Fatal anyway: allocating here is acceptable for a readable backtrace.
                 super::trace(&format!("[tachyon-crash] guest backtrace: {}", crate::diag::guest_backtrace()));
+                super::trace(&format!("[tachyon-crash] guest stack: {}", crate::diag::return_addresses(c.sp)));
+                // The code that ran before the fault, as mapped (it can differ from the file:
+                // self-decrypting or patched code).
+                let lr = c.x[30] & !3;
+                if lr > 0x10000 && !crate::diag::describe(lr).starts_with("0x") {
+                    let words: Vec<String> = (0..12u64).map(|i| format!("{:08x}", *((lr - 32 + 4 * i) as *const u32))).collect();
+                    super::trace(&format!("[tachyon-crash] code at lr-32: {}", words.join(" ")));
+                }
                 for i in 0..31 {
                     put(b"  x");
                     hex(i as u64);
@@ -245,7 +283,11 @@ mod crash {
     }
 
     extern "C" fn dump_handler(_sig: i32, _info: *const u64, _uc: *const u64) -> bool {
-        // SIGPWR: log this thread's guest backtrace (debugging hangs), then carry on.
+        // SIGPWR: log this thread's guest backtrace (debugging hangs), then carry on. Not when the
+        // guest uses the signal itself (Boehm GC suspends threads with it).
+        if crate::overrides_cb::guest_handles(30) {
+            return false;
+        }
         let tid = unsafe { tid() };
         let bt = crate::diag::guest_backtrace();
         let total: u64 = tachyon_core::jit::fallback_report(usize::MAX).iter().map(|e| e.0).sum();
@@ -317,7 +359,8 @@ mod crash {
             for sig in [11, 7, 4, 8, 6] {
                 add(sig, &act);
             }
-            tachyon_core::jit::set_fallback_stats(true);
+            // The histogram takes a global lock on every interpreter fallback: only on request.
+            tachyon_core::jit::set_fallback_stats(std::env::var_os("TACHYON_STATS").is_some());
             let dump = SigchainAction { f: dump_handler, mask: 0, flags: 0 };
             add(30, &dump); // SIGPWR
         }

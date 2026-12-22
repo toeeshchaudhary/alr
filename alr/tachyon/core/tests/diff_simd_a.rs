@@ -154,6 +154,9 @@ fn two_reg_misc_integer() {
     lines.push("shll v0.8h, v1.8b, #8".into());
     lines.push("shll v0.4s, v1.4h, #16".into());
     lines.push("shll v0.2d, v1.2s, #32".into());
+    lines.push("shll2 v0.8h, v1.16b, #8".into());
+    lines.push("shll2 v0.4s, v1.8h, #16".into());
+    lines.push("shll2 v2.2d, v2.4s, #32".into());
     run(&lines, 6, 103);
 }
 

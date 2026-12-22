@@ -578,15 +578,11 @@ impl Cpu {
                             Some((a, s, old)) if a == addr && pair && s == sz * 2 => {
                                 let new_lo = self.rx(rt) as u128 & mask_of(sz);
                                 let new_hi = self.rx(rt2) as u128 & mask_of(sz);
-                                let cur_lo = load_raw(addr, size);
-                                let cur_hi = load_raw(addr + sz as u64, size);
-                                let cur = cur_lo | (cur_hi << (8 * sz as u32));
-                                if cur == old {
-                                    store_raw(addr, size, new_lo);
-                                    store_raw(addr + sz as u64, size, new_hi);
-                                    true
+                                if sz == 8 {
+                                    let old = (old as u64, (old >> 64) as u64);
+                                    cmpxchg16b(addr, old, (new_lo as u64, new_hi as u64)) == old
                                 } else {
-                                    false
+                                    cas_raw(addr, sz * 2, old, new_lo | (new_hi << (8 * sz as u32)))
                                 }
                             }
                             _ => false,
@@ -828,13 +824,14 @@ fn sext(v: u128, sz: u8) -> i128 {
 /// (equal to `expected` iff the swap happened). `addr` must be 16-byte aligned.
 unsafe fn cmpxchg16b(addr: u64, expected: (u64, u64), new: (u64, u64)) -> (u64, u64) {
     let (mut lo, mut hi) = expected;
-    // rbx is reserved by LLVM: swap the new low half in and out around the instruction.
+    // rbx is reserved by LLVM: swap the new low half in and out around the instruction. Fixed
+    // registers for the operands, because the `reg` class could pick rbx itself.
     std::arch::asm!(
-        "xchg {nl}, rbx",
-        "lock cmpxchg16b [{p}]",
-        "mov rbx, {nl}",
-        p = in(reg) addr,
-        nl = inout(reg) new.0 => _,
+        "xchg rsi, rbx",
+        "lock cmpxchg16b [rdi]",
+        "mov rbx, rsi",
+        in("rdi") addr,
+        inout("rsi") new.0 => _,
         in("rcx") new.1,
         inout("rax") lo,
         inout("rdx") hi,

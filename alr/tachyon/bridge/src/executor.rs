@@ -38,6 +38,9 @@ pub enum CallKind {
     NativeMethod,
     /// `JNI_OnLoad`.
     JniOnLoad,
+    /// A guest function passed to host code (thread start routine, comparator, ...): its first
+    /// argument is not a JNI pointer.
+    Callback,
 }
 
 /// Description of a guest call, handed to the translator via [`Executor`].

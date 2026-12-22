@@ -409,6 +409,9 @@ pub unsafe extern "C" fn abi_mmap(
         // MAP_FIXED over possibly translated guest code.
         tachyon_core::jit::invalidate_code_range(addr as u64, len as u64);
     }
+    if len >= 1 << 30 {
+        crate::trace(&format!("[mmap] {len:#x} bytes prot {prot:#x} flags {flags:#x} from {}", crate::diag::guest_backtrace()));
+    }
     let r = tachyon_sys::translate_and_call(
         NR_MMAP,
         [
@@ -1341,6 +1344,37 @@ pub unsafe extern "C" fn abi_prctl(
 // symbol table
 // ---------------------------------------------------------------------------
 
+/// Bionic `pthread_attr_t` (same LP64 layout on arm64 and x86-64).
+#[repr(C)]
+pub struct PthreadAttr {
+    flags: u32,
+    stack_base: *mut c_void,
+    stack_size: usize,
+    guard_size: usize,
+    sched_policy: i32,
+    sched_priority: i32,
+    reserved: [u8; 16],
+}
+
+extern "C" {
+    fn pthread_getattr_np(t: usize, attr: *mut PthreadAttr) -> c_int;
+    fn pthread_self() -> usize;
+}
+
+/// `pthread_getattr_np` for the calling thread reports the stack guest code runs on, not the
+/// host thread's: garbage collectors (Boehm in il2cpp, ...) scan from sp up to this base.
+pub unsafe extern "C" fn abi_pthread_getattr_np(t: usize, attr: *mut PthreadAttr) -> c_int {
+    let r = pthread_getattr_np(t, attr);
+    if r == 0 && !attr.is_null() && t == pthread_self() {
+        if let Some((lo, hi)) = tachyon_core::machine::guest_stack_range() {
+            (*attr).stack_base = lo as *mut c_void;
+            (*attr).stack_size = (hi - lo) as usize;
+            (*attr).guard_size = 0;
+        }
+    }
+    r
+}
+
 macro_rules! sym {
     ($f:ident) => {
         $f as *const () as u64
@@ -1348,6 +1382,9 @@ macro_rules! sym {
 }
 
 pub fn lookup(name: &str) -> Option<u64> {
+    if let Some(p) = crate::va_format::lookup(name) {
+        return Some(p);
+    }
     let f: u64 = match name {
         "syscall" => sym!(abi_syscall),
         "getauxval" => sym!(abi_getauxval),
@@ -1368,6 +1405,7 @@ pub fn lookup(name: &str) -> Option<u64> {
         "creat" | "creat64" => sym!(abi_creat),
         "fcntl" | "fcntl64" | "__fcntl" | "__fcntl64" => sym!(abi_fcntl),
         "mmap" | "mmap64" | "__mmap" | "__mmap64" => sym!(abi_mmap),
+        "pthread_getattr_np" => sym!(abi_pthread_getattr_np),
         "mprotect" => sym!(abi_mprotect),
         "pkey_mprotect" => sym!(abi_pkey_mprotect),
         "munmap" => sym!(abi_munmap),

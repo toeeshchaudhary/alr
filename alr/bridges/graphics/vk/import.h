@@ -1,6 +1,11 @@
 // Host-only optional fast path. Expose an extra coherent system-memory type
-// only for ordinary buffers that can import a Linux host allocation. Keep
-// original memory indices intact for images and non-importable resources.
+// only for ordinary buffers and linear images that can import a Linux host
+// allocation. Keep original memory indices intact for everything else.
+//
+// Sharing is also what makes coherent memory coherent: other mappings are
+// copies, refreshed for the guest only by vkInvalidateMappedMemoryRanges, which
+// an app need not call on a coherent type (Unity reads GPU culling results back
+// through a mapped linear image without it).
 #pragma once
 #define HOST_ALLOC VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 typedef struct Imported {
@@ -9,7 +14,7 @@ typedef struct Imported {
     size_t len;
 } Imported;
 static Imported imports[LIMIT], pending_import;
-static unsigned char can_import[LIMIT];
+static unsigned char can_import[LIMIT]; // by buffer or image token
 static struct {
     VkPhysicalDevice phys;
     VkDevice device;
@@ -120,6 +125,38 @@ static VkResult create_buffer(VkDevice dev,const VkBufferCreateInfo *info,
         *eligible=0;
     }
     return vkCreateBuffer(dev,info,cb,out);
+}
+static int importable_image(VkDevice device,const VkImageCreateInfo *info) {
+    // Externally backed images must start UNDEFINED, not PREINITIALIZED.
+    if (direct.device!=device || !direct.query || info->flags || info->pNext ||
+        info->tiling!=VK_IMAGE_TILING_LINEAR || info->initialLayout!=VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    VkPhysicalDeviceExternalImageFormatInfo ext={
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,.handleType=HOST_ALLOC};
+    VkPhysicalDeviceImageFormatInfo2 fi={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext=&ext,.format=info->format,.type=info->imageType,.tiling=info->tiling,.usage=info->usage};
+    VkExternalImageFormatProperties xp={.sType=VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 fp={.sType=VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,.pNext=&xp};
+    if (vkGetPhysicalDeviceImageFormatProperties2(direct.phys,&fi,&fp)!=VK_SUCCESS) return 0;
+    const VkImageFormatProperties *max=&fp.imageFormatProperties;
+    if (info->extent.width>max->maxExtent.width || info->extent.height>max->maxExtent.height ||
+        info->extent.depth>max->maxExtent.depth || info->mipLevels>max->maxMipLevels ||
+        info->arrayLayers>max->maxArrayLayers || !(info->samples & max->sampleCounts)) return 0;
+    VkExternalMemoryFeatureFlags flags=xp.externalMemoryProperties.externalMemoryFeatures;
+    return (flags & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
+           !(flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+}
+static VkResult create_image(VkDevice dev,const VkImageCreateInfo *info,
+                             const VkAllocationCallbacks *cb,VkImage *out,int *eligible) {
+    *eligible=importable_image(dev,info);
+    if(*eligible) {
+        VkExternalMemoryImageCreateInfo ext={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                           .handleTypes=HOST_ALLOC};
+        VkImageCreateInfo ci=*info;
+        ci.pNext=&ext;
+        if(vkCreateImage(dev,&ci,cb,out)==VK_SUCCESS)return VK_SUCCESS;
+        *eligible=0;
+    }
+    return vkCreateImage(dev,info,cb,out);
 }
 static void buffer_types(VkMemoryRequirements *req,unsigned id) {
     if(!can_import[id] || !(req->memoryTypeBits & (1u<<direct.real)))return;

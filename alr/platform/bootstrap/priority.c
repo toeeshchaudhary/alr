@@ -10,6 +10,30 @@ enum { GETTID = 186, SETPRIORITY = 141, TGKILL = 234, GETPID = 39, MEMFD_CREATE 
 #error Unsupported guest ABI
 #endif
 
+/* The app's own uid. The sandbox maps the host user to uid 0 (bionic only trusts a property area owned by
+ * uid 0), but an app never runs as root: WebView refuses privileged uids, and libraries treat uid 0 as a
+ * rooted device. ALR_PROCESS_UID is what this process reports; unset means the real one. */
+extern char *getenv(const char *);
+static int process_uid(void) {
+    static int cached = -2; /* -2: not read yet, -1: not overridden */
+    if (cached == -2) {
+        const char *v = getenv("ALR_PROCESS_UID");
+        int uid = v && *v ? 0 : -1;
+        for (; v && *v >= '0' && *v <= '9'; v++) uid = uid * 10 + (*v - '0');
+        cached = uid;
+    }
+    return cached;
+}
+#ifdef __aarch64__
+enum { GETUID = 174, GETEUID = 175, GETGID = 176, GETEGID = 177 };
+#else
+enum { GETUID = 102, GETEUID = 107, GETGID = 104, GETEGID = 108 };
+#endif
+unsigned getuid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETUID); }
+unsigned geteuid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETEUID); }
+unsigned getgid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETGID); }
+unsigned getegid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETEGID); }
+
 int setpriority(int which, int who, int priority) {
     int result = syscall(SETPRIORITY, which, who, priority);
     if (result == 0 || which != 0) return result;

@@ -513,10 +513,11 @@ fn exec_two_reg(cpu: &mut Cpu, arr: Arrangement, op: SimdTwoOp, rn: u8, rd: u8) 
             // `arr` describes the narrow source; destination element width is doubled
             // and the destination is always a full 128-bit vector.
             let sbits = bits;
-            let lanes = n;
             let dbits = sbits * 2;
+            let lanes = 128 / dbits;
+            let upper = if n > lanes { lanes } else { 0 }; // SHLL2 widens the upper half
             for i in 0..lanes {
-                let s = lane(src, sbits, i);
+                let s = lane(src, sbits, upper + i);
                 set_lane(&mut out, dbits, i, (s << sbits) & mask(dbits));
             }
             cpu.v[rd as usize] = out;

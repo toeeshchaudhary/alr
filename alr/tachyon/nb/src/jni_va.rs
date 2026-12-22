@@ -105,7 +105,7 @@ pub struct VaList {
 
 impl VaList {
     /// `va_arg(ap, <8-byte integer or pointer>)`.
-    unsafe fn next_gp(&mut self) -> u64 {
+    pub(crate) unsafe fn next_gp(&mut self) -> u64 {
         if self.gr_offs < 0 {
             let new = self.gr_offs + 8;
             let addr = self.gr_top.wrapping_add((self.gr_offs as i64) as u64);
@@ -120,7 +120,7 @@ impl VaList {
     }
 
     /// `va_arg(ap, double)`.
-    unsafe fn next_fp(&mut self) -> u64 {
+    pub(crate) unsafe fn next_fp(&mut self) -> u64 {
         if self.vr_offs < 0 {
             let new = self.vr_offs + 16;
             let addr = self.vr_top.wrapping_add((self.vr_offs as i64) as u64);
@@ -132,6 +132,21 @@ impl VaList {
         let addr = self.stack;
         self.stack += 8;
         std::ptr::read(addr as *const u64)
+    }
+
+    /// `va_arg(ap, long double)`: a full 16-byte vector register slot, or 16 aligned stack bytes.
+    pub(crate) unsafe fn next_q(&mut self) -> u128 {
+        if self.vr_offs < 0 {
+            let new = self.vr_offs + 16;
+            let addr = self.vr_top.wrapping_add((self.vr_offs as i64) as u64);
+            self.vr_offs = new;
+            if new <= 0 {
+                return std::ptr::read_unaligned(addr as *const u128);
+            }
+        }
+        let addr = (self.stack + 15) & !15;
+        self.stack = addr + 16;
+        std::ptr::read_unaligned(addr as *const u128)
     }
 }
 

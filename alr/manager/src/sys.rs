@@ -233,6 +233,25 @@ unsafe fn enable_ambient_caps(caps: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
+/// Make the next exec start without any capability, like an Android app: empty the bounding, ambient
+/// and inheritable sets (uid 0 of a user namespace would otherwise regain them all). Async-signal-safe.
+pub fn drop_all_capabilities() {
+    const PR_CAPBSET_DROP: c_int = 24;
+    const PR_CAP_AMBIENT_CLEAR_ALL: c_ulong = 4;
+    unsafe {
+        let _ = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        for cap in 0..64 {
+            if prctl(PR_CAPBSET_DROP, cap as c_ulong, 0, 0, 0) != 0 {
+                break; // past the kernel's last capability
+            }
+        }
+        let header = CapHeader { version: 0x2008_0522, pid: 0 };
+        let mut data = [CapData::default(), CapData::default()];
+        let num = if cfg!(target_arch = "aarch64") { SYS_CAPSET_AARCH64 } else { SYS_CAPSET };
+        let _ = syscall(num, &header as *const CapHeader, data.as_mut_ptr() as *mut CapData);
+    }
+}
+
 unsafe fn enable_ambient_sys_admin() -> Result<(), String> {
     enable_ambient_caps(&[CAP_SYS_ADMIN, CAP_SYS_CHROOT])
 }
@@ -439,19 +458,23 @@ impl SandboxLimits {
     }
 }
 
+/// Threads and processes one sandbox may have, all together. The limit only has to stop a fork bomb: a big
+/// game (150+ threads), Play Services and WebView's processes share it, and a failed pthread_create is fatal.
+const MAX_THREADS: u64 = 4096;
+
 /// Install rlimits and a seccomp-bpf deny-list filter (default allow; host-control
 /// syscalls return EPERM). Returns evidence for isolation.json / logs.
 pub fn apply_limits_and_seccomp() -> SandboxLimits {
     let mut out = SandboxLimits::default();
     unsafe {
-        for (res, val) in [(RLIMIT_CORE, 0u64), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, 256)] {
+        for (res, val) in [(RLIMIT_CORE, 0u64), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, MAX_THREADS)] {
             let lim = RLimit { rlim_cur: val, rlim_max: val };
             if setrlimit(res, &lim) != 0 && out.error.is_none() {
                 out.error = Some(format!("setrlimit({res}): {}", last_err()));
             }
         }
         out.rlimit_nofile = 1024;
-        out.rlimit_nproc = 256;
+        out.rlimit_nproc = MAX_THREADS;
         out.rlimit_core = 0;
 
         if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -546,6 +569,20 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
             return Err(format!("mount tmpfs /tmp: {}", last_err()));
         }
     }
+    // CPU topology, read-only: thread-pool sizing reads /sys/devices/system/cpu/{possible,present,
+    // online} and cpuN/{cpu_capacity,cpufreq}; without them engines (Unity's job system) assume one
+    // core. Best effort: a sandbox that cannot bind it keeps the stub /sys.
+    let cpu_dst = sysroot.join("sys/devices/system/cpu");
+    if std::fs::create_dir_all(&cpu_dst).is_ok() {
+        let src = CString::new("/sys/devices/system/cpu").unwrap();
+        let dst = CString::new(cpu_dst.to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            if mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */ | 16384 /* MS_REC */, std::ptr::null()) == 0 {
+                // MS_REMOUNT | MS_BIND | MS_RDONLY
+                let _ = mount(std::ptr::null(), dst.as_ptr(), std::ptr::null(), 32 | 4096 | 1, std::ptr::null());
+            }
+        }
+    }
     // Only framework activities have a presenter or frame sink.
     let Some(shm_src) = std::env::var_os("ALR_INTERNAL_FRAME_DIR") else { return Ok(()) };
     std::env::remove_var("ALR_INTERNAL_FRAME_DIR");
@@ -560,6 +597,30 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Mount the system partitions read-only, as on a device: apps cannot modify them, and ART refuses to
+/// load code an app could write. Best effort (mount_setattr needs Linux 5.12).
+pub fn mount_system_read_only(sysroot: &Path) {
+    #[repr(C)]
+    struct MountAttr { attr_set: u64, attr_clr: u64, propagation: u64, userns_fd: u64 }
+    const SYS_MOUNT_SETATTR: c_long = 442;
+    const AT_FDCWD: c_int = -100;
+    let attr = MountAttr { attr_set: 1 /* MOUNT_ATTR_RDONLY */, attr_clr: 0, propagation: 0, userns_fd: 0 };
+    for name in ["system", "product", "system_ext", "vendor", "odm", "apex"] {
+        let dir = sysroot.join(name);
+        if !dir.is_dir() || dir.is_symlink() {
+            continue;
+        }
+        let Ok(c) = CString::new(dir.to_string_lossy().as_bytes()) else { continue };
+        unsafe {
+            if mount(c.as_ptr(), c.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0
+                || syscall(SYS_MOUNT_SETATTR, AT_FDCWD, c.as_ptr(), 0, &attr as *const MountAttr, std::mem::size_of::<MountAttr>()) != 0
+            {
+                eprintln!("alr: /{name} stays writable: {}", last_err());
+            }
+        }
+    }
 }
 
 /// Bind-mount the app's private and external storage into the sysroot before chroot:

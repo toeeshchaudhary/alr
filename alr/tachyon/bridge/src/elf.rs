@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 // ELF constants
@@ -65,6 +66,11 @@ const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_PLTREL: i64 = 20;
 const DT_GNU_HASH: i64 = 0x6ffffef5;
 const DT_RELRSZ: i64 = 35;
+/// Android packed relocations (`--pack-dyn-relocs=android`, "APS2"): DT_ANDROID_REL[A][SZ].
+const DT_ANDROID_REL: i64 = 0x6000_000f;
+const DT_ANDROID_RELSZ: i64 = 0x6000_0010;
+const DT_ANDROID_RELA: i64 = 0x6000_0011;
+const DT_ANDROID_RELASZ: i64 = 0x6000_0012;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 
@@ -208,6 +214,55 @@ impl ElfLoaderState {
 /// Default loader: parses and maps AArch64 ELF64 shared objects itself.
 pub struct ElfLoader {
     inner: Mutex<ElfLoaderState>,
+    ranges: RangeTable,
+}
+
+/// Address ranges of loaded segments, readable without a lock: `contains_address` runs on every
+/// guest -> host transition and inside signal handlers, where the interrupted code may hold
+/// `inner`. Writers hold `inner`. A free slot has `end == 0`; slots are reused after unload.
+struct RangeTable {
+    slots: Box<[(AtomicU64, AtomicU64)]>,
+    used: AtomicUsize,
+}
+
+impl RangeTable {
+    const SLOTS: usize = 8192;
+
+    fn new() -> Self {
+        RangeTable {
+            slots: (0..Self::SLOTS).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect(),
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn add(&self, start: u64, end: u64) -> Result<(), String> {
+        let used = self.used.load(Ordering::Relaxed);
+        let i = (0..used).find(|&i| self.slots[i].1.load(Ordering::Relaxed) == 0).unwrap_or(used);
+        let Some(slot) = self.slots.get(i) else {
+            return Err("too many loaded segments".to_string());
+        };
+        slot.0.store(start, Ordering::Relaxed);
+        slot.1.store(end, Ordering::Release);
+        if i == used {
+            self.used.store(used + 1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, start: u64, end: u64) {
+        for s in &self.slots[..self.used.load(Ordering::Relaxed)] {
+            if s.0.load(Ordering::Relaxed) == start && s.1.load(Ordering::Relaxed) == end {
+                s.1.store(0, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    fn contains(&self, addr: u64) -> bool {
+        self.slots[..self.used.load(Ordering::Acquire)]
+            .iter()
+            .any(|s| addr < s.1.load(Ordering::Acquire) && addr >= s.0.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for ElfLoader {
@@ -220,6 +275,7 @@ impl ElfLoader {
     pub fn new() -> Self {
         ElfLoader {
             inner: Mutex::new(ElfLoaderState::new()),
+            ranges: RangeTable::new(),
         }
     }
 
@@ -525,6 +581,10 @@ struct DynInfo {
     relrsz: u64,
     relr: u64,
     relrent: u64,
+    /// Packed table address, size, and whether entries carry addends (ANDROID_RELA).
+    android_rel: u64,
+    android_relsz: u64,
+    android_rela: bool,
     init: u64,
     init_array: u64,
     init_arraysz: u64,
@@ -566,6 +626,12 @@ fn parse_dynamic(snap: &LibSnap, dynamic: &Phdr) -> Result<DynInfo, String> {
             DT_RELRSZ => info.relrsz = val,
             DT_RELR => info.relr = val,
             DT_RELRENT => info.relrent = val,
+            DT_ANDROID_RELA => {
+                info.android_rel = val;
+                info.android_rela = true;
+            }
+            DT_ANDROID_REL => info.android_rel = val,
+            DT_ANDROID_RELASZ | DT_ANDROID_RELSZ => info.android_relsz = val,
             _ => {}
         }
     }
@@ -611,6 +677,9 @@ fn validate_dyn(
             ));
         }
         snap.check(snap.load_bias + info.jmprel, info.pltrelsz)?;
+    }
+    if info.android_rel != 0 && info.android_relsz != 0 {
+        snap.check(snap.load_bias + info.android_rel, info.android_relsz)?;
     }
     if info.relr != 0 && info.relrsz != 0 {
         if info.relrent != 0 && info.relrent != 8 {
@@ -909,6 +978,10 @@ fn apply_relocations(
         handle,
         host_fallback: inner.host_fallback,
     };
+    // Bionic's order: packed relocations first, then RELA/JMPREL and RELR.
+    if info.android_rel != 0 && info.android_relsz > 0 {
+        layout.apply_packed(inner, snap.load_bias + info.android_rel, info.android_relsz, info.android_rela)?;
+    }
     if info.rela != 0 && info.relasz > 0 {
         let addr = snap.load_bias + info.rela;
         layout.apply_table(inner, addr, info.relasz)?;
@@ -1009,6 +1082,26 @@ impl<'a> RelocLayout<'a> {
             self.apply_one(inner, r_offset, r_type, r_sym, r_addend)?;
         }
         Ok(())
+    }
+
+    /// Android packed ("APS2") relocations: SLEB128 groups that may share an offset delta,
+    /// `r_info` or addend (bionic `packed_reloc_iterator`). REL tables carry no addend: the
+    /// implicit addend is the word already at the target.
+    fn apply_packed(&self, inner: &ElfLoaderState, table: u64, size: u64, rela: bool) -> Result<(), String> {
+        let bytes = unsafe { std::slice::from_raw_parts(table as *const u8, size as usize) };
+        decode_aps2(bytes, |r_offset, r_info, r_addend| {
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            let r_sym = (r_info >> 32) as u32;
+            let addend = if rela {
+                r_addend
+            } else {
+                let t = self.snap.load_bias.wrapping_add(r_offset);
+                self.snap.check(t, 8)?;
+                unsafe { read_u64_raw(t) as i64 }
+            };
+            self.apply_one(inner, r_offset, r_type, r_sym, addend)
+        })
+        .map_err(|e| format!("{}: packed relocations: {e}", self.snap.path))
     }
 
     fn apply_one(
@@ -1387,6 +1480,9 @@ impl ElfLoader {
                 missing_needed: Vec::new(),
             });
             let handle = (&*lib as *const ElfLibrary) as usize;
+            for s in &lib.snap.segments {
+                self.ranges.add(s.start, s.end)?;
+            }
             inner.libs.insert(handle, lib);
             inner.by_path.insert(key.clone(), handle);
             if let Some(sn) = &soname {
@@ -1496,6 +1592,9 @@ impl ElfLoader {
         };
         inner.by_path.retain(|_, v| *v != handle);
         inner.by_soname.retain(|_, v| *v != handle);
+        for s in &lib.snap.segments {
+            self.ranges.remove(s.start, s.end);
+        }
         let res = unmap(lib.map_addr, lib.map_len);
         drop(lib);
         res
@@ -1537,26 +1636,35 @@ impl Loader for ElfLoader {
         None
     }
 
+    /// Constructors still to run for `handle`: its guest dependencies' first (post-order over
+    /// DT_NEEDED), then its own. Each library's list is handed out once, as Bionic runs a
+    /// library's constructors exactly once however often it is loaded: a second `dlopen` or
+    /// `System.loadLibrary` of a loaded library must not re-run them.
     fn init_functions(&self, handle: *mut c_void) -> Vec<u64> {
         if handle.is_null() {
             return Vec::new();
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .libs
-            .get(&Self::handle_to_key(handle))
-            .map(|l| l.init_funcs.clone())
-            .unwrap_or_default()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        fn visit(libs: &mut HashMap<usize, Box<ElfLibrary>>, h: usize, seen: &mut Vec<usize>, out: &mut Vec<u64>) {
+            if seen.contains(&h) {
+                return;
+            }
+            seen.push(h);
+            let Some(deps) = libs.get(&h).map(|l| l.snap.needed_handles.clone()) else { return };
+            for d in deps {
+                visit(libs, d, seen, out);
+            }
+            if let Some(l) = libs.get_mut(&h) {
+                out.append(&mut l.init_funcs);
+            }
+        }
+        let mut out = Vec::new();
+        visit(&mut inner.libs, Self::handle_to_key(handle), &mut Vec::new(), &mut out);
+        out
     }
 
     fn contains_address(&self, addr: u64) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.libs.values().any(|lib| {
-            lib.snap
-                .segments
-                .iter()
-                .any(|s| addr >= s.start && addr < s.end)
-        })
+        self.ranges.contains(addr)
     }
 
     fn tls_info(&self, handle: *mut c_void) -> Option<TlsInfo> {
@@ -1579,5 +1687,129 @@ impl Loader for ElfLoader {
             .libs
             .get(&Self::handle_to_key(handle))
             .map(|l| l.snap.path.clone())
+    }
+}
+
+/// Decode an Android "APS2" packed relocation table, calling `f(r_offset, r_info, r_addend)`
+/// for each entry.
+pub(crate) fn decode_aps2(
+    bytes: &[u8],
+    mut f: impl FnMut(u64, u64, i64) -> Result<(), String>,
+) -> Result<(), String> {
+    const BY_INFO: i64 = 1;
+    const BY_OFFSET_DELTA: i64 = 2;
+    const BY_ADDEND: i64 = 4;
+    const HAS_ADDEND: i64 = 8;
+    if bytes.len() < 4 || &bytes[..4] != b"APS2" {
+        return Err("missing APS2 magic".into());
+    }
+    let mut pos = 4usize;
+    let mut sleb = || -> Result<i64, String> {
+        let mut result: i64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let b = *bytes.get(pos).ok_or("truncated table")?;
+            pos += 1;
+            if shift < 64 {
+                result |= ((b & 0x7f) as i64) << shift;
+            }
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && b & 0x40 != 0 {
+                    result |= -1i64 << shift;
+                }
+                return Ok(result);
+            }
+        }
+    };
+    let count = sleb()?;
+    if count < 0 {
+        return Err("negative relocation count".into());
+    }
+    let mut r_offset = sleb()? as u64;
+    let (mut r_info, mut r_addend) = (0u64, 0i64);
+    let mut done = 0i64;
+    while done < count {
+        let group = sleb()?;
+        if group <= 0 || group > count - done {
+            return Err(format!("bad group size {group}"));
+        }
+        let flags = sleb()?;
+        let delta = if flags & BY_OFFSET_DELTA != 0 { sleb()? as u64 } else { 0 };
+        if flags & BY_INFO != 0 {
+            r_info = sleb()? as u64;
+        }
+        if flags & HAS_ADDEND != 0 && flags & BY_ADDEND != 0 {
+            r_addend = r_addend.wrapping_add(sleb()?);
+        } else if flags & HAS_ADDEND == 0 {
+            r_addend = 0;
+        }
+        for _ in 0..group {
+            r_offset = r_offset.wrapping_add(if flags & BY_OFFSET_DELTA != 0 { delta } else { sleb()? as u64 });
+            if flags & BY_INFO == 0 {
+                r_info = sleb()? as u64;
+            }
+            if flags & HAS_ADDEND != 0 && flags & BY_ADDEND == 0 {
+                r_addend = r_addend.wrapping_add(sleb()?);
+            }
+            f(r_offset, r_info, r_addend)?;
+        }
+        done += group;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod aps2_tests {
+    use super::decode_aps2;
+
+    fn sleb(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0);
+            out.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_and_ungrouped_entries() {
+        let mut t = b"APS2".to_vec();
+        for v in [5, 0x1000] {
+            sleb(v, &mut t); // count, initial offset
+        }
+        // Group 1: 3 RELATIVE relocs, offset delta 8, shared info, per-entry addends.
+        for v in [3, 1 | 2 | 8, 8, 0x403, 0x10, 0x10, -0x8] {
+            sleb(v, &mut t);
+        }
+        // Group 2: 2 entries, explicit offsets and infos, no addend.
+        for v in [2, 0, 0x20, (7i64 << 32) | 0x401, 0x8, (9i64 << 32) | 0x402] {
+            sleb(v, &mut t);
+        }
+        let mut got = Vec::new();
+        decode_aps2(&t, |o, i, a| {
+            got.push((o, i, a));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (0x1008, 0x403, 0x10),
+                (0x1010, 0x403, 0x20),
+                (0x1018, 0x403, 0x18),
+                (0x1038, (7 << 32) | 0x401, 0),
+                (0x1040, (9 << 32) | 0x402, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(decode_aps2(b"APS1", |_, _, _| Ok(())).is_err());
+        assert!(decode_aps2(b"APS2\x05", |_, _, _| Ok(())).is_err());
     }
 }

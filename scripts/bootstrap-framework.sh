@@ -146,6 +146,9 @@ OpenSLES_Platform.h:993bd76a087fd99e12205b9872c19567b0a17098f124ff71800bb1a3e5fe
 EOF
 }
 
+build_so "$ROOT/alr/platform/bootstrap/aaudio_alr.c" "$OUT/libaaudio.so" \
+  -U_FORTIFY_SOURCE -fvisibility=hidden -Wl,-soname,libaaudio.so
+
 if [ "$ARM" = true ]; then
   OPENSL_INC=""
   if [ -n "${ALR_OPENSL_HEADERS:-}" ]; then

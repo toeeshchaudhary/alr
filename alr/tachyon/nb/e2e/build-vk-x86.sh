@@ -12,7 +12,7 @@ trap 'rm -rf "$GEN"' EXIT
 python3 "$VK/generate.py" "${ALR_VK_XML:-/usr/share/vulkan/registry/vk.xml}" > "$GEN/generated.h"
 # Rebuild when missing OR when the bridge/generator sources are newer (a stale host silently
 # disables every new wire feature: the guest falls back to blocking calls).
-if [ ! -x "$B/alr-vk-host" ] || [ "$VK/bridge.c" -nt "$B/alr-vk-host" ] || [ "$VK/generate.py" -nt "$B/alr-vk-host" ]; then
+if [ ! -x "$B/alr-vk-host" ] || [ -n "$(find "$VK" -maxdepth 1 -newer "$B/alr-vk-host" -name '*.[chp]*')" ]; then
   gcc -O2 -fno-strict-aliasing -I"$GEN" "$VK/bridge.c" -lvulkan -o "$B/alr-vk-host"
 fi
 mkdir -p "$S/vendor/lib64/hw"

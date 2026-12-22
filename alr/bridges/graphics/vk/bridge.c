@@ -409,7 +409,7 @@ static void objects(uint64_t *p,size_t count,unsigned kind,unsigned dispatch,int
 }
 #include "mapped.h"
 #ifndef GUEST
-static uint64_t current_buffer;
+static uint64_t current_buffer,current_image;
 #endif
 #ifndef GUEST
 static void gpu(VkPhysicalDeviceProperties *p){
@@ -552,10 +552,12 @@ static void report(uint64_t elapsed) {
     memset(calls,0,sizeof(calls));
     memset(blocking,0,sizeof(blocking));
 }
+#include "dump.h"
 int main(int argc,char **argv){
     if(argc!=2)return 2;
     prctl(PR_SET_PDEATHSIG,SIGTERM);
     tracing=getenv("ALR_VK_TRACE")!=NULL;
+    dump_init();
     struct sockaddr_un addr={.sun_family=AF_UNIX};
     if(strlen(argv[1])>=sizeof(addr.sun_path))return 2;
     strcpy(addr.sun_path,argv[1]);
@@ -585,6 +587,7 @@ int main(int argc,char **argv){
         uint64_t cpu=waiting?thread_ns():0;
         uint64_t before=profile?now_ns():0;
         entries[header.command].run();
+        if(dump_out)dump(current);
         if(profile) {
             calls[header.command]++;
             uint64_t elapsed=now_ns()-before;

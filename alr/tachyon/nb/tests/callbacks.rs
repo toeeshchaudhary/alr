@@ -457,7 +457,7 @@ routine:
 }
 
 // ---------------------------------------------------------------------------
-// signal / sigaction record-only
+// signal / sigaction
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -512,6 +512,130 @@ _start:
     x[1] = 0;
     x[7] = wrapper("signal");
     assert_eq!(call_code(&code, x, &[]).unwrap().x0, 0x3333);
+}
+
+/// Install the guest handler at `code.base + off` for `sig`.
+fn install_handler(code: &Code, sig: c_int, off: u64) {
+    let f: extern "C" fn(c_int, u64) -> u64 = unsafe { std::mem::transmute(wrapper("signal") as usize) };
+    f(sig, code.base + off);
+}
+
+/// A handler that interrupts a host call sees the guest registers in its ucontext, runs on the
+/// guest stack below the interrupted frame, and can call host functions.
+#[test]
+fn signal_during_host_call_runs_guest_handler() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    extern "C" fn raise_usr1() {
+        extern "C" {
+            fn raise(sig: c_int) -> c_int;
+        }
+        unsafe { raise(10) };
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn note(sig: u64) {
+        SEEN.store(sig, Ordering::SeqCst);
+    }
+    // out: [handler's x19 from ucontext, ucontext sp, handler sp, x19 after, note fn]
+    let code = Code::new(
+        r#"
+        .text
+_start:
+        stp x29, x30, [sp, #-32]!
+        stp x19, x20, [sp, #16]
+        mov x20, x0
+        movz x19, #0xBEEF
+        adr x9, out
+        str x0, [x9]
+        mov x10, sp
+        str x10, [x20, #40]
+        blr x1
+        str x19, [x20, #24]
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        .balign 8
+out:    .quad 0
+handler:
+        stp x29, x30, [sp, #-16]!
+        adr x9, out
+        ldr x9, [x9]
+        ldr x10, [x2, #336]
+        str x10, [x9]
+        ldr x10, [x2, #432]
+        str x10, [x9, #8]
+        mov x10, sp
+        str x10, [x9, #16]
+        movz x19, #0
+        ldr x11, [x9, #32]
+        blr x11
+        ldp x29, x30, [sp], #16
+        ret
+"#,
+    );
+    let off = code.words.len() as u64 * 4 - 14 * 4;
+    install_handler(&code, 10, off);
+    let mut out = [0u64; 6];
+    out[4] = note as *const () as u64;
+    let mut x = [0u64; 8];
+    x[0] = out.as_mut_ptr() as u64;
+    x[1] = raise_usr1 as *const () as u64;
+    call_code(&code, x, &[]).unwrap();
+    let out = unsafe { std::ptr::read_volatile(&out) };
+    assert_eq!(SEEN.load(Ordering::SeqCst), 10);
+    assert_eq!(out[0], 0xBEEF);
+    assert_eq!(out[1], out[5]);
+    assert!(out[2] < out[1] - 2048 && out[1] - out[2] < 16384);
+    assert_eq!(out[3], 0xBEEF);
+}
+
+/// A handler can interrupt translated code that never leaves its loop.
+#[test]
+fn signal_interrupts_translated_loop() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    extern "C" {
+        fn pthread_self() -> u64;
+        fn pthread_kill(t: u64, sig: c_int) -> c_int;
+    }
+    let code = Code::new(
+        r#"
+        .text
+_start:
+        adr x1, flag
+1:      ldr x2, [x1]
+        add x0, x0, #1
+        cbz x2, 1b
+        mov x0, x2
+        ret
+        .balign 8
+flag:   .quad 0
+handler:
+        adr x1, flag
+        mov x2, #77
+        str x2, [x1]
+        ret
+"#,
+    );
+    let off = code.words.len() as u64 * 4 - 4 * 4;
+    install_handler(&code, 12, off);
+    let me = unsafe { pthread_self() };
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe { pthread_kill(me, 12) };
+    });
+    assert_eq!(call_code(&code, [0; 8], &[]).unwrap().x0, 77);
+    t.join().unwrap();
+}
+
+/// NDK registration functions hand the host a thunk, not the guest address.
+#[test]
+fn ndk_callback_is_thunked() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The wrapper resolves the host function with dlsym(RTLD_DEFAULT), which cannot see a symbol
+    // of this test binary; check the pure lookup part here, the call path runs in e2e.
+    for n in ["AAudioStreamBuilder_setDataCallback", "ALooper_addFd", "AMediaCodec_setAsyncNotifyCallback"] {
+        assert!(tachyon::overrides_ndk::lookup(n).is_some(), "{n}");
+    }
+    assert!(tachyon::overrides_ndk::lookup("AAudioStream_requestStart").is_none());
 }
 
 // ---------------------------------------------------------------------------

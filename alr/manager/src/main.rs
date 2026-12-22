@@ -2503,6 +2503,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     );
     sys::mount_sysroot_runtime(&sysroot)?;
     if framework_boot {
+        sys::mount_system_read_only(&sysroot);
         if let Some(data) = std::env::var_os("ALR_REGISTRY_DATA") {
             sys::mount_app_storage(&sysroot, Path::new(&data))?;
             std::env::remove_var("ALR_REGISTRY_DATA");
@@ -2696,7 +2697,18 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             if let Ok(p) = std::env::var("ALR_TARGET_PRELOAD") {
                 if !p.is_empty() {
                     c.env("LD_PRELOAD", p);
+                    // The preload reports an app-range uid (10001..10003: Play Services, WebView).
+                    if let Ok(pkg) = std::env::var("ALR_APP_PKG") {
+                        c.env("ALR_PROCESS_UID", sys::app_uid_for(&pkg).max(10100).to_string());
+                    }
                 }
+            }
+            // As installed on a device: code is read-only and the app has no capabilities. ART refuses
+            // to load dex files an app-uid process could write.
+            set_code_writable(Path::new("/data/alr-framework"), false);
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                c.pre_exec(|| { sys::drop_all_capabilities(); Ok(()) });
             }
             let st = c.status().map_err(|e| format!("exec {prog}: {e}"))?;
             if !st.success() {
@@ -2726,6 +2738,22 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     }
     run_result?;
     Ok(())
+}
+
+/// Mark the staged code (jar/apk/dex directly in `dir` or one level down) read-only for a run, or
+/// writable again so that the next run can replace it.
+fn set_code_writable(dir: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let subdirs = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.is_symlink());
+    for d in std::iter::once(dir.to_path_buf()).chain(subdirs) {
+        for p in fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()) {
+            let code = matches!(p.extension().and_then(|e| e.to_str()), Some("jar" | "apk" | "dex"));
+            if code && p.is_file() && !p.is_symlink() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(if writable { 0o644 } else { 0o444 }));
+            }
+        }
+    }
 }
 
 /// Run an ART (dalvikvm64) command in the sandbox:
@@ -3240,6 +3268,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    set_code_writable(&fwdir, true);
     // The APK, frame and input stream are shared by all launches in this sysroot.
     // Serialize staging through presentation, including the initial frame cleanup.
     let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
@@ -3538,6 +3567,7 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
 
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    set_code_writable(&fwdir, true);
     let dex = alr_runtime::build_propinit();
     fs::write(fwdir.join("PropInit.dex"), &dex).map_err(|e| format!("write PropInit.dex: {e}"))?;
     let propserv_dex = alr_runtime::build_propserv();
@@ -3662,6 +3692,7 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
     }
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
+    set_code_writable(&fwdir, true);
     let custom_jar = std::env::var("ALR_FRAMEWORK_JAR").ok().filter(|v| !v.is_empty());
     let custom_main = std::env::var("ALR_FRAMEWORK_MAIN").ok().filter(|v| !v.is_empty());
     let (cp_path, probe_class) = if let Some(jp) = custom_jar.as_deref() {
@@ -3702,6 +3733,8 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
     sock.set_read_timeout(Some(std::time::Duration::from_millis(100))).map_err(|e| e.to_string())?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_rx = stop.clone();
+    // Written as lines arrive, so a run can be followed; rewritten whole at the end.
+    let mut live_log = fs::File::create(sysroot.join("data/fw-logs.txt")).ok();
     let reader = std::thread::spawn(move || -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut buf = [0u8; 8192];
@@ -3714,6 +3747,9 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
                         .collect();
                     let txt = txt.trim().to_string();
                     if !txt.is_empty() {
+                        if let Some(f) = live_log.as_mut() {
+                            let _ = f.write_all(format!("{txt}\n").as_bytes());
+                        }
                         lines.push(txt);
                     }
                 }
@@ -3757,11 +3793,19 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         Some(gpu_bridge::Bridge::start(&binary, &sockdir)?)
     } else { None };
     let _audio = if audio {
-        let lib = bootstrap_arch_dir(sysroot).join("libOpenSLES.so");
-        libs.push(("libOpenSLES.so".into(), fs::read(&lib).map_err(|e|
-            format!("read {}: {e}; run ARM64 setup with ALR_OPENSL_HEADERS", lib.display()))?));
+        // The OpenSL replacement is only built for ARM64 sysroots; AAudio below covers both.
+        if is_arm64_sysroot(sysroot) {
+            let lib = bootstrap_arch_dir(sysroot).join("libOpenSLES.so");
+            libs.push(("libOpenSLES.so".into(), fs::read(&lib).map_err(|e|
+                format!("read {}: {e}; run ARM64 setup with ALR_OPENSL_HEADERS", lib.display()))?));
+        }
         Some(audio_stream::Output::start(&sockdir)?)
     } else { None };
+    // The platform's libaaudio aborts without an audioserver; ours plays to the --audio socket, or
+    // silently in real time without it.
+    if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join("libaaudio.so")) {
+        libs.push(("libaaudio.so".into(), lib));
+    }
     let _dns = if host_network { Some(dns::Proxy::start(&sockdir)?) } else { None };
     let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &libs, &extra, None);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
