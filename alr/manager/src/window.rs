@@ -477,7 +477,7 @@ impl Dispatch<WlPointer, ()> for State {
              _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if state.pointer.as_ref() != Some(pointer) { return; }
         use wl_pointer::Event::*;
-        let editing = state.controls.as_ref().is_some_and(|c| c.ui.open);
+        let editing = state.controls.as_ref().is_some_and(|c| c.ui.modal());
         match event {
             Enter { serial, surface_x, surface_y, .. } => {
                 state.pointer_serial = serial;
@@ -579,7 +579,7 @@ impl State {
     fn input_key(&mut self, code: u32, down: bool) {
         let Some(c) = self.controls.as_mut() else { return self.forward_key(code, down) };
         let mut taken = true;
-        if code == 59 || code == 60 {
+        if (code == 59 || code == 60) && (c.ui.open || !c.ui.modal()) {
             if down {
                 self.touch(3);
                 self.release_keys();
@@ -591,7 +591,7 @@ impl State {
                     c.ui.say(if c.profile.enabled { "Controls on" } else { "Controls off, keys type. F2 turns them on" });
                 }
             }
-        } else if c.ui.open {
+        } else if c.ui.modal() {
             if down { c.ui_key(code); }
         } else {
             taken = c.key(code, down);
@@ -1356,6 +1356,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         globals.bind::<WlSubcompositor, _, _>(&qh, 1..=1, ()).ok().map(|s| Overlay::new(&s, &compositor, &surface, &qh))
     } else { None };
     let mut pad = Gamepad::default();
+    let mut asking = false;
     let mut resize_configured: Option<[i32; 2]> = None;
     if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
         eprintln!("alr-window: shm formats {:?}", state.shm_formats);
@@ -1679,6 +1680,15 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 // Another window's controller input is not ours.
                 if focused || matches!(e, Connected(_) | Disconnected) { c.pad_event(e); }
             }
+            if overlay.is_some() {
+                crate::packages::window_open(state.configured);
+                let question = crate::packages::asked();
+                if question.is_some() != asking { asking = question.is_some(); state.touch(3); state.release_keys(); }
+                let c = state.controls.as_mut().unwrap();
+                c.ask(question);
+                if let Some((id, yes)) = c.ui.answer.take() { crate::packages::answer(id, yes); }
+            }
+            let c = state.controls.as_mut().unwrap();
             c.tick();
             if let (true, Some(o)) = (state.configured, overlay.as_mut()) {
                 if let Err(e) = o.update(c, &shm, &qh, (w, h)) {
@@ -1776,6 +1786,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         state.controls = None;
     }
     state.sync_capture(&surface, &qh);
+    crate::packages::window_open(false);
     if let Some(o) = overlay.take() { o.destroy(); }
     let configured = state.configured;
     let keyboard_bound = state.keyboard.is_some();

@@ -43,6 +43,7 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid ALR_MICROG_SHA256".into());
     }
+    remove_leftovers(dir);
     let path = dir.join(format!(
         "gms-{}-{}",
         std::process::id(),
@@ -95,32 +96,57 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     if count == 0 && !info.libs.is_empty() {
         return Err(format!("microG lacks {abi} libraries"));
     }
-    let mut actions = String::new();
-    for c in info
-        .components
-        .iter()
-        .filter(|c| c.kind == "service" && c.exported)
-    {
-        for action in &c.actions {
-            if !action.contains(['\t', '\r', '\n']) && !c.name.contains(['\t', '\r', '\n']) {
-                actions.push_str(&format!("{action}\t{}\n", c.name));
-            }
-        }
-    }
-    write(&stage.0.join("actions.tsv"), actions.as_bytes())?;
-    fs::create_dir(stage.0.join("data")).map_err(|e| e.to_string())?;
+    write(&stage.0.join("components.tsv"), component_table(&info).as_bytes())?;
+    // The data outlives the launch: a check-in registers a device with Google, which must not happen
+    // again every time an app starts. Runs that share a sysroot take turns, so nobody else uses it.
+    let data = dir.join("microg-data");
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&data).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink("../microg-data", stage.0.join("data")).map_err(|e| e.to_string())?;
     // microG ships with device check-in and the GCM connection switched off until its setup flow
     // enables them; without them every GCM/FCM registration fails with "Checkin disabled" and apps
     // that block startup on push/instance-id registration never finish. Enable what the setup flow would.
-    let prefs = stage.0.join("data/shared_prefs");
-    fs::create_dir(&prefs).map_err(|e| e.to_string())?;
-    write(
-        &prefs.join("com.google.android.gms_preferences.xml"),
-        b"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    \
+    // DroidGuard (Google's attestation code, fetched and run by microG) is off by default too.
+    let prefs = data.join("shared_prefs");
+    fs::create_dir_all(&prefs).map_err(|e| e.to_string())?;
+    let file = prefs.join("com.google.android.gms_preferences.xml");
+    if !file.exists() {
+        write(
+            &file,
+            b"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    \
 <boolean name=\"checkin_enable_service\" value=\"true\" />\n    \
-<boolean name=\"gcm_enable_mcs_service\" value=\"true\" />\n</map>\n",
-    )?;
+<boolean name=\"gcm_enable_mcs_service\" value=\"true\" />\n    \
+<boolean name=\"droidguard_enabled\" value=\"true\" />\n</map>\n",
+        )?;
+    }
     Ok(stage)
+}
+
+/// Remove what runs that were killed left behind. Only stages whose data is elsewhere: there is
+/// nothing in them but copies.
+fn remove_leftovers(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (name, path) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
+        let Some(pid) = name.strip_prefix("gms-").and_then(|r| r.split('-').next()) else { continue };
+        let running = pid.parse::<u32>().map_or(true, |p| Path::new(&format!("/proc/{p}")).exists());
+        if !running && path.join("data").is_symlink() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Intent actions of a package's services and receivers, one `kind, action, class` line each: Android's
+/// archive parser does not hand out intent filters (read by java/alr/ServiceBinding.java).
+pub fn component_table(info: &alr_apk::model::ApkInfo) -> String {
+    let bad = ['\t', '\r', '\n'];
+    let mut table = String::new();
+    for c in info.components.iter().filter(|c| c.kind == "service" || c.kind == "receiver") {
+        for action in &c.actions {
+            if !action.contains(bad) && !c.name.contains(bad) {
+                table.push_str(&format!("{}\t{action}\t{}\n", c.kind, c.name));
+            }
+        }
+    }
+    table
 }
 
 #[cfg(test)]
@@ -147,10 +173,28 @@ mod tests {
             .unwrap();
         let root = s.0.clone();
         assert!(root.join("lib/libc++_shared.so").is_file());
-        assert!(fs::read_to_string(root.join("actions.tsv"))
+        assert!(fs::read_to_string(root.join("components.tsv"))
             .unwrap()
             .contains("com.google.android.gms."));
         drop(s);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn only_leftover_copies_are_removed() {
+        let dir = std::env::temp_dir().join(format!("alr-stages-{}", std::process::id()));
+        let stage = |name: &str, link: bool| {
+            let p = dir.join(name);
+            fs::create_dir_all(&p).unwrap();
+            if link { std::os::unix::fs::symlink("../microg-data", p.join("data")).unwrap() } else { fs::create_dir(p.join("data")).unwrap() }
+            p
+        };
+        fs::create_dir_all(dir.join("microg-data")).unwrap();
+        let dead = stage("gms-4294967294-1", true);
+        let kept = [stage(&format!("gms-{}-1", std::process::id()), true), stage("gms-4294967294-2", false), dir.join("microg-data")];
+        remove_leftovers(&dir);
+        assert!(!dead.exists());
+        assert!(kept.iter().all(|p| p.exists()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -208,7 +208,7 @@ final class SystemStubs {
 
     // ---------------------------------------------------------------- packages and permissions
 
-    /** Runtime ("dangerous") platform permissions: never granted unless ALR_GRANT_PERMISSIONS=1. */
+    /** Runtime ("dangerous") platform permissions: only those `alr grant` allowed, or all with ALR_GRANT_PERMISSIONS=1. */
     private static final Set<String> RUNTIME = new HashSet<>(Arrays.asList(
             "READ_CALENDAR", "WRITE_CALENDAR", "CAMERA", "READ_CONTACTS", "WRITE_CONTACTS", "GET_ACCOUNTS",
             "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION", "RECORD_AUDIO",
@@ -220,8 +220,14 @@ final class SystemStubs {
             "NEARBY_WIFI_DEVICES", "POST_NOTIFICATIONS", "READ_MEDIA_AUDIO", "READ_MEDIA_VIDEO",
             "READ_MEDIA_IMAGES", "READ_MEDIA_VISUAL_USER_SELECTED", "RANGING", "READ_HEART_RATE"));
 
-    static boolean grantRuntime() {
-        return "1".equals(System.getenv("ALR_GRANT_PERMISSIONS"));
+    private static final Set<String> ALLOWED = new HashSet<>();
+    static {
+        String list = System.getenv("ALR_GRANTED");
+        if (list != null) ALLOWED.addAll(Arrays.asList(list.split(",")));
+    }
+
+    static boolean grantRuntime(String perm) {
+        return "1".equals(System.getenv("ALR_GRANT_PERMISSIONS")) || ALLOWED.contains(perm);
     }
 
     static PackageInfo infoForPackage(String name) {
@@ -237,13 +243,13 @@ final class SystemStubs {
 
     /**
      * Install-time grants for what the package requests or defines itself; runtime permissions only
-     * when ALR_GRANT_PERMISSIONS=1 (the same policy as the permission-request answer).
+     * when the user granted them (the same policy as the permission-request answer).
      */
     static int permission(String perm, String owner) {
         if (perm == null) return DENIED;
         boolean runtime = perm.startsWith("android.permission.")
                 && RUNTIME.contains(perm.substring("android.permission.".length()));
-        if (runtime && !grantRuntime()) return DENIED;
+        if (runtime && !grantRuntime(perm)) return DENIED;
         PackageInfo pi = infoForPackage(owner);
         if (pi == null) return runtime ? DENIED : GRANTED; // archive unreadable: keep install-time grants
         if (pi.requestedPermissions != null)
@@ -251,6 +257,22 @@ final class SystemStubs {
         if (pi.permissions != null)
             for (android.content.pm.PermissionInfo p : pi.permissions) if (perm.equals(p.name)) return GRANTED;
         return DENIED;
+    }
+
+    /**
+     * An app operation is allowed when its runtime permission is. "All files access" needs no
+     * question: the only shared storage an app sees is its own folder. Other special access is off.
+     */
+    static boolean operationAllowed(int op, String owner) {
+        String perm;
+        try {
+            perm = (String) Class.forName("android.app.AppOpsManager").getMethod("opToPermission", int.class).invoke(null, op);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
+        }
+        if (perm == null || !perm.startsWith("android.permission.")) return false;
+        String name = perm.substring("android.permission.".length());
+        return (RUNTIME.contains(name) || name.equals("MANAGE_EXTERNAL_STORAGE")) && permission(perm, owner) == GRANTED;
     }
 
     static boolean notificationsEnabled(String owner) {
@@ -320,7 +342,7 @@ final class SystemStubs {
 
     static Object installSource(String name) throws Exception {
         if (infoForPackage(name) == null) return null; // -> NameNotFoundException, as for any unknown package
-        String installer = name.equals(pkg) ? System.getenv("ALR_INSTALLER_PACKAGE") : null;
+        String installer = name.equals(pkg) ? System.getenv("ALR_INSTALLER_PACKAGE") : Packages.installer(name);
         return Class.forName("android.content.pm.InstallSourceInfo")
                 .getDeclaredConstructor(String.class, android.content.pm.SigningInfo.class, String.class, String.class)
                 .newInstance(installer, null, null, installer);
@@ -330,6 +352,7 @@ final class SystemStubs {
 
     /** IPackageManager calls answered here; called after the package binder read the header. */
     static boolean packageCall(String m, Parcel data, Parcel reply) throws Exception {
+        if (Packages.packageCall(m, data, reply)) return true;
         switch (m) {
             case "hasSystemFeature": {
                 String name = data.readString();
@@ -388,7 +411,7 @@ final class SystemStubs {
             case "getInstallerPackageName": {
                 String name = data.readString();
                 reply.writeNoException();
-                reply.writeString(name != null && name.equals(pkg) ? System.getenv("ALR_INSTALLER_PACKAGE") : null);
+                reply.writeString(name != null && name.equals(pkg) ? System.getenv("ALR_INSTALLER_PACKAGE") : Packages.installer(name));
                 return true;
             }
             case "getActivityInfo": {
@@ -435,7 +458,8 @@ final class SystemStubs {
         return i;
     }
 
-    static void deliver(Intent intent, IBinder resultTo, int code, String resultData, Bundle extras) {
+    static void deliver(Intent intent, IBinder resultTo, int code, String resultData, Bundle extras, String caller) {
+        ServiceBinding.broadcast(intent, caller, code, resultData, extras);
         List<IBinder> targets = new ArrayList<>();
         String only = intent.getPackage() != null ? intent.getPackage()
                 : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
@@ -475,61 +499,17 @@ final class SystemStubs {
         return new long[] {total, avail};
     }
 
-    /** The hosted app's own started services. */
-    private static final Map<String, IBinder> started = new ConcurrentHashMap<>();
-    private static final Map<String, Integer> lastStartId = new ConcurrentHashMap<>();
-
-    static ServiceInfo ownService(Intent intent) {
-        ComponentName cn = intent == null ? null : intent.getComponent();
-        if (cn == null || !cn.getPackageName().equals(pkg)) return null;
-        String cls = cn.getClassName().startsWith(".") ? pkg + cn.getClassName() : cn.getClassName();
-        ServiceInfo base = MiniRuntime.hostedServices.get(cls);
-        if (base == null) return null;
-        ServiceInfo info = new ServiceInfo(base);
-        info.applicationInfo = MiniRuntime.makeAppInfo(pkg, apk);
+    private static android.app.ActivityManager.RunningAppProcessInfo process(String name, int pid) {
+        android.app.ActivityManager.RunningAppProcessInfo info =
+                new android.app.ActivityManager.RunningAppProcessInfo(name, pid, new String[] {name});
+        info.uid = name.equals(MiniRuntime.GMS_PACKAGE) ? MiniRuntime.GMS_UID : MiniRuntime.hostedUid();
+        info.importance = android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
         return info;
-    }
-
-    static Object appThreadApi(String method, Class<?>... types) throws Exception {
-        return Class.forName("android.app.IApplicationThread").getMethod(method, types);
-    }
-
-    static ComponentName startService(Intent intent) throws Exception {
-        ServiceInfo info = ownService(intent);
-        Object thread = MiniRuntime.launchProxy;
-        if (info == null || thread == null) return null;
-        IBinder token = started.get(info.name);
-        if (token == null) {
-            token = new Binder();
-            Object compat = MiniRuntime.getStatic(Class.forName("android.content.res.CompatibilityInfo"),
-                    "DEFAULT_COMPATIBILITY_INFO");
-            ((Method) appThreadApi("scheduleCreateService", IBinder.class, ServiceInfo.class,
-                    Class.forName("android.content.res.CompatibilityInfo"), int.class))
-                    .invoke(thread, token, info, compat, 2);
-            started.put(info.name, token);
-        }
-        int id = lastStartId.merge(info.name, 1, Integer::sum);
-        Object args = Class.forName("android.app.ServiceStartArgs")
-                .getConstructor(boolean.class, int.class, int.class, Intent.class).newInstance(false, id, 0, intent);
-        List<Object> list = new ArrayList<>();
-        list.add(args);
-        Object slice = Class.forName("android.content.pm.ParceledListSlice").getConstructor(List.class).newInstance(list);
-        ((Method) appThreadApi("scheduleServiceArgs", IBinder.class,
-                Class.forName("android.content.pm.ParceledListSlice"))).invoke(thread, token, slice);
-        return new ComponentName(pkg, info.name);
-    }
-
-    static boolean stopService(String cls) throws Exception {
-        IBinder token = cls == null ? null : started.remove(cls);
-        if (token == null) return false;
-        lastStartId.remove(cls);
-        ((Method) appThreadApi("scheduleStopService", IBinder.class)).invoke(MiniRuntime.launchProxy, token);
-        return true;
     }
 
     /** IActivityManager calls answered here (the activity binder handles the rest). */
     static boolean activityCall(String m, Parcel data, Parcel reply) throws Exception {
-        if (PendingIntents.activityCall(m, data, reply)) return true;
+        if (PendingIntents.activityCall(m, data, reply) || ServiceBinding.activityCall(m, data, reply)) return true;
         switch (m) {
             case "registerReceiverWithFeature": {
                 data.readStrongBinder();                 // caller
@@ -558,7 +538,7 @@ final class SystemStubs {
                 int code = data.readInt();
                 String resultData = data.readString();
                 Bundle extras = data.readTypedObject(Bundle.CREATOR);
-                if (intent != null) deliver(intent, resultTo, code, resultData, extras);
+                if (intent != null) deliver(intent, resultTo, code, resultData, extras, ServiceBinding.callerPackage());
                 reply.writeNoException();
                 reply.writeInt(0); // BROADCAST_SUCCESS
                 return true;
@@ -582,41 +562,27 @@ final class SystemStubs {
                 reply.writeTypedObject(mi, 1 /* PARCELABLE_WRITE_RETURN_VALUE */);
                 return true;
             }
+            // Everything here runs under one kernel uid, so this is how microG tells its callers apart. Like on
+            // a device, an app only sees itself.
+            case "getRunningAppProcesses": {
+                List<android.app.ActivityManager.RunningAppProcessInfo> all = new ArrayList<>();
+                all.add(process(pkg, android.os.Process.myPid()));
+                if (ServiceBinding.providerCaller()) ServiceBinding.providerProcesses().forEach((pid, name) -> {
+                    android.app.ActivityManager.RunningAppProcessInfo gms = process(MiniRuntime.GMS_PACKAGE, pid);
+                    gms.processName = name;
+                    all.add(gms);
+                });
+                reply.writeNoException();
+                reply.writeTypedList(all, 1);
+                return true;
+            }
             case "getMyMemoryState": {
-                android.app.ActivityManager.RunningAppProcessInfo info =
-                        new android.app.ActivityManager.RunningAppProcessInfo(pkg, android.os.Process.myPid(), null);
-                info.uid = android.os.Process.myUid();
-                info.importance = android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+                boolean gms = ServiceBinding.providerCaller();
+                android.app.ActivityManager.RunningAppProcessInfo info = process(
+                        gms ? MiniRuntime.GMS_PACKAGE : pkg, Binder.getCallingPid());
                 info.lastTrimLevel = 0;
                 reply.writeNoException();
                 reply.writeTypedObject(info, 1);
-                return true;
-            }
-            case "startService": {
-                data.readStrongBinder();
-                Intent intent = data.readTypedObject(Intent.CREATOR);
-                ComponentName cn = startService(intent);
-                if (cn == null) Log.w(TAG, "startService: not an own service: " + intent);
-                reply.writeNoException();
-                reply.writeTypedObject(cn, 0);
-                return true;
-            }
-            case "stopService": {
-                data.readStrongBinder();
-                ServiceInfo info = ownService(data.readTypedObject(Intent.CREATOR));
-                reply.writeNoException();
-                reply.writeInt(info != null && stopService(info.name) ? 1 : 0);
-                return true;
-            }
-            case "stopServiceToken": { // stopSelf(startId): only the latest start stops the service
-                ComponentName cn = data.readTypedObject(ComponentName.CREATOR);
-                data.readStrongBinder();
-                int startId = data.readInt();
-                String cls = cn == null ? null : cn.getClassName();
-                Integer last = cls == null ? null : lastStartId.get(cls);
-                boolean stop = last != null && (startId < 0 || startId == last) && stopService(cls);
-                reply.writeNoException();
-                reply.writeBoolean(stop);
                 return true;
             }
             default:

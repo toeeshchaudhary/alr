@@ -2,196 +2,514 @@ package alr;
 
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ComponentInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.os.Binder;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.Parcelable;
 import android.util.Log;
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileReader;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.Set;
 
-/** Android 16 service dispatch for the per-launch GmsCore process. */
+/**
+ * Services and manifest receivers of the packages that run here: the hosted app and, when staged, microG in
+ * processes of its own. A package reaches all of its own components; another package's only when they are exported
+ * and the caller holds the permission they ask for. Isolated services are IsolatedServices' business.
+ */
 final class ServiceBinding {
-    private static final String AM = "android.app.IActivityManager";
-    private static final String PM = "android.content.pm.IPackageManager";
     private static final String TAG = "ALRServiceBinding";
-    private static int transaction(String iface, String method) {
-        try {
-            return (Integer) MiniRuntime.getStatic(Class.forName(iface+"$Stub"), "TRANSACTION_"+method);
-        } catch (Exception e) { return -1; }
-    }
-    private final int bind = transaction(AM,"bindService");
-    private final int bindInstance = transaction(AM,"bindServiceInstance");
-    private final int publish = transaction(AM,"publishService");
-    private final int unbind = transaction(AM,"unbindService");
-    private final int resolve = transaction(PM,"resolveService");
-    private final int getInfo = transaction(PM,"getServiceInfo");
-    private final CountDownLatch ready = new CountDownLatch(1);
-    private final Map<IBinder,Binding> bindings = new HashMap<>();
-    private final Map<String,String> actions = new HashMap<>();
-    private volatile Object thread;
-    private volatile Object compat;
+    private static final int BIND_AUTO_CREATE = 1, PROCESS_STATE_TOP = 2;
 
-    ServiceBinding() {
-        if (!MiniRuntime.microgStaged()) return;
-        try (BufferedReader r = new BufferedReader(new FileReader(MiniRuntime.GMS_DIR+"/actions.tsv"))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                String[] pair = line.split("\t",2);
-                if (pair.length == 2) actions.merge(pair[0], pair[1], (a,b) -> a.equals(b) ? a : "");
-            }
-        } catch (Exception e) { Log.e(TAG,"Cannot read provider actions",e); }
-    }
+    /** A package's process. Work for it waits until its application is bound. */
+    private static final class Proc {
+        final String pkg, name;
+        final Map<String, List<String>> actions; // "service|receiver action" -> classes
+        int pid;
+        Object thread, compat;
+        List<Work> waiting = new ArrayList<>();
 
-    boolean providerCaller() {
-        return MiniRuntime.microgStaged() && Integer.toString(Binder.getCallingPid())
-                .equals(System.getenv("ALR_MICROG_PID"));
-    }
-
-    void attached(Object proxy, Object compatibility, IBinder remote) throws Exception {
-        remote.linkToDeath(() -> {
-            synchronized (bindings) {
-                thread = null;
-                for (Binding b : bindings.values()) b.connect(null,true);
-                bindings.clear();
-            }
-        },0);
-        compat = compatibility;
-        thread = proxy;
-        ready.countDown();
-    }
-
-    private ServiceInfo lookup(Intent intent) {
-        if (intent == null || !MiniRuntime.microgStaged()) return null;
-        ComponentName component = intent.getComponent();
-        String pkg = component == null ? intent.getPackage() : component.getPackageName();
-        if (!MiniRuntime.GMS_PACKAGE.equals(pkg)) return null;
-        String name = component == null ? actions.get(intent.getAction()) : component.getClassName();
-        if (name == null || name.isEmpty()) return null;
-        PackageInfo archive = MiniRuntime.gmsPackageInfo();
-        if (archive == null || archive.services == null) return null;
-        for (ServiceInfo info : archive.services) {
-            // Until permission grants are brokered, refuse protected services.
-            if (name.equals(info.name) && info.exported && info.enabled && info.permission == null
-                    && info.applicationInfo.enabled && pkg.equals(info.packageName)
-                    && (info.flags & ServiceInfo.FLAG_ISOLATED_PROCESS) == 0) return info;
+        Proc(Proc main, String name) {
+            pkg = main.pkg;
+            actions = main.actions;
+            this.name = name;
         }
-        return null;
-    }
 
-    boolean packageTransaction(int code, Parcel data, Parcel reply) {
-        if (code != resolve && code != getInfo) return false;
-        Intent intent = code == resolve ? data.readTypedObject(Intent.CREATOR)
-                : new Intent().setComponent(data.readTypedObject(ComponentName.CREATOR));
-        if (code == resolve) data.readString();
-        data.readLong();
-        ServiceInfo info = data.readInt() == 0 ? lookup(intent) : null;
-        reply.writeNoException();
-        if (code == resolve) {
-            ResolveInfo result = null;
-            if (info != null) { result = new ResolveInfo(); result.serviceInfo = info; }
-            reply.writeTypedObject(result,0);
-        } else reply.writeTypedObject(info,0);
-        return true;
-    }
-
-    private static final class Binding {
-        final IBinder token = new Binder();
-        final IBinder connection;
-        final Intent intent;
-        Binding(IBinder connection, Intent intent) {
-            this.connection = connection;
-            this.intent = intent;
-        }
-        void connect(IBinder service, boolean dead) {
-            try {
-                Class<?> stub = Class.forName("android.app.IServiceConnection$Stub");
-                Object callback = stub.getMethod("asInterface",IBinder.class).invoke(null,connection);
-                Class.forName("android.app.IServiceConnection")
-                        .getMethod("connected",ComponentName.class,IBinder.class,boolean.class)
-                        .invoke(callback,intent.getComponent(),service,dead);
-            } catch (Exception e) { Log.w(TAG,"service callback failed",e); }
-        }
-    }
-
-    private boolean request(Intent intent, IBinder connection) {
-        ServiceInfo info = lookup(intent);
-        if (connection == null || info == null || providerCaller()) return false;
-        Binding b = new Binding(connection, intent.setComponent(new ComponentName(info.packageName,info.name)));
-        try {
-            if (!ready.await(5,TimeUnit.SECONDS)) return false;
-            Object target = thread;
-            if (target == null) return false;
-            Class<?> api = Class.forName("android.app.IApplicationThread");
-            synchronized (bindings) { bindings.put(b.token,b); }
-            api.getMethod("scheduleCreateService", IBinder.class,ServiceInfo.class,
-                    Class.forName("android.content.res.CompatibilityInfo"),int.class)
-                    .invoke(target,b.token,info,compat,2);
-            api.getMethod("scheduleBindService",IBinder.class,Intent.class,boolean.class,int.class,long.class)
-                    .invoke(target,b.token,b.intent,false,2,0L);
-            return true;
-        } catch (Exception e) {
-            synchronized (bindings) { bindings.remove(b.token); }
-            Log.w(TAG,"service scheduling failed",e);
-            try {
-                java.io.File[] fds = new java.io.File("/proc/self/fd").listFiles();
-                StringBuilder sb = new StringBuilder("open fds (" + (fds == null ? -1 : fds.length) + "):");
-                if (fds != null) for (java.io.File f : fds) {
-                    String t; try { t = java.nio.file.Files.readSymbolicLink(f.toPath()).toString(); } catch (Throwable x) { t = "?"; }
-                    if (t.contains("binder") || f.getName().equals("52") || t.contains("socket")) sb.append(" ").append(f.getName()).append("->").append(t);
+        Proc(String pkg, File table) {
+            this.pkg = name = pkg;
+            actions = new HashMap<>();
+            try (BufferedReader r = new BufferedReader(new FileReader(table))) {
+                for (String line; (line = r.readLine()) != null; ) { // kind, action, class
+                    String[] f = line.split("\t");
+                    if (f.length == 3) actions.computeIfAbsent(f[0] + " " + f[1], k -> new ArrayList<>()).add(f[2]);
                 }
-                Log.w(TAG, sb.toString());
-            } catch (Throwable ignored) {}
+            } catch (Exception e) { Log.e(TAG, "no component table for " + pkg, e); }
+        }
+    }
+
+    private interface Work { void run(Object thread, Object compat) throws Exception; }
+
+    /** One intent a service is bound with: its clients share the binder onBind() returned. */
+    private static final class Bound {
+        final Intent intent;
+        final Set<IBinder> connections = new LinkedHashSet<>();
+        IBinder service;
+        boolean requested, published, rebind;
+        Bound(Intent intent) { this.intent = intent; }
+    }
+
+    private static final class Record {
+        final String key;
+        final Proc proc;
+        final ServiceInfo info;
+        final ComponentName name;
+        final IBinder token = new Binder();
+        final Map<Intent.FilterComparison, Bound> bounds = new LinkedHashMap<>();
+        boolean created, started;
+        int lastStart;
+        Record(String key, Proc proc, ServiceInfo info) {
+            this.key = key;
+            this.proc = proc;
+            this.info = info;
+            name = new ComponentName(info.packageName, info.name);
+        }
+        boolean connected() {
+            for (Bound b : bounds.values()) if (!b.connections.isEmpty()) return true;
             return false;
         }
     }
 
-    boolean activityTransaction(int code, Parcel data, Parcel reply) {
-        if (code != bind && code != bindInstance && code != publish && code != unbind) return false;
-        data.enforceInterface(AM);
-        if (code == publish) {
-            IBinder token = data.readStrongBinder();
-            data.readTypedObject(Intent.CREATOR);
-            IBinder service = data.readStrongBinder();
-            Binding b;
-            synchronized (bindings) { b = bindings.get(token); }
-            if (providerCaller() && b != null) b.connect(service,false);
-            reply.writeNoException();
-        } else if (code == unbind) {
-            IBinder connection = data.readStrongBinder();
-            ArrayList<Binding> removed = new ArrayList<>();
-            synchronized (bindings) {
-                for (Binding b : bindings.values()) if (b.connection.equals(connection)) removed.add(b);
-                for (Binding b : removed) bindings.remove(b.token);
+    private static final Map<String, Proc> PROCS = new java.util.concurrent.ConcurrentHashMap<>(); // by process name
+    private static final Map<String, Record> RECORDS = new LinkedHashMap<>(); // also the lock for all state
+
+    static void init(String app) {
+        PROCS.put(app, new Proc(app, new File("/data/alr-framework/components.tsv")));
+        if (!MiniRuntime.microgStaged()) return;
+        Proc gms = new Proc(MiniRuntime.GMS_PACKAGE, new File(MiniRuntime.GMS_DIR, "components.tsv"));
+        gms.pid = Integer.parseInt(System.getenv("ALR_MICROG_PID"));
+        PROCS.put(gms.name, gms);
+    }
+
+    /** The microG process that is calling, or null. */
+    static String providerProcess() {
+        int pid = Binder.getCallingPid();
+        for (Proc p : PROCS.values()) if (p.pid == pid) return p.name;
+        return null;
+    }
+
+    static boolean providerCaller() { return providerProcess() != null; }
+
+    /** microG's processes by pid. */
+    static Map<Integer, String> providerProcesses() {
+        Map<Integer, String> all = new HashMap<>();
+        for (Proc p : PROCS.values()) if (p.pid != 0) all.put(p.pid, p.name);
+        return all;
+    }
+
+    /** Which of microG's processes hosts a component. DroidGuard's ("unstable") has to be a separate one: its
+     *  main thread waits for replies that come in on the main process's. The others live in the main process,
+     *  as all of the app's do. */
+    static String processOf(ComponentInfo info) {
+        return info.packageName.equals(MiniRuntime.GMS_PACKAGE) && info.processName != null
+                && info.processName.endsWith(".unstable") ? info.processName : info.packageName;
+    }
+
+    /** The process for a component; started when it is not there yet. */
+    private static Proc proc(ComponentInfo info) {
+        return PROCS.computeIfAbsent(processOf(info), name -> {
+            Proc p = new Proc(PROCS.get(info.packageName), name);
+            ProcessBuilder pb = IsolatedServices.sibling("--microg-service");
+            pb.environment().keySet().removeAll(List.of("ALR_PROCESS_UID", "ALR_PRIVATE_DATA", "ALR_SPLIT_NAMES"));
+            try {
+                Process process = pb.start();
+                p.pid = IsolatedServices.pid(process);
+                Log.i(TAG, "process " + p.pid + " for " + name);
+                Thread reaper = new Thread(() -> {
+                    try { Log.i(TAG, name + " ended with " + process.waitFor()); } catch (InterruptedException ignored) {}
+                    died(p);
+                }, "alr-microg-" + p.pid);
+                reaper.setDaemon(true);
+                reaper.start();
+            } catch (Exception e) {
+                Log.e(TAG, "cannot start " + name, e);
+                p.waiting = null; // as if it had died: calls to it go nowhere
             }
-            for (Binding b : removed) try {
-                Class<?> api = Class.forName("android.app.IApplicationThread");
-                api.getMethod("scheduleUnbindService",IBinder.class,Intent.class).invoke(thread,b.token,b.intent);
-                api.getMethod("scheduleStopService",IBinder.class).invoke(thread,b.token);
-            } catch (Exception e) { Log.w(TAG,"service teardown failed",e); }
-            reply.writeNoException();
-            reply.writeBoolean(!removed.isEmpty());
-        } else {
-            data.readStrongBinder();
-            data.readStrongBinder();
-            Intent intent = data.readTypedObject(Intent.CREATOR);
-            data.readString();
-            IBinder connection = data.readStrongBinder();
-            data.readLong();
-            String instance = code == bindInstance ? data.readString() : null;
-            data.readString();
-            int user = data.readInt();
-            boolean bound = user == 0 && instance == null && request(intent,connection);
-            reply.writeNoException();
-            reply.writeInt(bound ? 1 : 0);
+            return p;
+        });
+    }
+
+    static String callerPackage() { return providerCaller() ? MiniRuntime.GMS_PACKAGE : SystemStubs.pkg; }
+
+    /** The application of the named process was bound: what waited for it goes out, in order. */
+    static void attached(String process, Object thread, Object compat, IBinder remote) throws Exception {
+        Proc p = PROCS.get(process);
+        if (p == null) return;
+        remote.linkToDeath(() -> died(p), 0);
+        synchronized (RECORDS) {
+            p.thread = thread;
+            p.compat = compat;
+            List<Work> work = p.waiting;
+            p.waiting = null;
+            for (Work w : work) run(p, w);
         }
+    }
+
+    private static void died(Proc p) {
+        List<Record> lost = new ArrayList<>();
+        synchronized (RECORDS) {
+            p.thread = null;
+            p.waiting = null;
+            if (!p.name.equals(p.pkg)) PROCS.remove(p.name, p); // starts again when needed
+            RECORDS.values().removeIf(r -> r.proc == p && lost.add(r));
+        }
+        for (Record r : lost) for (Bound b : r.bounds.values())
+            for (IBinder c : b.connections) connected(c, r.name, null, true);
+    }
+
+    private static void run(Proc p, Work w) {
+        if (p.waiting != null) { p.waiting.add(w); return; }
+        if (p.thread == null) return; // died
+        try { w.run(p.thread, p.compat); } catch (Exception e) { Log.w(TAG, "call to " + p.pkg + " failed", e); }
+    }
+
+    private static Method api(String method, Class<?>... types) throws Exception {
+        return Class.forName("android.app.IApplicationThread").getMethod(method, types);
+    }
+
+    // ------------------------------------------------------------------ components
+
+    private static ComponentInfo component(String kind, String pkg, String cls) {
+        boolean service = kind.equals("service");
+        if (pkg.equals(SystemStubs.pkg)) {
+            ComponentInfo base = service ? MiniRuntime.hostedServices.get(cls) : MiniRuntime.hostedReceivers.get(cls);
+            if (base == null) return null;
+            ComponentInfo info = service ? new ServiceInfo((ServiceInfo) base) : new ActivityInfo((ActivityInfo) base);
+            info.applicationInfo = MiniRuntime.makeAppInfo(pkg, SystemStubs.apk);
+            return info;
+        }
+        PackageInfo gms = pkg.equals(MiniRuntime.GMS_PACKAGE) ? MiniRuntime.gmsPackageInfo() : null;
+        ComponentInfo[] all = gms == null ? null : service ? gms.services : gms.receivers;
+        if (all != null) for (ComponentInfo c : all) if (c.name.equals(cls)) return c;
+        return null;
+    }
+
+    /** The components an intent names or, within the package it names, matches by action. */
+    private static List<ComponentInfo> find(String kind, Intent intent, String caller) {
+        List<ComponentInfo> found = new ArrayList<>();
+        if (intent == null) return found;
+        ComponentName cn = intent.getComponent();
+        String pkg = cn != null ? cn.getPackageName() : intent.getPackage();
+        Proc p = pkg == null ? null : PROCS.get(pkg);
+        if (p == null) return found;
+        List<String> classes = cn != null ? List.of(cn.getClassName())
+                : p.actions.getOrDefault(kind + " " + intent.getAction(), List.of());
+        for (String cls : classes) {
+            ComponentInfo info = component(kind, pkg, cls);
+            if (info == null || !info.enabled || !info.applicationInfo.enabled) continue;
+            boolean service = info instanceof ServiceInfo;
+            if (service && (((ServiceInfo) info).flags & ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) continue;
+            String permission = service ? ((ServiceInfo) info).permission : ((ActivityInfo) info).permission;
+            if (!pkg.equals(caller) && (!info.exported || permission != null && SystemStubs.permission(permission, caller) != 0)) {
+                Log.i(TAG, caller + " may not use " + pkg + "/" + cls);
+                continue;
+            }
+            found.add(info);
+        }
+        return found;
+    }
+
+    /** One service for an intent; two that match equally well are nobody's. */
+    private static ServiceInfo lookup(Intent intent, String caller) {
+        List<ComponentInfo> found = find("service", intent, caller);
+        return found.size() == 1 ? (ServiceInfo) found.get(0) : null;
+    }
+
+    static ServiceInfo service(ComponentName cn) {
+        return cn == null ? null : lookup(new Intent().setComponent(cn), callerPackage());
+    }
+
+    static ActivityInfo receiver(ComponentName cn) {
+        List<ComponentInfo> found = cn == null ? List.of()
+                : find("receiver", new Intent().setComponent(cn), callerPackage());
+        return found.isEmpty() ? null : (ActivityInfo) found.get(0);
+    }
+
+    /** IPackageManager calls about components; false for anything else. */
+    static boolean packageTransaction(int code, Parcel data, Parcel reply) throws android.os.RemoteException {
+        String m = SystemStubs.methodName(SystemStubs.PM, code);
+        if (m == null) return false;
+        boolean services = m.equals("queryIntentServices");
+        if (!services && !m.equals("queryIntentReceivers") && !m.equals("resolveService")) return false;
+        Intent intent = data.readTypedObject(Intent.CREATOR); // (intent, resolvedType, flags, userId)
+        List<ResolveInfo> result = new ArrayList<>();
+        for (ComponentInfo c : find(m.equals("queryIntentReceivers") ? "receiver" : "service", intent, callerPackage())) {
+            ResolveInfo r = new ResolveInfo();
+            if (c instanceof ServiceInfo) r.serviceInfo = (ServiceInfo) c; else r.activityInfo = (ActivityInfo) c;
+            result.add(r);
+        }
+        reply.writeNoException();
+        if (m.equals("resolveService")) {
+            reply.writeTypedObject(result.isEmpty() ? null : result.get(0), 0);
+            return true;
+        }
+        try {
+            reply.writeTypedObject((Parcelable) Class.forName("android.content.pm.ParceledListSlice")
+                    .getConstructor(List.class).newInstance(result), Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
         return true;
+    }
+
+    // ------------------------------------------------------------------ services
+
+    private static Record record(ServiceInfo info, String instance) {
+        String key = info.packageName + "/" + info.name + "#" + instance;
+        return RECORDS.computeIfAbsent(key, k -> new Record(k, proc(info), info));
+    }
+
+    private static void create(Record r) {
+        if (r.created) return;
+        r.created = true;
+        run(r.proc, (thread, compat) -> api("scheduleCreateService", IBinder.class, ServiceInfo.class,
+                Class.forName("android.content.res.CompatibilityInfo"), int.class)
+                .invoke(thread, r.token, r.info, compat, PROCESS_STATE_TOP));
+    }
+
+    private static void ask(Record r, Bound b, boolean rebind) {
+        run(r.proc, (thread, compat) -> api("scheduleBindService", IBinder.class, Intent.class, boolean.class, int.class,
+                long.class).invoke(thread, r.token, b.intent, rebind, PROCESS_STATE_TOP, 0L));
+    }
+
+    /** onBind() for every intent that has a client and was not asked yet. */
+    private static void request(Record r) {
+        if (r.created) for (Bound b : r.bounds.values()) if (!b.requested && !b.connections.isEmpty()) {
+            b.requested = true;
+            ask(r, b, false);
+        }
+    }
+
+    /** Destroy a service nobody started or is connected to. */
+    private static void release(Record r) {
+        if (r.started || r.connected()) return;
+        RECORDS.remove(r.key);
+        if (r.created) run(r.proc, (thread, compat) -> api("scheduleStopService", IBinder.class).invoke(thread, r.token));
+    }
+
+    private static void connected(IBinder connection, ComponentName name, IBinder service, boolean dead) {
+        try {
+            Object callback = Class.forName("android.app.IServiceConnection$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, connection);
+            Class.forName("android.app.IServiceConnection")
+                    .getMethod("connected", ComponentName.class, IBinder.class, boolean.class)
+                    .invoke(callback, name, service, dead);
+        } catch (Exception e) { Log.w(TAG, "service callback failed", e); }
+    }
+
+    private static boolean bind(Intent intent, IBinder connection, long flags, String instance, String caller) {
+        ServiceInfo info = lookup(intent, caller);
+        if (info == null || connection == null) {
+            Log.i(TAG, "bind from " + caller + ": no service for " + intent);
+            return false;
+        }
+        IBinder service = null;
+        boolean ready;
+        Record r;
+        synchronized (RECORDS) {
+            r = record(info, instance);
+            // Under the resolved name: that is how the service reports back.
+            Intent resolved = new Intent(intent).setComponent(r.name);
+            Bound b = r.bounds.computeIfAbsent(new Intent.FilterComparison(resolved), k -> new Bound(resolved));
+            boolean first = b.connections.isEmpty();
+            b.connections.add(connection);
+            if ((flags & BIND_AUTO_CREATE) != 0) create(r);
+            request(r);
+            ready = b.published;
+            if (ready) {
+                service = b.service;
+                if (first && b.rebind) { b.rebind = false; ask(r, b, true); }
+            }
+        }
+        if (ready) connected(connection, r.name, service, false);
+        return true;
+    }
+
+    private static boolean unbind(IBinder connection) {
+        boolean found = false;
+        synchronized (RECORDS) {
+            for (Record r : new ArrayList<>(RECORDS.values())) {
+                boolean here = false;
+                for (Bound b : r.bounds.values()) {
+                    if (!b.connections.remove(connection)) continue;
+                    here = true;
+                    if (b.connections.isEmpty() && b.requested) run(r.proc, (thread, compat) ->
+                            api("scheduleUnbindService", IBinder.class, Intent.class).invoke(thread, r.token, b.intent));
+                }
+                if (here) release(r);
+                found |= here;
+            }
+        }
+        return found;
+    }
+
+    /** Null when there is no such service, or it is not the caller's to start. */
+    static ComponentName start(Intent intent, String caller) {
+        ServiceInfo info = lookup(intent, caller);
+        if (info == null) {
+            Log.w(TAG, "start from " + caller + ": no service for " + intent);
+            return null;
+        }
+        synchronized (RECORDS) {
+            Record r = record(info, null);
+            create(r);
+            request(r); // clients that did not want to create it
+            r.started = true;
+            int id = ++r.lastStart;
+            Intent copy = new Intent(intent).setComponent(r.name);
+            run(r.proc, (thread, compat) -> {
+                Object args = Class.forName("android.app.ServiceStartArgs")
+                        .getConstructor(boolean.class, int.class, int.class, Intent.class).newInstance(false, id, 0, copy);
+                List<Object> list = new ArrayList<>();
+                list.add(args);
+                Class<?> slice = Class.forName("android.content.pm.ParceledListSlice");
+                api("scheduleServiceArgs", IBinder.class, slice)
+                        .invoke(thread, r.token, slice.getConstructor(List.class).newInstance(list));
+            });
+            return r.name;
+        }
+    }
+
+    /** stopService(), or stopSelf(startId): then only the latest start stops the service. */
+    private static boolean stop(ServiceInfo info, int startId) {
+        if (info == null) return false;
+        synchronized (RECORDS) {
+            Record r = RECORDS.get(info.packageName + "/" + info.name + "#" + null);
+            if (r == null || !r.started || startId >= 0 && startId != r.lastStart) return false;
+            r.started = false;
+            release(r);
+            return true;
+        }
+    }
+
+    /** What an intent sent by `caller` starts in the manifests. Like Android since 8, only for broadcasts
+     *  that name their package. */
+    static void broadcast(Intent intent, String caller, int code, String resultData, Bundle extras) {
+        for (ComponentInfo c : find("receiver", intent, caller)) {
+            Intent copy = new Intent(intent).setComponent(new ComponentName(c.packageName, c.name));
+            synchronized (RECORDS) {
+                run(proc(c), (thread, compat) -> api("scheduleReceiver", Intent.class, ActivityInfo.class,
+                        Class.forName("android.content.res.CompatibilityInfo"), int.class, String.class, Bundle.class,
+                        boolean.class, boolean.class, int.class, int.class, int.class, String.class)
+                        .invoke(thread, copy, c, compat, code, resultData, extras, false, true, 0, PROCESS_STATE_TOP,
+                                -1, null));
+            }
+        }
+    }
+
+    private static Bound bound(IBinder token, Intent intent) {
+        for (Record r : RECORDS.values())
+            if (r.token == token && r.proc.pkg.equals(callerPackage())) return r.bounds.get(new Intent.FilterComparison(intent));
+        return null;
+    }
+
+    /** IActivityManager calls about services; false for anything else. */
+    static boolean activityCall(String m, Parcel data, Parcel reply) {
+        switch (m) {
+            case "bindService": case "bindServiceInstance": {
+                data.readStrongBinder();                 // caller
+                data.readStrongBinder();                 // activity token
+                Intent intent = data.readTypedObject(Intent.CREATOR);
+                data.readString();                       // resolvedType
+                IBinder connection = data.readStrongBinder();
+                long flags = data.readLong();
+                String instance = m.equals("bindServiceInstance") ? data.readString() : null;
+                boolean ok = bind(intent, connection, flags, instance, callerPackage());
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
+                return true;
+            }
+            case "unbindService": {
+                boolean found = unbind(data.readStrongBinder());
+                reply.writeNoException();
+                reply.writeBoolean(found);
+                return true;
+            }
+            case "publishService": {                     // (token, intent, service)
+                IBinder token = data.readStrongBinder();
+                Intent intent = data.readTypedObject(Intent.CREATOR);
+                IBinder service = data.readStrongBinder();
+                List<IBinder> waiting = new ArrayList<>();
+                synchronized (RECORDS) {
+                    Bound b = bound(token, intent);
+                    if (b != null && !b.published) {
+                        b.service = service;
+                        b.published = true;
+                        waiting.addAll(b.connections);
+                    }
+                }
+                for (IBinder c : waiting) connected(c, intent.getComponent(), service, false);
+                reply.writeNoException();
+                return true;
+            }
+            case "unbindFinished": {                     // onUnbind() asked for onRebind()
+                IBinder token = data.readStrongBinder();
+                Intent intent = data.readTypedObject(Intent.CREATOR);
+                synchronized (RECORDS) {
+                    Bound b = bound(token, intent);
+                    if (b != null) b.rebind = true;
+                }
+                reply.writeNoException();
+                return true;
+            }
+            case "peekService": {
+                Intent intent = data.readTypedObject(Intent.CREATOR);
+                ServiceInfo info = lookup(intent, callerPackage());
+                IBinder service = null;
+                synchronized (RECORDS) {
+                    Record r = info == null ? null : RECORDS.get(info.packageName + "/" + info.name + "#" + null);
+                    Bound b = r == null ? null
+                            : r.bounds.get(new Intent.FilterComparison(new Intent(intent).setComponent(r.name)));
+                    if (b != null) service = b.service;
+                }
+                reply.writeNoException();
+                reply.writeStrongBinder(service);
+                return true;
+            }
+            case "startService": {
+                data.readStrongBinder();
+                ComponentName cn = start(data.readTypedObject(Intent.CREATOR), callerPackage());
+                reply.writeNoException();
+                reply.writeTypedObject(cn, 0);
+                return true;
+            }
+            case "stopService": {
+                data.readStrongBinder();
+                boolean stopped = stop(lookup(data.readTypedObject(Intent.CREATOR), callerPackage()), -1);
+                reply.writeNoException();
+                reply.writeInt(stopped ? 1 : 0);
+                return true;
+            }
+            case "stopServiceToken": {
+                ComponentName cn = data.readTypedObject(ComponentName.CREATOR);
+                data.readStrongBinder();
+                boolean stopped = stop(service(cn), data.readInt());
+                reply.writeNoException();
+                reply.writeBoolean(stopped);
+                return true;
+            }
+            default:
+                return false;
+        }
     }
 }

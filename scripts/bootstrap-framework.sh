@@ -115,6 +115,8 @@ build_so "$ROOT/alr/platform/bootstrap/priority.c" "$OUT/libalr_priority.so" \
 build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
 build_so "$ROOT/alr/platform/bootstrap/surface_alr.c" "$OUT/libalr_surface.so" \
   -L"$S/system/lib64" -landroid -lnativewindow -Wl,-soname,libalr_surface.so
+build_so "$ROOT/alr/platform/bootstrap/bitmaps_alr.c" "$OUT/libalr_bitmaps.so" \
+  -Wl,--no-as-needed "$S/system/lib64/bootstrap/libdl.so" -Wl,-soname,libalr_bitmaps.so
 build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so
 build_so "$ROOT/alr/platform/bootstrap/selinux_shim.c" "$OUT/libselinux_shim.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/selinux_shim.map"
@@ -155,19 +157,13 @@ build_so "$ROOT/alr/platform/bootstrap/aaudio_alr.c" "$OUT/libaaudio.so" \
   "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" -I"$JNI_H" -I"$JNI_H/linux" \
   -U_FORTIFY_SOURCE -fvisibility=hidden -Wl,-soname,libaaudio.so
 
+# OpenSL ES plays through the libaaudio.so above.
+OPENSL_INC="${ALR_OPENSL_HEADERS:-$B/opensl}"
+[ -n "${ALR_OPENSL_HEADERS:-}" ] || ensure_opensl_headers "$OPENSL_INC"
+build_so "$ROOT/alr/platform/bootstrap/opensl_alr.c" "$OUT/libOpenSLES.so" -I"$OPENSL_INC" \
+  -U_FORTIFY_SOURCE -L"$OUT" -Wl,--no-as-needed -laaudio -Wl,-soname,libOpenSLES.so
+
 if [ "$ARM" = true ]; then
-  OPENSL_INC=""
-  if [ -n "${ALR_OPENSL_HEADERS:-}" ]; then
-    OPENSL_INC="$ALR_OPENSL_HEADERS"
-  elif [ "${ALR_BUILD_OPENSL:-0}" = 1 ]; then
-    OSINC="$B/opensl"
-    ensure_opensl_headers "$OSINC"
-    OPENSL_INC="$OSINC"
-  fi
-  if [ -n "$OPENSL_INC" ]; then
-    build_so "$ROOT/alr/platform/bootstrap/opensl_alr.c" "$OUT/libOpenSLES.so" \
-      -I"$OPENSL_INC" -Wl,-soname,libOpenSLES.so
-  fi
   HW="$S/vendor/lib64/hw"
   mkdir -p "$HW"
   build_so "$ROOT/alr/platform/bootstrap/mapper_alr.c" "$HW/mapper.alr.so" \

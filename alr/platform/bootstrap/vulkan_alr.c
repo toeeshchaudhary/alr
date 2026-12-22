@@ -652,6 +652,10 @@ static i32 wrap_vkCreateImage(void* device, const VkImageCreateInfo* pInfo,
 static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocator);
 static i32 wrap_vkBindImageMemory2(void* device, u32 count,
                                    const VkBindImageMemoryInfo* pInfos);
+typedef struct VkImportFenceFdInfoKHR VkImportFenceFdInfoKHR;
+static i32 wrap_vkImportFenceFdKHR(void* device, const VkImportFenceFdInfoKHR* info);
+typedef struct VkFenceGetFdInfoKHR VkFenceGetFdInfoKHR;
+static i32 wrap_vkGetFenceFdKHR(void* device, const VkFenceGetFdInfoKHR* info, i32* fd);
 static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFenceFd,
                                       VkSemaphore semaphore, VkFence fence);
 static i32 wrap_vkQueueSignalReleaseImageANDROID(void* queue, u32 waitCount,
@@ -671,6 +675,8 @@ static const struct {
     {"vkCreateImage", &g_real_vkCreateImage, (void*)wrap_vkCreateImage},
     {"vkDestroyImage", &g_real_vkDestroyImage, (void*)wrap_vkDestroyImage},
     {"vkBindImageMemory2", &g_real_vkBindImageMemory2, (void*)wrap_vkBindImageMemory2},
+    {"vkImportFenceFdKHR", NULLPTR, (void*)wrap_vkImportFenceFdKHR},
+    {"vkGetFenceFdKHR", NULLPTR, (void*)wrap_vkGetFenceFdKHR},
     {"vkAcquireImageANDROID", NULLPTR, (void*)wrap_vkAcquireImageANDROID},
     {"vkQueueSignalReleaseImageANDROID", NULLPTR, (void*)wrap_vkQueueSignalReleaseImageANDROID},
     {"vkGetSwapchainGrallocUsageANDROID", NULLPTR, (void*)wrap_vkGetSwapchainGrallocUsageANDROID},
@@ -710,25 +716,24 @@ static i32 wrap_vkEnumerateDeviceExtensionProperties(void* physdev, const char* 
     if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { unlock(); return rc; }
 
     /* Filtered list = driver list minus its KHR_swapchain/native_buffer entries,
-     * plus our VK_ANDROID_native_buffer advertisement. */
+     * plus the extensions answered in this file. */
     u32 out_n = 0;
-    int have_nb = 0;
-    static VkExtensionProperties filtered[MAX_EXTS + 1];
+    static VkExtensionProperties filtered[MAX_EXTS + 2];
     for (u32 i = 0; i < got; i++) {
         const char* n = g_exts[i].extensionName;
         if (str_eq(n, "VK_KHR_swapchain")) continue;
         if (str_eq(n, "VK_ANDROID_native_buffer")) continue;
+        if (str_eq(n, "VK_KHR_external_fence_fd")) continue;
         if (out_n < MAX_EXTS) filtered[out_n++] = g_exts[i];
     }
     /* spec version 11: AOSP struct carries usage3 + AHardwareBuffer* */
-    {
-        static const char nb[] = "VK_ANDROID_native_buffer";
-        for (usize i = 0; i < sizeof(nb); i++) filtered[out_n].extensionName[i] = nb[i];
-        filtered[out_n].specVersion = 11;
-        out_n++;
-        have_nb = 1;
+    static const struct { const char* name; u32 version; } own[] = {
+        {"VK_ANDROID_native_buffer", 11}, {"VK_KHR_external_fence_fd", 1}};
+    for (usize k = 0; k < sizeof(own) / sizeof(own[0]); k++, out_n++) {
+        usize i = 0;
+        do filtered[out_n].extensionName[i] = own[k].name[i]; while (own[k].name[i++]);
+        filtered[out_n].specVersion = own[k].version;
     }
-    (void)have_nb;
 
     if (!pProps) {
         *pCount = out_n;
@@ -759,6 +764,7 @@ static i32 wrap_vkCreateDevice(void* physdev, const VkDeviceCreateInfo* pInfo,
     for (u32 i = 0; i < info.enabledExtensionCount; i++) {
         const char* nm = info.ppEnabledExtensionNames[i];
         if (str_eq(nm, "VK_ANDROID_native_buffer")) continue;
+        if (str_eq(nm, "VK_KHR_external_fence_fd")) continue;
         names[n++] = nm;
     }
     info.enabledExtensionCount = n;
@@ -1321,6 +1327,46 @@ static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFen
     if (rc != VK_SUCCESS) { log_str("[alr-vk] acquire submit rc="); log_int(rc); log_str("\n"); }
     unlock();
     return rc;
+}
+
+/* VK_KHR_external_fence_fd, answered here because the host's sync files mean nothing in the guest. Android's
+ * loader needs it: it gives an application its "present finished" fence (VK_EXT_swapchain_maintenance1) by
+ * importing the release fence, and calls the import without checking that the driver has it. */
+struct VkImportFenceFdInfoKHR {
+    u32 sType; const void* pNext; VkFence fence; u32 flags; u32 handleType; i32 fd;
+};
+static i32 wrap_vkImportFenceFdKHR(void* device, const VkImportFenceFdInfoKHR* info) {
+    if (info->fd >= 0) {
+        sync_wait(info->fd, -1);
+        close(info->fd);
+    }
+    lock();
+    i32 rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (engine_init(device)) {
+        ensure_real(&g_real_vkQueueSubmit, "vkQueueSubmit");
+        if (g_real_vkQueueSubmit && g_queue0) rc = internal_submit(g_queue0, 0, NULLPTR, info->fence);
+    }
+    unlock();
+    return rc;
+}
+
+/* Exporting waits for the fence and hands out -1, which stands for a sync file that has signalled. As the
+ * extension asks, the export also resets the fence. */
+struct VkFenceGetFdInfoKHR { u32 sType; const void* pNext; VkFence fence; u32 handleType; };
+static i32 wrap_vkGetFenceFdKHR(void* device, const VkFenceGetFdInfoKHR* info, i32* fd) {
+    if (info->handleType != 8 /* SYNC_FD */) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    lock();
+    int ok = engine_init(device);
+    ensure_real(&g_real_vkWaitForFences, "vkWaitForFences");
+    ensure_real(&g_real_vkResetFences, "vkResetFences");
+    ok = ok && g_real_vkWaitForFences && g_real_vkResetFences;
+    unlock();
+    if (!ok) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    i32 rc = ((i32 (*)(void*, u32, const VkFence*, u32, u64))g_real_vkWaitForFences)(
+        device, 1, &info->fence, 1, ~0UL);
+    if (rc != VK_SUCCESS) return rc;
+    *fd = -1;
+    return ((i32 (*)(void*, u32, const VkFence*))g_real_vkResetFences)(device, 1, &info->fence);
 }
 
 static i32 wrap_vkQueueSignalReleaseImageANDROID(void* queue, u32 waitCount,

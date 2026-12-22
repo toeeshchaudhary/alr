@@ -89,6 +89,8 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.zygote", "zygote64");
     // libcutils ashmem (CursorWindow, SharedMemory) only uses memfd when this is set; there is no /dev/ashmem here.
     addz("sys.use_memfd", "true");
+    // PackageInstaller sessions take plain files instead of talking FileBridge over a socket.
+    addz("fw.revocable_fd", "true");
     addz("ro.dalvik.vm.native.bridge", "0");
     addz("ro.property_service.version", "2");
     addz("media.c2.hal.selection", "aidl"); // there is no hwservicemanager for the HIDL codecs

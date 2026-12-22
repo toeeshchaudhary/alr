@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 import android.view.View;
-import android.view.ViewGroup;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -27,7 +26,7 @@ final class BackStack {
         final IBinder token, resultTo;
         final String who;
         final int request;
-        boolean finished, started;
+        boolean finished, started, resumed, asking;
         Entry(IBinder token, IBinder resultTo, String who, int request) {
             this.token = token; this.resultTo = resultTo; this.who = who; this.request = request;
         }
@@ -57,11 +56,75 @@ final class BackStack {
         return null;
     }
 
-    /** True the first time an activity comes on screen: it still needs start and resume. */
-    static synchronized boolean start(Activity a) throws Exception {
-        if (a.isFinishing()) return false;
-        for (Entry e : stack) if (activity(record(e.token)) == a) return !e.started && (e.started = true);
-        return false;
+    private static synchronized Entry find(Activity a) throws Exception {
+        for (Entry e : stack) if (activity(record(e.token)) == a) return e;
+        return null;
+    }
+
+    /**
+     * Called for the activity on screen before each frame. When it has just come there, pause the one that was,
+     * and start or resume it: apps save in onPause, and refresh or go on in onResume. The covered activity is
+     * not stopped, because it may still show through. True the first time an activity is shown.
+     */
+    static boolean show(Activity a) {
+        try {
+            Entry shown = find(a);
+            if (shown == null || shown.resumed || shown.finished || shown.asking || a.isFinishing()) return false;
+            List<Entry> covered = new ArrayList<>();
+            synchronized (BackStack.class) {
+                for (Entry e : stack) if (e != shown && e.resumed) covered.add(e);
+            }
+            for (Entry e : covered) pause(e);
+            boolean first = !shown.started;
+            shown.started = shown.resumed = true;
+            Log.i(TAG, "on screen: " + a.getClass().getName());
+            if (first) start(a);
+            else resume(a);
+            return first;
+        } catch (Throwable t) {
+            Log.e(TAG, "java lifecycle failed", t);
+            return false;
+        }
+    }
+
+    private static void pause(Entry e) throws Exception {
+        if (!e.resumed) return;
+        e.resumed = false;
+        Activity a = activity(record(e.token));
+        if (a == null || a.isDestroyed()) return;
+        perform(a, "performTopResumedActivityChanged", new Class<?>[] {boolean.class, String.class}, false, "alr");
+        perform(a, "performPause", new Class<?>[0]);
+    }
+
+    private static void resume(Activity a) throws Exception {
+        perform(a, "performResume", new Class<?>[] {boolean.class, String.class}, false, "alr");
+        perform(a, "performTopResumedActivityChanged", new Class<?>[] {boolean.class, String.class}, true, "alr");
+    }
+
+    /**
+     * Activity.requestPermissions(). There is no permission dialog: the answer is what `alr grant` allowed. The
+     * activity is paused meanwhile as behind the real dialog, since many go on in the onResume that follows.
+     */
+    static void permissions(Activity a, int request, String[] names) {
+        try {
+            Entry e = find(a);
+            if (e != null) {
+                e.asking = true;
+                pause(e);
+            }
+            MiniRuntime.mainHandler().postDelayed(() -> {
+                try {
+                    if (e != null) e.asking = false; // show() resumes it
+                    if (a.isDestroyed()) return;
+                    int[] results = new int[names.length];
+                    for (int n = 0; n < names.length; n++) results[n] = SystemStubs.permission(names[n], SystemStubs.pkg);
+                    Intent result = new Intent();
+                    result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names);
+                    result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
+                    perform(a, "dispatchRequestPermissionsResult", new Class<?>[] {int.class, Intent.class}, request, result);
+                } catch (Throwable t) { Log.e(TAG, "permission result failed", t); }
+            }, 200);
+        } catch (Throwable t) { Log.e(TAG, "permission request failed", t); }
     }
 
     /** Activity.finish(). Runs inside the caller's binder call, so the work is posted. */
@@ -72,6 +135,12 @@ final class BackStack {
         if (e.resultTo != null && e.request >= 0) MiniRuntime.mainHandler().post(() -> deliver(e, code, data));
         if (topEntry() != e) destroyLater(e);
         return true;
+    }
+
+    /** An activity ALR does not have was asked for a result: answer as if the user had gone straight back. */
+    static void cancelled(IBinder resultTo, String who, int request) {
+        if (resultTo == null || request < 0) return;
+        MiniRuntime.mainHandler().post(() -> deliver(new Entry(null, resultTo, who, request), Activity.RESULT_CANCELED, null));
     }
 
     /** Activity.finishAffinity(): the activity and everything below it. */
@@ -133,11 +202,10 @@ final class BackStack {
      * enough: the perform methods around them also move fragments on and run the lifecycle callbacks that
      * androidx's Lifecycle (and all that observes it) lives on.
      */
-    static void resume(Activity a) throws Exception {
+    static void start(Activity a) throws Exception {
         perform(a, "performStart", new Class<?>[] {String.class}, "alr");
         new Instrumentation().callActivityOnPostCreate(a, null);
-        perform(a, "performResume", new Class<?>[] {boolean.class, String.class}, false, "alr");
-        perform(a, "performTopResumedActivityChanged", new Class<?>[] {boolean.class, String.class}, true, "alr");
+        resume(a);
     }
 
     private static void destroy(Entry e) {
@@ -151,7 +219,7 @@ final class BackStack {
             if (a == null) return;
             View decor = a.getWindow().peekDecorView();
             if (e.started) { // start and resume ran outside ActivityThread, so it would skip these
-                perform(a, "performPause", new Class<?>[0]);
+                pause(e);
                 perform(a, "performStop", new Class<?>[] {boolean.class, String.class}, false, "finish");
             }
             if (decor != null) SurfaceFeed.forget(decor);
@@ -161,13 +229,10 @@ final class BackStack {
                 m.invoke(thread(), record, true, false, "finish");
                 break;
             }
-            // Only the decor's children were attached (MiniRuntime.attachDecor).
-            if (decor instanceof ViewGroup) {
+            if (decor != null && decor.isAttachedToWindow()) { // by MiniRuntime.attachDecor
                 Method detach = View.class.getDeclaredMethod("dispatchDetachedFromWindow");
                 detach.setAccessible(true);
-                ViewGroup g = (ViewGroup) decor;
-                for (int i = 0; i < g.getChildCount(); i++)
-                    if (g.getChildAt(i).isAttachedToWindow()) detach.invoke(g.getChildAt(i));
+                detach.invoke(decor);
             }
             Log.i(TAG, "activity finished: " + a.getClass().getName());
         } catch (Throwable t) { Log.e(TAG, "activity destroy failed", t); }

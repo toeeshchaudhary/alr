@@ -32,11 +32,12 @@ static void alr_identity(void (*add)(const char *, const char *)) {
     }
 
     const char *abi = getenv("ALR_NATIVE_ABI");
-    int arm64 = abi && alr_streq(abi, "arm64-v8a");
+    const char *translator = getenv("ALR_TRANSLATOR"); // Tachyon is there for whoever needs it
+    int arm64 = (abi && alr_streq(abi, "arm64-v8a")) || (translator && alr_streq(translator, "1"));
     add("ro.product.cpu.abi", "x86_64");
     add("ro.product.cpu.abilist64", arm64 ? "x86_64,arm64-v8a" : "x86_64");
-    add("ro.product.cpu.abilist32", "x86");
-    add("ro.product.cpu.abilist", arm64 ? "x86_64,x86,arm64-v8a" : "x86_64,x86");
+    add("ro.product.cpu.abilist32", ""); // no 32-bit code runs here, as on current phones
+    add("ro.product.cpu.abilist", arm64 ? "x86_64,arm64-v8a" : "x86_64");
 
     const char *mode = getenv("ALR_IDENTITY");
     if (mode && alr_streq(mode, "emulator")) {

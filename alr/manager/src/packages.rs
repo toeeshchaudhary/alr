@@ -1,0 +1,325 @@
+//! The package desk: what a running app may ask of the package registry (java/alr/Packages.java).
+//!
+//! App stores install through Android's PackageInstaller. The app only delivers files and requests
+//! into a directory it can write; everything that counts happens on this side: the signature check
+//! and install of `alr install`, and the question to the user, drawn over the window where the app
+//! can neither see nor answer it.
+//!
+//! The directory belongs to the app, so nothing in it is trusted: it is held open from the start,
+//! entries are opened relative to it, links are never followed, and APKs are copied before they are
+//! looked at.
+
+use crate::{alr_root, cmd_uninstall, install_set, load_record, AppRecord};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------- the question to the user
+
+pub struct Prompt { pub title: String, pub lines: Vec<String>, pub yes: &'static str }
+
+static ASKED: Mutex<Option<(u64, Arc<Prompt>)>> = Mutex::new(None);
+static ANSWER: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+/// A window is there to ask in.
+static WINDOW: AtomicBool = AtomicBool::new(false);
+/// The app to start once this one has closed.
+static NEXT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn window_open(open: bool) { WINDOW.store(open, SeqCst); }
+pub fn asked() -> Option<(u64, Arc<Prompt>)> { ASKED.lock().unwrap().clone() }
+pub fn answer(id: u64, yes: bool) { *ANSWER.lock().unwrap() = Some((id, yes)); }
+pub fn next_app() -> Option<String> { NEXT.lock().unwrap().take() }
+
+fn ask(prompt: Prompt, stop: &AtomicBool) -> Result<bool, String> {
+    static COUNT: Mutex<u64> = Mutex::new(0);
+    // For unattended runs. Only the person starting ALR can set this.
+    if std::env::var("ALR_INSTALL_CONFIRM").as_deref() == Ok("yes") { return Ok(true); }
+    if !WINDOW.load(SeqCst) { return Err("no window to ask the user in".into()); }
+    let id = { let mut n = COUNT.lock().unwrap(); *n += 1; *n };
+    *ASKED.lock().unwrap() = Some((id, Arc::new(prompt)));
+    let yes = loop {
+        std::thread::sleep(Duration::from_millis(40));
+        if stop.load(SeqCst) || !WINDOW.load(SeqCst) { break false; }
+        if let Some((n, yes)) = ANSWER.lock().unwrap().take() { if n == id { break yes; } }
+    };
+    *ASKED.lock().unwrap() = None;
+    Ok(yes)
+}
+
+// ---------------------------------------------------------------------- the app's directory
+
+fn open_at(dir: &File, name: &str, flags: i32) -> std::io::Result<File> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let name = std::ffi::CString::new(name)?;
+    // SAFETY: a valid descriptor and string; the result is checked before it is owned.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn open_file(dir: &File, name: &str) -> std::io::Result<File> {
+    let f = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)?; // a FIFO must not hold us up
+    if f.metadata()?.is_file() { Ok(f) } else { Err(std::io::ErrorKind::InvalidInput.into()) }
+}
+
+fn open_dir(dir: &File, name: &str) -> std::io::Result<File> { open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY) }
+
+fn names(dir: &File) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().into_string().ok()).collect();
+    v.sort();
+    v
+}
+
+fn write_new(dir: &File, name: &str, text: &[u8]) -> std::io::Result<()> {
+    open_at(dir, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?.write_all(text)
+}
+
+fn unlink(dir: &File, name: &str) {
+    if let Ok(name) = std::ffi::CString::new(name) {
+        // SAFETY: as in open_at. Removes the entry itself, never what it points to.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0); }
+    }
+}
+
+// ---------------------------------------------------------------------- the desk
+
+pub struct Desk { stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+struct State {
+    app: AppRecord,
+    dir: File,
+    /// Copies of the APKs of the packages the app may see.
+    shown: PathBuf,
+    close: PathBuf,
+    stop: Arc<AtomicBool>,
+    /// Sessions whose install the user already agreed to, with the package they agreed to.
+    agreed: Vec<(String, String)>,
+}
+
+/// Open the desk for `app`. `data` is ALR's directory in the sysroot, `close` the file that ends the app.
+pub fn start(data: &Path, close: PathBuf, app: &AppRecord) -> Result<Desk, String> {
+    let fail = |what: &str, e: std::io::Error| format!("package desk: {what}: {e}");
+    let (path, shown) = (data.join("packages"), data.join("packages-shown"));
+    if path.symlink_metadata().is_ok() {
+        if path.is_symlink() { fs::remove_file(&path) } else { fs::remove_dir_all(&path) }.map_err(|e| fail("reset", e))?;
+    }
+    if shown.is_symlink() { fs::remove_file(&shown).map_err(|e| fail("reset", e))?; }
+    let dir = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p);
+    for p in [path.clone(), path.join("in"), path.join("out"), path.join("sessions")] { dir(&p).map_err(|e| fail("create", e))?; }
+    if !shown.is_dir() { dir(&shown).map_err(|e| fail("create", e))?; }
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut state = State {
+        app: app.clone(), dir: File::open(&path).map_err(|e| fail("open", e))?, shown, close, stop: stop.clone(), agreed: vec![],
+    };
+    state.publish()?;
+    let thread = std::thread::spawn(move || while !state.stop.load(SeqCst) {
+        state.serve();
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    Ok(Desk { stop, thread: Some(thread) })
+}
+
+fn mib(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1e6) }
+
+/// One line of plain text, whatever the app or its APK put there.
+fn plain(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff)).collect();
+    let mut short: String = s.trim().chars().take(60).collect();
+    if s.trim().chars().count() > 60 { short.push('…'); }
+    short
+}
+
+impl State {
+    fn has(&self, permission: &str) -> bool {
+        self.app.permissions.iter().any(|p| p.strip_prefix("android.permission.") == Some(permission))
+    }
+
+    /// Tell the app which other packages exist: all with QUERY_ALL_PACKAGES, otherwise those it installed.
+    fn publish(&self) -> Result<(), String> {
+        let mut list = String::new();
+        let mut keep = vec![];
+        for entry in fs::read_dir(alr_root().join("apps")).into_iter().flatten().flatten() {
+            let Ok(package) = entry.file_name().into_string() else { continue };
+            if package.starts_with('.') || package == self.app.package { continue; }
+            let Ok(rec) = load_record(&alr_root(), &package) else { continue };
+            if !self.has("QUERY_ALL_PACKAGES") && rec.installer.as_deref() != Some(&self.app.package) { continue; }
+            // Reading an APK checks its signature, which adds up over many: only look when there is a choice.
+            let is_base = |f: &&String| rec.apk_files.len() == 1
+                || alr_apk::analyze_apk(&entry.path().join("apks").join(f)).is_ok_and(|i| i.split.is_none());
+            let Some(base) = rec.apk_files.iter().find(is_base) else { continue };
+            let (from, name) = (entry.path().join("apks").join(base), format!("{package}-{}.apk", rec.updated_at));
+            let to = self.shown.join(&name);
+            let size = fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
+            if !to.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == size) {
+                let _ = fs::remove_file(&to);
+                let copied = File::open(&from).and_then(|mut f| std::io::copy(&mut f, &mut File::create_new(&to)?));
+                if let Err(e) = copied { eprintln!("alr: {package} is not shown to the app: {e}"); continue; }
+            }
+            list += &format!("{package}\t{name}\t{}\t{}\t{}\t{}\n", rec.version_code, rec.activity.as_deref().unwrap_or(""),
+                rec.installer.as_deref().unwrap_or(""), rec.updated_at);
+            keep.push(name);
+        }
+        for e in fs::read_dir(&self.shown).into_iter().flatten().flatten() {
+            if !keep.iter().any(|k| e.file_name() == k.as_str()) { let _ = fs::remove_file(e.path()); }
+        }
+        unlink(&self.dir, "list");
+        write_new(&self.dir, "list", list.as_bytes()).map_err(|e| format!("package desk: list: {e}"))
+    }
+
+    fn serve(&mut self) {
+        let Ok(requests) = open_dir(&self.dir, "in") else { return };
+        for name in names(&requests) {
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_digit()) { continue; } // still being written
+            let mut text = String::new();
+            let read = open_file(&requests, &name).and_then(|f| f.take(4096).read_to_string(&mut text));
+            unlink(&requests, &name);
+            let result = if read.is_err() { Err("unreadable request".into()) } else { self.handle(text.trim_end_matches('\n')) };
+            let line = match result {
+                Ok(Some(package)) => format!("ok\t{package}\n"),
+                Ok(None) => "aborted\tthe user said no\n".into(),
+                Err(e) => { eprintln!("alr: package request: {e}"); format!("failed\t{}\n", e.replace(['\n', '\t'], " ")) }
+            };
+            if let Ok(out) = open_dir(&self.dir, "out") {
+                if let Err(e) = write_new(&out, &name, line.as_bytes()) { eprintln!("alr: package desk: answer: {e}"); }
+            }
+        }
+    }
+
+    /// The package concerned, or None if the user said no.
+    fn handle(&mut self, request: &str) -> Result<Option<String>, String> {
+        let words: Vec<&str> = request.split('\t').collect();
+        match words[..] {
+            ["agree", session, package, label] => {
+                self.may_install()?;
+                let title = format!("Install {}?", plain(label));
+                if !self.ask(title, vec![plain(package)], "Install")? { return Ok(None); }
+                self.agreed.push((session.into(), package.into()));
+                Ok(Some(package.into()))
+            }
+            ["install", session] => { self.may_install()?; self.install(session) }
+            ["uninstall", package] => {
+                if !self.has("REQUEST_DELETE_PACKAGES") && !self.has("REQUEST_INSTALL_PACKAGES") {
+                    return Err("the app does not declare REQUEST_DELETE_PACKAGES".into());
+                }
+                if package == self.app.package { return Err("an app cannot remove itself while it runs".into()); }
+                let rec = load_record(&alr_root(), package)?;
+                if !self.ask(format!("Remove {}?", plain(&rec.label)), vec![plain(package), "Its data is kept.".into()], "Remove")? { return Ok(None); }
+                cmd_uninstall(package, false)?;
+                self.publish()?;
+                Ok(Some(package.into()))
+            }
+            ["launch", package] => {
+                let rec = load_record(&alr_root(), package)?;
+                if rec.activity.is_none() { return Err(format!("{package} has nothing to open")); }
+                *NEXT.lock().unwrap() = Some(rec.package.clone());
+                let _ = File::create_new(&self.close);
+                Ok(Some(rec.package))
+            }
+            _ => Err("unknown request".into()),
+        }
+    }
+
+    fn may_install(&self) -> Result<(), String> {
+        if self.has("REQUEST_INSTALL_PACKAGES") { Ok(()) } else { Err("the app does not declare REQUEST_INSTALL_PACKAGES".into()) }
+    }
+
+    fn ask(&self, title: String, mut lines: Vec<String>, yes: &'static str) -> Result<bool, String> {
+        lines.push(format!("Asked by {}", plain(&self.app.label)));
+        ask(Prompt { title, lines, yes }, &self.stop)
+    }
+
+    fn install(&mut self, session: &str) -> Result<Option<String>, String> {
+        let agreed = self.agreed.iter().position(|a| a.0 == session).map(|i| self.agreed.remove(i).1);
+        let from = open_dir(&self.dir, "sessions").and_then(|d| open_dir(&d, session)).map_err(|e| format!("session {session}: {e}"))?;
+        // From here on only our own copy counts; the app can no longer change it.
+        let root = alr_root();
+        let copy = Scratch::new(&root)?;
+        let mut paths = vec![];
+        for name in names(&from) {
+            let to = copy.0.join(format!("{}.apk", paths.len()));
+            open_file(&from, &name).and_then(|mut f| std::io::copy(&mut f, &mut File::create_new(&to)?))
+                .map_err(|e| format!("copy {}: {e}", plain(&name)))?;
+            paths.push(to);
+        }
+        if paths.is_empty() { return Err("the session has no APK".into()); }
+        let set = alr_apk::model::analyze_package(&paths, &crate::host_arch())?;
+        if set.package == self.app.package { return Err("an app cannot update itself while it runs; use alr install".into()); }
+        let size = paths.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+        let label = plain(set.label.as_deref().unwrap_or(&set.package));
+        let version = plain(set.version_name.as_deref().unwrap_or(""));
+        if agreed.as_deref() != Some(&set.package) {
+            let title = if load_record(&root, &set.package).is_ok() { format!("Update {label}?") } else { format!("Install {label}?") };
+            if !self.ask(title, vec![plain(&set.package), format!("Version {version}, {}", mib(size))], "Install")? { return Ok(None); }
+        }
+        // Names for the registry; a plain rename within our copy.
+        let mut named = vec![];
+        for part in set.all_apks() {
+            let to = copy.0.join(match &part.split { Some(s) => format!("split_{s}.apk"), None => format!("{}_{}.apk", set.package, set.version_code) });
+            fs::rename(&part.path, &to).map_err(|e| e.to_string())?;
+            named.push(to);
+        }
+        let rec = install_set(&named, Some(&self.app.package))?;
+        eprintln!("alr: {} installed {} {version}", self.app.package, rec.package);
+        self.publish()?;
+        Ok(Some(rec.package))
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(root: &Path) -> Result<Scratch, String> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = root.join(format!(".incoming-{}-{nanos}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        Ok(Scratch(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_and_paths_are_refused() {
+        let base = std::env::temp_dir().join(format!("alr-desk-{}", std::process::id()));
+        fs::create_dir_all(base.join("real")).unwrap();
+        fs::write(base.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), base.join("real/link")).unwrap();
+        std::os::unix::fs::symlink(&base, base.join("real/up")).unwrap();
+        fs::write(base.join("real/file"), "ok").unwrap();
+        let dir = File::open(base.join("real")).unwrap();
+        assert!(open_file(&dir, "file").is_ok());
+        assert!(open_file(&dir, "link").is_err(), "a link to a file elsewhere");
+        assert!(open_dir(&dir, "up").is_err(), "a link to a directory elsewhere");
+        for name in ["../secret", "..", ".", "", "/etc/passwd"] { assert!(open_file(&dir, name).is_err(), "{name:?}"); }
+        assert!(write_new(&dir, "link", b"y").is_err(), "never write through a link");
+        assert_eq!(fs::read(base.join("secret")).unwrap(), b"x");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn text_from_apps_is_tamed() {
+        assert_eq!(plain("  Good\u{202e}App\n "), "GoodApp");
+        assert_eq!(plain(&"x".repeat(99)).chars().count(), 61);
+    }
+}

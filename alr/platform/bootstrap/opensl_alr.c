@@ -1,265 +1,428 @@
-// Optional Android OpenSL ES output backend. One PCM buffer queue per player.
-// Bionic symbols are linked directly by the freestanding bootstrap compiler.
+/* libOpenSLES.so for a sysroot without audioserver: PCM buffer queue players on top of aaudio_alr.c, which
+ * converts rate and format, runs in real time and plays with `--audio` (silently without it).
+ * Not implemented: recording, players that decode a file or URI, effects, playback rate, position events. */
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "OpenSLES_Platform.h"
+#undef SL_API_DEPRECATED /* an attribute only clang knows */
+#define SL_API_DEPRECATED(level)
 #include "OpenSLES.h"
 
-typedef unsigned long word;
-extern void *calloc(word, word);
-extern void free(void *);
-extern void *memcpy(void *, const void *, word);
-extern int socket(int, int, int);
-extern int connect(int, const void *, unsigned);
-extern int bind(int, const void *, unsigned);
-extern long send(int, const void *, word, int);
-extern int close(int);
-extern int *__errno(void);
-extern int usleep(unsigned);
-extern int pthread_create(word *, const void *, void *(*)(void *), void *);
-extern int pthread_join(word, void **);
-extern word pthread_self(void);
-extern int pthread_detach(word);
-typedef struct { unsigned long storage[5]; } Mutex;
-extern int pthread_mutex_lock(Mutex *);
-extern int pthread_mutex_unlock(Mutex *);
+typedef struct Stream Stream;
+typedef struct Builder Builder;
+extern int32_t AAudio_createStreamBuilder(Builder **);
+extern int32_t AAudioStreamBuilder_openStream(Builder *, Stream **);
+extern int32_t AAudioStreamBuilder_delete(Builder *);
+extern void AAudioStreamBuilder_setSampleRate(Builder *, int32_t);
+extern void AAudioStreamBuilder_setChannelCount(Builder *, int32_t);
+extern void AAudioStreamBuilder_setFormat(Builder *, int32_t);
+extern int32_t AAudioStream_requestStart(Stream *);
+extern int32_t AAudioStream_close(Stream *);
+extern int32_t AAudioStream_write(Stream *, const void *, int32_t, int64_t);
 
-#define IID(name, id) static const struct SLInterfaceID_ name##_id = {id}; \
-    const SLInterfaceID SL_IID_##name = &name##_id
-IID(ENGINE, 1);
-IID(PLAY, 2);
-IID(BUFFERQUEUE, 3);
-IID(ANDROIDSIMPLEBUFFERQUEUE, 4);
-IID(ANDROIDCONFIGURATION, 5);
-IID(RECORD, 6);
-IID(VOLUME, 7);
-IID(OUTPUTMIX, 8);
-IID(OBJECT, 9);
+/* Every id the platform's library exports: an application that links one we do not serve must still load. */
+#define IDS(X) X(NULL) X(OBJECT) X(ENGINE) X(PLAY) X(BUFFERQUEUE) X(ANDROIDSIMPLEBUFFERQUEUE) X(VOLUME) \
+    X(ANDROIDCONFIGURATION) X(EFFECTSEND) X(OUTPUTMIX) X(3DCOMMIT) X(3DDOPPLER) X(3DGROUPING) X(3DLOCATION) \
+    X(3DMACROSCOPIC) X(3DSOURCE) X(ANDROIDACOUSTICECHOCANCELLATION) X(ANDROIDAUTOMATICGAINCONTROL) \
+    X(ANDROIDBUFFERQUEUESOURCE) X(ANDROIDEFFECT) X(ANDROIDEFFECTCAPABILITIES) X(ANDROIDEFFECTSEND) \
+    X(ANDROIDNOISESUPPRESSION) X(AUDIODECODERCAPABILITIES) X(AUDIOENCODER) X(AUDIOENCODERCAPABILITIES) \
+    X(AUDIOIODEVICECAPABILITIES) X(BASSBOOST) X(DEVICEVOLUME) X(DYNAMICINTERFACEMANAGEMENT) X(DYNAMICSOURCE) \
+    X(ENGINECAPABILITIES) X(ENVIRONMENTALREVERB) X(EQUALIZER) X(LED) X(METADATAEXTRACTION) X(METADATATRAVERSAL) \
+    X(MIDIMESSAGE) X(MIDIMUTESOLO) X(MIDITEMPO) X(MIDITIME) X(MUTESOLO) X(PITCH) X(PLAYBACKRATE) \
+    X(PREFETCHSTATUS) X(PRESETREVERB) X(RATEPITCH) X(RECORD) X(SEEK) X(THREADSYNC) X(VIBRA) X(VIRTUALIZER) \
+    X(VISUALIZATION)
+#define NUMBER(name) ID_##name,
+enum { IDS(NUMBER) ID_COUNT };
+#define DEFINE(name) static const struct SLInterfaceID_ id_##name = {.time_low = 0xa15e0000u + ID_##name}; \
+    const SLInterfaceID SL_IID_##name = &id_##name;
+IDS(DEFINE)
 
 enum Kind { ENGINE, MIX, PLAYER };
+enum { U8, S16, S24, S32, FLOAT };
 typedef struct Object Object;
 typedef struct { const void *table; Object *owner; } Interface;
-typedef struct { void *bytes; unsigned size, offset; } Block;
+typedef struct { const uint8_t *bytes; uint32_t size, offset; } Block;
 struct Object {
-    Interface object, engine, play, queue;
+    Interface object, engine, mix, play, queue, volume, config, send;
     enum Kind kind;
-    unsigned realized, state, capacity, head, count, index;
-    unsigned stopping, self_destroy;
-    Mutex mutex;
-    word thread;
-    int fd;
-    Block blocks[32];
+    int realized;
+    slObjectCallback object_cb;
+    void *object_ctx;
+    /* players: */
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    pthread_t thread;
+    Stream *stream;
+    uint32_t rate, channels, format, sample_bytes, state, events;
+    Block *blocks;              /* the application's memory, its own again after the buffer callback */
+    uint32_t capacity, head, count, index;
+    uint64_t frames;            /* played since the last stop */
+    int stopping, self_destroy, mute, stereo;
+    SLmillibel level;
+    SLpermille position;
     slBufferQueueCallback callback;
     void *context;
 };
 #define OWNER(itf) (((const Interface *)(itf))->owner)
-#define LOCK(p) pthread_mutex_lock(&(p)->mutex)
-#define UNLOCK(p) pthread_mutex_unlock(&(p)->mutex)
-
-static void clear_locked(Object *p) {
-    while (p->count) {
-        free(p->blocks[p->head].bytes);
-        p->head = (p->head + 1) % p->capacity;
-        --p->count;
-    }
-    p->index = 0;
-}
+#define LOCK(p) pthread_mutex_lock(&(p)->lock)
+#define UNLOCK(p) pthread_mutex_unlock(&(p)->lock)
 
 static void dispose(Object *p) {
-    clear_locked(p);
-    if (p->fd >= 0) close(p->fd);
+    if (p->stream) AAudioStream_close(p->stream);
+    if (p->kind == PLAYER) {
+        pthread_cond_destroy(&p->wake);
+        pthread_mutex_destroy(&p->lock);
+    }
+    free(p->blocks);
     free(p);
+}
+
+static float sample(uint32_t format, const uint8_t *s) {
+    switch (format) {
+    case U8: return (s[0] - 128) / 128.0f;
+    case S16: { int16_t v; memcpy(&v, s, 2); return v / 32768.0f; }
+    case S24: return (float)(int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24) / 2147483648.0f;
+    case S32: { int32_t v; memcpy(&v, s, 4); return (float)v / 2147483648.0f; }
+    default: { float v; memcpy(&v, s, 4); return v; }
+    }
+}
+
+/* Level in millibel to a factor, 10^(level / 2000), without libm. */
+static float gain(int level) {
+    double factor = 1, power = 0.99884937407; /* one millibel down */
+    for (unsigned n = level < 0 ? -level : 0; n; n >>= 1, power *= power)
+        if (n & 1) factor *= power;
+    return (float)factor;
+}
+
+/* Take up to `room` frames from the front of the queue. Called with the lock held. */
+static uint32_t take(Object *p, float *out, uint32_t room, int *finished) {
+    Block *b = &p->blocks[p->head];
+    uint32_t width = p->sample_bytes * p->channels, n = (b->size - b->offset) / width;
+    if (n > room) n = room;
+    float g[2] = {p->mute || p->level == SL_MILLIBEL_MIN ? 0 : gain(p->level)};
+    g[1] = g[0];
+    if (p->stereo && p->channels == 2) {
+        if (p->position > 0) g[0] *= (1000 - p->position) / 1000.0f;
+        else g[1] *= (1000 + p->position) / 1000.0f;
+    }
+    const uint8_t *s = b->bytes + b->offset;
+    for (uint32_t i = 0; i < n * p->channels; i++, s += p->sample_bytes)
+        out[i] = sample(p->format, s) * g[p->channels == 2 ? i & 1 : 0];
+    b->offset += n * width;
+    p->frames += n;
+    *finished = b->size - b->offset < width;
+    if (*finished) {
+        p->head = (p->head + 1) % p->capacity;
+        p->count--;
+        p->index++;
+    }
+    return n;
 }
 
 static void *pump(void *arg) {
     Object *p = arg;
-    for (;;) {
-        LOCK(p);
-        if (p->stopping) {
-            int self = p->self_destroy;
-            UNLOCK(p);
-            if (self) dispose(p);
-            return 0;
-        }
-        if (!p->count || p->state != SL_PLAYSTATE_PLAYING) {
-            UNLOCK(p);
-            usleep(2000);
+    uint32_t room = p->rate / 100; /* 10 ms, so pausing is prompt */
+    float *out = malloc(sizeof(float) * room * p->channels);
+    LOCK(p);
+    while (!p->stopping) {
+        if (!out || !p->count || p->state != SL_PLAYSTATE_PLAYING) {
+            pthread_cond_wait(&p->wake, &p->lock);
             continue;
         }
-        Block *b = &p->blocks[p->head];
-        if (b->offset < b->size) {
-            // Pace at most 10 ms at a time, rechecking play state and queue
-            // ownership after every sleep. Clear may free the block meanwhile.
-            unsigned chunk = b->size - b->offset;
-            if (chunk > 1920) chunk = 1920;
-            long sent = send(p->fd, (char *)b->bytes + b->offset, chunk, 0x40);
-            if (sent != chunk) {
-                int err = *__errno();
-                if (err != 11 /* EAGAIN */ && err != 4 /* EINTR */)
-                    p->state = SL_PLAYSTATE_STOPPED;
-                UNLOCK(p);
-                usleep(2000);
-                continue;
-            }
-            b->offset += chunk;
-            UNLOCK(p);
-            usleep((word)chunk * 1000000 / 192000);
-            continue;
-        }
-        free(b->bytes);
-        p->head = (p->head + 1) % p->capacity;
-        p->count--;
-        p->index++;
-        slBufferQueueCallback cb = p->callback;
+        int finished;
+        uint32_t n = take(p, out, room, &finished);
+        slBufferQueueCallback cb = finished ? p->callback : 0;
         void *ctx = p->context;
         UNLOCK(p);
+        /* Returns when there is room, which paces this thread to real time. */
+        if (n) AAudioStream_write(p->stream, out, n, 1000000000LL);
         if (cb) cb((SLBufferQueueItf)&p->queue, ctx);
+        LOCK(p);
     }
-}
-
-static SLresult enqueue(SLBufferQueueItf itf, const void *data, SLuint32 size) {
-    if (!data || !size || size % 4 || size > 65536) return SL_RESULT_PARAMETER_INVALID;
-    Object *p = OWNER(itf);
-    LOCK(p);
-    if (p->count == p->capacity) { UNLOCK(p); return SL_RESULT_BUFFER_INSUFFICIENT; }
-    void *copy = calloc(1, size);
-    if (!copy) { UNLOCK(p); return SL_RESULT_MEMORY_FAILURE; }
-    memcpy(copy, data, size);
-    p->blocks[(p->head + p->count) % p->capacity] = (Block){copy, size, 0};
-    p->count++;
+    int self = p->self_destroy;
     UNLOCK(p);
-    return SL_RESULT_SUCCESS;
+    free(out);
+    if (self) dispose(p);
+    return 0;
 }
 
+/* ---- buffer queue ---- */
+static SLresult enqueue(SLBufferQueueItf itf, const void *data, SLuint32 size) {
+    if (!data || !size) return SL_RESULT_PARAMETER_INVALID;
+    Object *p = OWNER(itf);
+    SLresult r = SL_RESULT_BUFFER_INSUFFICIENT;
+    LOCK(p);
+    if (p->count < p->capacity) {
+        p->blocks[(p->head + p->count++) % p->capacity] = (Block){data, size, 0};
+        pthread_cond_signal(&p->wake);
+        r = SL_RESULT_SUCCESS;
+    }
+    UNLOCK(p);
+    return r;
+}
 static SLresult clear(SLBufferQueueItf itf) {
     Object *p = OWNER(itf);
-    LOCK(p); clear_locked(p); UNLOCK(p);
+    LOCK(p);
+    p->count = p->index = 0;
+    UNLOCK(p);
     return SL_RESULT_SUCCESS;
 }
 static SLresult queue_state(SLBufferQueueItf itf, SLBufferQueueState *out) {
     if (!out) return SL_RESULT_PARAMETER_INVALID;
     Object *p = OWNER(itf);
-    LOCK(p); *out = (SLBufferQueueState){p->count, p->index}; UNLOCK(p);
+    LOCK(p);
+    *out = (SLBufferQueueState){p->count, p->index};
+    UNLOCK(p);
     return SL_RESULT_SUCCESS;
 }
 static SLresult register_cb(SLBufferQueueItf itf, slBufferQueueCallback cb, void *ctx) {
     Object *p = OWNER(itf);
-    LOCK(p); p->callback = cb; p->context = ctx; UNLOCK(p);
-    return SL_RESULT_SUCCESS;
-}
-static SLresult set_play(SLPlayItf itf, SLuint32 state) {
-    if (state < 1 || state > 3) return SL_RESULT_PARAMETER_INVALID;
-    Object *p = OWNER(itf);
-    LOCK(p); p->state = state; UNLOCK(p);
-    return SL_RESULT_SUCCESS;
-}
-static SLresult get_play(SLPlayItf itf, SLuint32 *out) {
-    if (!out) return SL_RESULT_PARAMETER_INVALID;
-    Object *p = OWNER(itf);
-    LOCK(p); *out = p->state; UNLOCK(p);
+    LOCK(p);
+    p->callback = cb;
+    p->context = ctx;
+    UNLOCK(p);
     return SL_RESULT_SUCCESS;
 }
 
-static SLresult realize(SLObjectItf itf, SLboolean async) {
-    if (async) return SL_RESULT_FEATURE_UNSUPPORTED;
-    OWNER(itf)->realized = 1;
+/* ---- play ---- */
+static SLresult set_play(SLPlayItf itf, SLuint32 state) {
+    if (state < SL_PLAYSTATE_STOPPED || state > SL_PLAYSTATE_PLAYING) return SL_RESULT_PARAMETER_INVALID;
+    Object *p = OWNER(itf);
+    LOCK(p);
+    p->state = state;
+    if (state == SL_PLAYSTATE_STOPPED) p->frames = 0;
+    pthread_cond_signal(&p->wake);
+    UNLOCK(p);
     return SL_RESULT_SUCCESS;
+}
+#define GET(name, itf_type, type, expr) \
+    static SLresult name(itf_type itf, type *out) { \
+        if (!out) return SL_RESULT_PARAMETER_INVALID; \
+        Object *p = OWNER(itf); \
+        LOCK(p); *out = (expr); UNLOCK(p); \
+        return SL_RESULT_SUCCESS; \
+    }
+GET(get_play, SLPlayItf, SLuint32, p->state)
+GET(get_duration, SLPlayItf, SLmillisecond, SL_TIME_UNKNOWN)
+GET(get_position, SLPlayItf, SLmillisecond, (SLmillisecond)(p->frames * 1000 / p->rate))
+GET(get_events, SLPlayItf, SLuint32, p->events)
+static SLresult play_cb(SLPlayItf itf, slPlayCallback cb, void *ctx) {
+    (void)itf; (void)cb; (void)ctx; /* a buffer queue has no end to report */
+    return SL_RESULT_SUCCESS;
+}
+static SLresult set_events(SLPlayItf itf, SLuint32 mask) {
+    OWNER(itf)->events = mask;
+    return SL_RESULT_SUCCESS;
+}
+
+/* ---- volume ---- */
+static SLresult set_level(SLVolumeItf itf, SLmillibel level) {
+    if (level > 0) return SL_RESULT_PARAMETER_INVALID;
+    OWNER(itf)->level = level;
+    return SL_RESULT_SUCCESS;
+}
+static SLresult set_mute(SLVolumeItf itf, SLboolean on) {
+    OWNER(itf)->mute = on != 0;
+    return SL_RESULT_SUCCESS;
+}
+static SLresult enable_stereo(SLVolumeItf itf, SLboolean on) {
+    OWNER(itf)->stereo = on != 0;
+    return SL_RESULT_SUCCESS;
+}
+static SLresult set_stereo(SLVolumeItf itf, SLpermille position) {
+    if (position < -1000 || position > 1000) return SL_RESULT_PARAMETER_INVALID;
+    OWNER(itf)->position = position;
+    return SL_RESULT_SUCCESS;
+}
+GET(get_level, SLVolumeItf, SLmillibel, p->level)
+GET(get_max_level, SLVolumeItf, SLmillibel, 0)
+GET(get_mute, SLVolumeItf, SLboolean, p->mute)
+GET(stereo_enabled, SLVolumeItf, SLboolean, p->stereo)
+GET(get_stereo, SLVolumeItf, SLpermille, p->position)
+
+/* ---- Android configuration: stream type and performance mode mean nothing here ---- */
+static SLresult set_config(const void *itf, const SLchar *key, const void *value, SLuint32 size) {
+    (void)itf; (void)size;
+    return key && value ? SL_RESULT_SUCCESS : SL_RESULT_PARAMETER_INVALID;
+}
+
+/* ---- object ---- */
+static SLresult open_stream(Object *p) {
+    Builder *b;
+    if (AAudio_createStreamBuilder(&b)) return SL_RESULT_MEMORY_FAILURE;
+    AAudioStreamBuilder_setSampleRate(b, p->rate);
+    AAudioStreamBuilder_setChannelCount(b, p->channels);
+    AAudioStreamBuilder_setFormat(b, 2 /* float */);
+    int32_t r = AAudioStreamBuilder_openStream(b, &p->stream);
+    AAudioStreamBuilder_delete(b);
+    if (r) return SL_RESULT_CONTENT_UNSUPPORTED;
+    AAudioStream_requestStart(p->stream);
+    return pthread_create(&p->thread, 0, pump, p) ? SL_RESULT_RESOURCE_ERROR : SL_RESULT_SUCCESS;
+}
+static SLresult realize(SLObjectItf itf, SLboolean async) {
+    Object *p = OWNER(itf);
+    if (p->realized) return SL_RESULT_PRECONDITIONS_VIOLATED;
+    SLresult r = p->kind == PLAYER ? open_stream(p) : SL_RESULT_SUCCESS;
+    p->realized = r == SL_RESULT_SUCCESS;
+    if (!async) return r;
+    if (p->object_cb)
+        p->object_cb(itf, p->object_ctx, SL_OBJECT_EVENT_ASYNC_TERMINATION, r,
+                     p->realized ? SL_OBJECT_STATE_REALIZED : SL_OBJECT_STATE_UNREALIZED, 0);
+    return SL_RESULT_SUCCESS;
+}
+static SLresult resume(SLObjectItf itf, SLboolean async) {
+    (void)itf; (void)async;
+    return SL_RESULT_PRECONDITIONS_VIOLATED; /* nothing is ever suspended */
 }
 static SLresult object_state(SLObjectItf itf, SLuint32 *out) {
     if (!out) return SL_RESULT_PARAMETER_INVALID;
     *out = OWNER(itf)->realized ? SL_OBJECT_STATE_REALIZED : SL_OBJECT_STATE_UNREALIZED;
     return SL_RESULT_SUCCESS;
 }
+static SLresult object_cb(SLObjectItf itf, slObjectCallback cb, void *ctx) {
+    OWNER(itf)->object_cb = cb;
+    OWNER(itf)->object_ctx = ctx;
+    return SL_RESULT_SUCCESS;
+}
+static const Interface *interface(const Object *p, SLInterfaceID id) {
+    if (id == SL_IID_OBJECT) return &p->object;
+    if (p->kind == ENGINE) return id == SL_IID_ENGINE ? &p->engine : 0;
+    if (p->kind == MIX) return id == SL_IID_OUTPUTMIX ? &p->mix : 0;
+    if (id == SL_IID_PLAY) return &p->play;
+    if (id == SL_IID_BUFFERQUEUE || id == SL_IID_ANDROIDSIMPLEBUFFERQUEUE) return &p->queue;
+    if (id == SL_IID_VOLUME) return &p->volume;
+    if (id == SL_IID_ANDROIDCONFIGURATION) return &p->config;
+    if (id == SL_IID_EFFECTSEND) return &p->send;
+    return 0;
+}
 static SLresult get_interface(SLObjectItf itf, SLInterfaceID id, void *out) {
     if (!out || !id) return SL_RESULT_PARAMETER_INVALID;
     Object *p = OWNER(itf);
-    void **ret = out;
+    const Interface **ret = out;
     *ret = 0;
-    if (!p->realized) return SL_RESULT_PRECONDITIONS_VIOLATED;
-    if (id == SL_IID_ENGINE && p->kind == ENGINE) *ret = &p->engine;
-    if (id == SL_IID_PLAY && p->kind == PLAYER) *ret = &p->play;
-    if ((id == SL_IID_BUFFERQUEUE || id == SL_IID_ANDROIDSIMPLEBUFFERQUEUE)
-            && p->kind == PLAYER) *ret = &p->queue;
+    if (!p->realized && id != SL_IID_ANDROIDCONFIGURATION && id != SL_IID_OBJECT) return SL_RESULT_PRECONDITIONS_VIOLATED;
+    *ret = interface(p, id);
     return *ret ? SL_RESULT_SUCCESS : SL_RESULT_FEATURE_UNSUPPORTED;
 }
 static void destroy(SLObjectItf itf) {
     Object *p = OWNER(itf);
-    if (p->kind == PLAYER) {
-        int self = pthread_self() == p->thread;
-        LOCK(p); p->self_destroy = self; p->stopping = 1; UNLOCK(p);
-        if (self) { pthread_detach(pthread_self()); return; }
+    if (p->kind == PLAYER && p->realized) {
+        /* From inside the buffer callback, the pump frees the player when it gets back. */
+        int self = pthread_equal(pthread_self(), p->thread);
+        if (self) pthread_detach(p->thread);
+        LOCK(p);
+        p->self_destroy = self;
+        p->stopping = 1;
+        pthread_cond_signal(&p->wake);
+        UNLOCK(p);
+        if (self) return;
         pthread_join(p->thread, 0);
     }
     dispose(p);
 }
 
-static SLresult create(SLObjectItf *, enum Kind, unsigned);
-static SLresult player(SLEngineItf e, SLObjectItf *out, SLDataSource *src,
-                       SLDataSink *sink, SLuint32 n, const SLInterfaceID *ids,
-                       const SLboolean *required) {
-    if (!src || !src->pLocator || !src->pFormat) return SL_RESULT_PARAMETER_INVALID;
-    SLDataFormat_PCM *fmt = src->pFormat;
-    SLDataLocator_BufferQueue *q = src->pLocator;
-    if ((q->locatorType != SL_DATALOCATOR_BUFFERQUEUE && q->locatorType != 0x800007bd)
-        || !q->numBuffers || q->numBuffers > 32 || fmt->formatType != SL_DATAFORMAT_PCM
-        || fmt->samplesPerSec != SL_SAMPLINGRATE_48 || fmt->numChannels != 2
-        || fmt->bitsPerSample != 16 || fmt->containerSize != 16
-        || fmt->endianness != SL_BYTEORDER_LITTLEENDIAN) return SL_RESULT_CONTENT_UNSUPPORTED;
-    for (unsigned i = 0; i < n; i++)
-        if (required && required[i] && ids[i] != SL_IID_PLAY && ids[i] != SL_IID_BUFFERQUEUE
-            && ids[i] != SL_IID_ANDROIDSIMPLEBUFFERQUEUE) return SL_RESULT_FEATURE_UNSUPPORTED;
-    return create(out, PLAYER, q->numBuffers);
-}
-static SLresult mix(SLEngineItf e, SLObjectItf *out, SLuint32 n,
-                    const SLInterfaceID *ids, const SLboolean *required) {
-    return create(out, MIX, 0);
-}
+/* ---- creation ---- */
 static SLresult unsupported(void) { return SL_RESULT_FEATURE_UNSUPPORTED; }
 static void noop(void) {}
-// Fill unsupported slots so optional API calls fail without a null branch.
-static SLresult create(SLObjectItf *out, enum Kind kind, unsigned capacity) {
-    if (!out) return SL_RESULT_PARAMETER_INVALID;
-    *out = 0;
-    static const struct SLObjectItf_ obj = {
-        .Realize=realize, .Resume=realize, .GetState=object_state,
-        .GetInterface=get_interface, .Destroy=destroy, .AbortAsyncOperation=(void *)noop,
-        .RegisterCallback=(void *)unsupported, .SetPriority=(void *)unsupported,
-        .GetPriority=(void *)unsupported, .SetLossOfControlInterfaces=(void *)unsupported,
-    };
-    static const struct SLBufferQueueItf_ queue = {enqueue, clear, queue_state, register_cb};
-    static const struct SLPlayItf_ play = {
-        set_play, get_play, (void *)unsupported, (void *)unsupported, (void *)unsupported,
-        (void *)unsupported, (void *)unsupported, (void *)unsupported, (void *)unsupported,
-        (void *)unsupported, (void *)unsupported, (void *)unsupported,
-    };
-    static const struct SLEngineItf_ engine = {
-        (void *)unsupported, (void *)unsupported, player, (void *)unsupported,
-        (void *)unsupported, (void *)unsupported, (void *)unsupported, mix,
-        (void *)unsupported, (void *)unsupported, (void *)unsupported, (void *)unsupported,
-        (void *)unsupported, (void *)unsupported, (void *)unsupported,
-    };
-    Object *p = calloc(1, sizeof(*p));
+#define NO (void *)unsupported
+static Object *create(enum Kind);
+
+static SLresult hand_out(Object *p, SLObjectItf *out, SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
     if (!p) return SL_RESULT_MEMORY_FAILURE;
-    p->object = (Interface){&obj, p};
-    p->engine = (Interface){&engine, p};
-    p->queue = (Interface){&queue, p};
-    p->play = (Interface){&play, p};
-    p->kind = kind;
-    p->capacity = capacity;
-    p->state = SL_PLAYSTATE_STOPPED;
-    p->fd = -1;
-    if (kind == PLAYER) {
-        struct { unsigned short family; char path[108]; } addr = {1, "/dev/socket/alr-audio"};
-        p->fd = socket(1, 2 | 0x80000, 0);
-        if (p->fd >= 0) bind(p->fd, &addr, 2); // family only: tells the mixer this stream from others
-        if (p->fd < 0 || connect(p->fd, &addr, sizeof(addr)) ||
-            pthread_create(&p->thread, 0, pump, p)) {
+    for (SLuint32 i = 0; ids && required && i < n; i++) {
+        if (required[i] && !interface(p, ids[i])) {
             dispose(p);
-            return SL_RESULT_RESOURCE_ERROR;
+            return SL_RESULT_FEATURE_UNSUPPORTED;
         }
     }
     *out = (SLObjectItf)&p->object;
     return SL_RESULT_SUCCESS;
 }
+static SLresult create_player(SLEngineItf e, SLObjectItf *out, SLDataSource *src, SLDataSink *sink,
+                              SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
+    (void)e; (void)sink;
+    if (!out) return SL_RESULT_PARAMETER_INVALID;
+    *out = 0;
+    if (!src || !src->pLocator || !src->pFormat) return SL_RESULT_PARAMETER_INVALID;
+    const SLDataLocator_BufferQueue *q = src->pLocator;
+    const SLDataFormat_PCM *f = src->pFormat; /* the _EX format (4) appends the representation */
+    if ((q->locatorType != SL_DATALOCATOR_BUFFERQUEUE && q->locatorType != 0x800007bd /* Android's simple one */)
+        || (f->formatType != SL_DATAFORMAT_PCM && f->formatType != 4)) return SL_RESULT_CONTENT_UNSUPPORTED;
+    uint32_t representation = f->formatType == 4 ? *(const SLuint32 *)(f + 1) : f->bitsPerSample == 8 ? 2 : 1;
+    int format = representation == 3 ? (f->containerSize == 32 ? FLOAT : -1)
+        : f->containerSize == 8 && representation == 2 ? U8 : f->containerSize == 16 ? S16
+        : f->containerSize == 24 ? S24 : f->containerSize == 32 ? S32 : -1;
+    uint32_t rate = f->samplesPerSec / 1000; /* it is in mHz */
+    if (format < 0 || f->endianness != SL_BYTEORDER_LITTLEENDIAN || rate < 8000 || rate > 192000
+        || !f->numChannels || f->numChannels > 8) return SL_RESULT_CONTENT_UNSUPPORTED;
+    if (!q->numBuffers) return SL_RESULT_PARAMETER_INVALID;
+    Object *p = create(PLAYER);
+    if (!p) return SL_RESULT_MEMORY_FAILURE;
+    p->rate = rate;
+    p->channels = f->numChannels;
+    p->format = format;
+    p->sample_bytes = f->containerSize / 8;
+    p->state = SL_PLAYSTATE_STOPPED;
+    p->capacity = q->numBuffers;
+    p->blocks = calloc(p->capacity, sizeof(Block));
+    if (!p->blocks) {
+        dispose(p);
+        return SL_RESULT_MEMORY_FAILURE;
+    }
+    return hand_out(p, out, n, ids, required);
+}
+static SLresult create_mix(SLEngineItf e, SLObjectItf *out, SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
+    (void)e;
+    return out ? hand_out(create(MIX), out, n, ids, required) : SL_RESULT_PARAMETER_INVALID;
+}
 
-SLresult slCreateEngine(SLObjectItf *out, SLuint32 opts, const SLEngineOption *options,
+/* Slots without an implementation fail instead of being null. */
+static Object *create(enum Kind kind) {
+    static const struct SLObjectItf_ object = {
+        realize, resume, object_state, get_interface, object_cb, (void *)noop, destroy, NO, NO, NO};
+    static const struct SLEngineItf_ engine = {
+        NO, NO, create_player, NO, NO, NO, NO, create_mix, NO, NO, NO, NO, NO, NO, NO};
+    static const void *const mix[] = {NO, NO, NO};
+    static const struct SLPlayItf_ play = {
+        set_play, get_play, get_duration, get_position, play_cb, set_events, get_events, NO, NO, NO, NO, NO};
+    static const struct SLBufferQueueItf_ queue = {enqueue, clear, queue_state, register_cb};
+    static const struct SLVolumeItf_ volume = {
+        set_level, get_level, get_max_level, set_mute, get_mute, enable_stereo, stereo_enabled, set_stereo, get_stereo};
+    static const void *const config[] = {(void *)set_config, NO, NO, NO};
+    static const void *const send[] = {NO, NO, NO, NO, NO, NO};
+    Object *p = calloc(1, sizeof *p);
+    if (!p) return 0;
+    p->kind = kind;
+    p->object = (Interface){&object, p};
+    p->engine = (Interface){&engine, p};
+    p->mix = (Interface){mix, p};
+    p->play = (Interface){&play, p};
+    p->queue = (Interface){&queue, p};
+    p->volume = (Interface){&volume, p};
+    p->config = (Interface){config, p};
+    p->send = (Interface){send, p};
+    if (kind == PLAYER) {
+        pthread_mutex_init(&p->lock, 0);
+        pthread_cond_init(&p->wake, 0);
+    }
+    return p;
+}
+
+SLresult slCreateEngine(SLObjectItf *out, SLuint32 count, const SLEngineOption *options,
                         SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
-    return create(out, ENGINE, 0);
+    (void)count; (void)options;
+    return out ? hand_out(create(ENGINE), out, n, ids, required) : SL_RESULT_PARAMETER_INVALID;
+}
+SLresult slQueryNumSupportedEngineInterfaces(SLuint32 *out) {
+    if (!out) return SL_RESULT_PARAMETER_INVALID;
+    *out = 1;
+    return SL_RESULT_SUCCESS;
+}
+SLresult slQuerySupportedEngineInterfaces(SLuint32 index, SLInterfaceID *out) {
+    if (!out || index) return SL_RESULT_PARAMETER_INVALID;
+    *out = SL_IID_ENGINE;
+    return SL_RESULT_SUCCESS;
 }

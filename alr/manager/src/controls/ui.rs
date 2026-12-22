@@ -4,6 +4,7 @@
 //! Drawing records where every clickable thing ended up; the mouse is resolved against that list.
 
 use super::raster::{text_width, Canvas, Ink, Rect, Weight, BLACK, WHITE};
+use crate::packages::Prompt;
 use super::{keys, Controls, Item, Kind, PadMode, Profile, MAX_ITEMS, MAX_R, MAX_SPEED, MIN_R, MIN_SPEED};
 use std::time::{Duration, Instant};
 use Weight::{Bold, Medium};
@@ -23,6 +24,7 @@ enum Act {
     Remove,
     Pad(PadMode),
     Layout,
+    Answer(bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,17 +42,25 @@ pub struct Ui {
     mouse: (f32, f32),
     zones: Vec<(Rect, Act)>,
     toast: Option<(String, Instant)>,
+    /// A question that must be answered before anything else happens, and since when it is there.
+    ask: Option<(u64, std::sync::Arc<Prompt>, Instant)>,
+    pub answer: Option<(u64, bool)>,
 }
 
 impl Default for Ui {
     fn default() -> Ui {
-        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None }
+        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None, ask: None, answer: None }
     }
 }
 
 const TOAST: Duration = Duration::from_millis(2200);
+/// Typing or clicking on in the app must not answer a question that just appeared.
+const READ: Duration = Duration::from_millis(700);
 
 impl Ui {
+    /// The mouse and keyboard belong to the overlay, not to the app.
+    pub fn modal(&self) -> bool { self.open || self.ask.is_some() }
+
     pub fn say(&mut self, text: &str) {
         self.toast = Some((text.into(), Instant::now()));
         self.dirty = true;
@@ -74,8 +84,24 @@ fn scale(w: f32, h: f32) -> f32 { (h / 900.0).min(w / 700.0).clamp(0.85, 1.6) }
 impl Controls {
     /// Is there anything to show? When not, the caller can drop the overlay entirely.
     pub fn visible(&self) -> bool {
-        self.ui.open || self.ui.toast.is_some()
+        self.ui.modal() || self.ui.toast.is_some()
             || self.profile.enabled && self.profile.hints > 0.01 && !self.profile.items.is_empty()
+    }
+
+    /// Show a question, or take it away. The answer appears in `ui.answer`.
+    pub fn ask(&mut self, question: Option<(u64, std::sync::Arc<Prompt>)>) {
+        if question.as_ref().map(|q| q.0) == self.ui.ask.as_ref().map(|q| q.0) { return; }
+        self.release();
+        self.ui.drag = None;
+        self.ui.ask = question.map(|(id, p)| (id, p, Instant::now()));
+        self.ui.zones.clear();
+        self.ui.dirty = true;
+    }
+
+    fn answer(&mut self, yes: bool) {
+        if let Some((id, _, since)) = &self.ui.ask {
+            if since.elapsed() >= READ { self.ui.answer = Some((*id, yes)); }
+        }
     }
 
     pub fn open_editor(&mut self, open: bool) {
@@ -97,6 +123,9 @@ impl Controls {
     /// Keys while the editor is open.
     pub fn ui_key(&mut self, code: u32) {
         self.ui.dirty = true;
+        if self.ui.ask.is_some() {
+            return match code { 28 | 96 => self.answer(true), 1 => self.answer(false), _ => {} };
+        }
         if let (Some(listen), Some(i)) = (self.ui.listen, self.ui.chosen) {
             if code == 1 { self.ui.listen = None; return; }
             let pad = keys::is_pad(code);
@@ -143,6 +172,7 @@ impl Controls {
 
     /// The wheel resizes the control under the mouse, or the chosen one.
     pub fn ui_wheel(&mut self, up: bool) {
+        if self.ui.ask.is_some() { return; }
         let i = match self.hovered() { Some((_, Act::Pick(i))) => Some(i), _ => self.ui.chosen };
         if let Some(it) = i.and_then(|i| self.profile.items.get_mut(i)) {
             it.r = (it.r * if up { 1.08 } else { 1.0 / 1.08 }).clamp(MIN_R, MAX_R);
@@ -158,6 +188,10 @@ impl Controls {
         }
         // While listening, a click away from any sign binds that mouse button.
         let hit = self.hovered();
+        if self.ui.ask.is_some() {
+            if let (keys::MOUSE_LEFT, Some((_, Act::Answer(yes)))) = (code, hit) { self.answer(yes); }
+            return;
+        }
         if self.ui.listen.is_some() && (code != keys::MOUSE_LEFT || matches!(hit, None | Some((_, Act::Listen(_) | Act::ListenPad)))) {
             return self.ui_key(code);
         }
@@ -183,7 +217,7 @@ impl Controls {
         let t = ((x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
         let chosen = self.ui.chosen;
         match act {
-            Act::Nothing | Act::Pick(_) => {}
+            Act::Nothing | Act::Pick(_) | Act::Answer(_) => {}
             Act::Done => self.open_editor(false),
             Act::Add(kind) => {
                 if self.profile.items.len() >= MAX_ITEMS { return self.ui.say("No room for more controls"); }
@@ -220,6 +254,11 @@ impl Controls {
         let mut c = Canvas { w, h, px };
         let (fw, fh) = (w as f32, h as f32);
         let s = scale(fw, fh);
+        if let Some((_, p, _)) = self.ui.ask.clone() {
+            self.ui.zones.clear();
+            c.clear(BLACK.alpha(0.58));
+            return self.draw_question(&mut c, &p, fw, fh, s);
+        }
         let open = self.ui.open;
         c.clear(if open { BLACK.alpha(0.58) } else { BLACK.alpha(0.0) });
         self.ui.zones.clear();
@@ -237,6 +276,29 @@ impl Controls {
             let b = Rect::new((fw - tw) / 2.0 - 18.0 * s, 20.0 * s, tw + 36.0 * s, 38.0 * s);
             c.fill(b, 19.0 * s, BLACK.alpha(0.82));
             c.label(text, fw / 2.0, b.mid().1, 15.0 * s, tw, Medium, WHITE);
+        }
+    }
+
+    fn draw_question(&mut self, c: &mut Canvas, p: &Prompt, w: f32, h: f32, s: f32) {
+        let m = 24.0 * s;
+        let b = {
+            let bw = (w - 2.0 * m).min(460.0 * s);
+            let bh = (150.0 + 24.0 * p.lines.len() as f32) * s;
+            Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+        };
+        let fit = |text: &str, size: f32, weight| size * ((b.w - 2.0 * m) / text_width(text, size, weight).max(1.0)).min(1.0);
+        c.fill(b, 6.0 * s, WHITE);
+        c.text(&p.title, b.x + m, b.y + m + 22.0 * s, fit(&p.title, 26.0 * s, Bold), Bold, BLACK);
+        for (i, line) in p.lines.iter().enumerate() {
+            c.text(line, b.x + m, b.y + m + (52.0 + 24.0 * i as f32) * s, fit(line, 15.0 * s, Medium), Medium, Ink(0.25, 1.0));
+        }
+        let (bw, bh, y) = ((b.w - 2.0 * m - 12.0 * s) / 2.0, 44.0 * s, b.y + b.h - m - 44.0 * s);
+        for (i, (text, yes)) in [("Cancel", false), (p.yes, true)].into_iter().enumerate() {
+            let r = Rect::new(b.x + m + i as f32 * (bw + 12.0 * s), y, bw, bh);
+            let hot = r.has(self.ui.mouse.0, self.ui.mouse.1);
+            c.fill(r, 4.0 * s, if yes { Ink(if hot { 0.3 } else { 0.0 }, 1.0) } else { Ink(if hot { 0.76 } else { 0.88 }, 1.0) });
+            c.label(text, r.mid().0, r.mid().1, 16.0 * s, bw - 12.0 * s, Bold, if yes { WHITE } else { BLACK });
+            self.ui.zones.push((r, Act::Answer(yes)));
         }
     }
 
@@ -583,5 +645,27 @@ mod tests {
         c.key(32, true);
         c.key(18, true);
         shot(&mut c, "play", W, H);
+        c.ask(Some((1, std::sync::Arc::new(Prompt { title: "Install Some Long App Name?".into(), yes: "Install",
+            lines: vec!["org.example.app".into(), "Version 1.2.3, 13.4 MB".into(), "Asked by F-Droid".into()] }))));
+        shot(&mut c, "question", W, H);
+        shot(&mut c, "question-phone", 405, 900);
+    }
+
+    #[test]
+    fn a_question_takes_over_and_cannot_be_answered_by_accident() {
+        let mut c = Controls::new(Profile { items: Profile::action_items(), enabled: true, ..Profile::default() }, None, 1920, 1080);
+        c.ask(Some((7, std::sync::Arc::new(Prompt { title: "Install?".into(), lines: vec![], yes: "Install" }))));
+        assert!(c.ui.modal() && c.visible() && !c.playing());
+        c.ui_key(28);
+        assert_eq!(c.ui.answer, None, "too soon to have been read");
+        c.ui.ask.as_mut().unwrap().2 -= READ;
+        c.ui_key(57);
+        assert_eq!(c.ui.answer, None, "no other key answers");
+        click(&mut c, Act::Answer(false));
+        assert_eq!(c.ui.answer.take(), Some((7, false)));
+        c.ui_key(28);
+        assert_eq!(c.ui.answer.take(), Some((7, true)));
+        c.ask(None);
+        assert!(!c.ui.modal());
     }
 }

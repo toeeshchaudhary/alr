@@ -34,34 +34,17 @@ fn parse_pool(d: &[u8], start: usize) -> Option<Pool> {
             return None;
         }
         let s = if utf8 {
-            // character length (unused)
-            let mut shift = 0;
-            loop {
-                let b = *d.get(p)?;
+            // Two lengths, in characters (unused) and in bytes. From 128 on they take two bytes, high first.
+            let mut blen = 0;
+            for _ in 0..2 {
+                blen = *d.get(p)? as usize;
                 p += 1;
-                if b & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift > 28 {
-                    return None;
+                if blen & 0x80 != 0 {
+                    blen = (blen & 0x7f) << 8 | *d.get(p)? as usize;
+                    p += 1;
                 }
             }
-            let mut blen = 0u32;
-            let mut shift = 0;
-            loop {
-                let b = *d.get(p)?;
-                p += 1;
-                blen |= ((b & 0x7f) as u32) << shift;
-                shift += 7;
-                if b & 0x80 == 0 {
-                    break;
-                }
-                if shift > 28 {
-                    return None;
-                }
-            }
-            let bytes = d.get(p..p + blen as usize)?;
+            let bytes = d.get(p..p + blen)?;
             String::from_utf8_lossy(bytes).into_owned()
         } else {
             let mut len = u16le(d, p)? as usize;
@@ -84,6 +67,20 @@ fn parse_pool(d: &[u8], start: usize) -> Option<Pool> {
 
 /// Resolve a resource id (0xPPTTEEEE) to a string value.
 pub fn resolve_string(arsc: &[u8], res_id: u32) -> Option<String> {
+    // A name may refer to another one (@string/app_name -> @string/name_release).
+    let mut id = res_id;
+    for _ in 0..8 {
+        match resolve(arsc, id)? {
+            Value::Reference(next) => id = next,
+            Value::Text(s) => return Some(s),
+        }
+    }
+    None
+}
+
+enum Value { Text(String), Reference(u32) }
+
+fn resolve(arsc: &[u8], res_id: u32) -> Option<Value> {
     let pkg_id = ((res_id >> 24) & 0xff) as u32;
     let type_id = ((res_id >> 16) & 0xff) as u8;
     let entry_id = (res_id & 0xffff) as usize;
@@ -127,29 +124,36 @@ pub fn resolve_string(arsc: &[u8], res_id: u32) -> Option<String> {
     None
 }
 
-fn read_type_chunk(arsc: &[u8], chunk: usize, entry_id: usize, global: &Pool) -> Option<String> {
+fn read_type_chunk(arsc: &[u8], chunk: usize, entry_id: usize, global: &Pool) -> Option<Value> {
     let header_size = u16le(arsc, chunk + 2)? as usize;
     let entry_count = u32le(arsc, chunk + 12)? as usize;
     let entries_start = u32le(arsc, chunk + 16)? as usize;
-    if entry_id >= entry_count {
-        return None;
-    }
-    let off = u32le(arsc, chunk + header_size + entry_id * 4)?;
-    if off == 0xffff_ffff {
-        return None;
-    }
-    let e = chunk + entries_start + off as usize;
+    let index = chunk + header_size;
+    let off = match *arsc.get(chunk + 9)? {
+        // FLAG_SPARSE: only the entries that exist, as (id, offset / 4)
+        f if f & 1 != 0 => (0..entry_count).map(|i| index + i * 4)
+            .find(|&p| u16le(arsc, p) == Some(entry_id as u16)).and_then(|p| u16le(arsc, p + 2))? as usize * 4,
+        _ if entry_id >= entry_count => return None,
+        // FLAG_OFFSET16
+        f if f & 2 != 0 => match u16le(arsc, index + entry_id * 2)? { 0xffff => return None, o => o as usize * 4 },
+        _ => match u32le(arsc, index + entry_id * 4)? { 0xffff_ffff => return None, o => o as usize },
+    };
+    let e = chunk + entries_start + off;
     let flags = u16le(arsc, e + 2)?;
     if flags & 0x0001 != 0 {
         // complex/bag entry: not needed for string lookups
         return None;
     }
     // ResTable_entry is 8 bytes; Res_value follows: size(2) res0(1) dataType(1) data(4)
-    let data_type = *arsc.get(e + 11)?;
-    let data = u32le(arsc, e + 12)?;
-    if data_type == 0x03 {
-        global.strings.get(data as usize).cloned()
+    // FLAG_COMPACT: key(2) flags(1) dataType(1) data(4), nothing else.
+    let (data_type, data) = if flags & 0x0008 != 0 {
+        ((flags >> 8) as u8, u32le(arsc, e + 4)?)
     } else {
-        Some(format!("@int:{}", data as i32))
-    }
+        (*arsc.get(e + 11)?, u32le(arsc, e + 12)?)
+    };
+    Some(match data_type {
+        0x03 => Value::Text(global.strings.get(data as usize)?.clone()),
+        0x01 => Value::Reference(data),
+        _ => Value::Text(format!("@int:{}", data as i32)),
+    })
 }

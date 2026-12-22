@@ -34,6 +34,7 @@ extern int __android_log_print(int,const char*,const char*,...);
 #include <sys/stat.h>
 #include <sys/prctl.h>
 #include <signal.h>
+#include <errno.h>
 #include <pthread.h>
 #endif
 #include <vulkan/vulkan_core.h>
@@ -605,11 +606,76 @@ static void guest_note_reply(unsigned op,uint64_t start){
         guest_report(end);
 }
 int vk_icdNegotiateLoaderICDInterfaceVersion(unsigned *v){*v=5;return 0;}
+void *vk_icdGetInstanceProcAddr(void *instance,const char *name);
+// Descriptor update templates never reach the host: a template is a list of where the application keeps
+// its descriptors, so an update through one becomes the ordinary writes it stands for.
+typedef struct { uint32_t count; VkDescriptorUpdateTemplateEntry entries[]; } Template;
+static VkResult create_template(VkDevice device,const VkDescriptorUpdateTemplateCreateInfo *ci,
+        const VkAllocationCallbacks *allocator,VkDescriptorUpdateTemplate *out){
+    (void)device; (void)allocator;
+    if(ci->templateType!=VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET)return VK_ERROR_FEATURE_NOT_PRESENT;
+    size_t size=ci->descriptorUpdateEntryCount*sizeof(ci->pDescriptorUpdateEntries[0]);
+    Template *t=malloc(sizeof(Template)+size);
+    if(!t)return VK_ERROR_OUT_OF_HOST_MEMORY;
+    t->count=ci->descriptorUpdateEntryCount;
+    memcpy(t->entries,ci->pDescriptorUpdateEntries,size);
+    *out=(VkDescriptorUpdateTemplate)(uintptr_t)t;
+    return VK_SUCCESS;
+}
+static void destroy_template(VkDevice device,VkDescriptorUpdateTemplate t,const VkAllocationCallbacks *allocator){
+    (void)device; (void)allocator;
+    free((void*)(uintptr_t)t);
+}
+static void update_with_template(VkDevice device,VkDescriptorSet set,VkDescriptorUpdateTemplate handle,const void *data){
+    const Template *t=(void*)(uintptr_t)handle;
+    size_t bytes=t->count*(sizeof(VkWriteDescriptorSet)+sizeof(VkWriteDescriptorSetInlineUniformBlock));
+    for(uint32_t i=0;i<t->count;i++)
+        if(t->entries[i].descriptorType!=VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            bytes+=t->entries[i].descriptorCount*sizeof(VkDescriptorImageInfo); // the largest of the three
+    char small[2048],*room=bytes<=sizeof(small)?small:malloc(bytes);
+    if(!room)fail();
+    VkWriteDescriptorSet *writes=(void*)room;
+    VkWriteDescriptorSetInlineUniformBlock *blocks=(void*)(writes+t->count);
+    char *next=(void*)(blocks+t->count);
+    uint32_t n=0;
+    for(uint32_t i=0;i<t->count;i++){
+        const VkDescriptorUpdateTemplateEntry *e=&t->entries[i];
+        const char *from=(const char*)data+e->offset;
+        if(!e->descriptorCount)continue;
+        VkWriteDescriptorSet *w=&writes[n];
+        *w=(VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=e->dstBinding,
+            .dstArrayElement=e->dstArrayElement,.descriptorCount=e->descriptorCount,.descriptorType=e->descriptorType};
+        size_t size=sizeof(VkDescriptorImageInfo);
+        switch(e->descriptorType){
+        case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: // the count is in bytes, in one piece
+            blocks[n]=(VkWriteDescriptorSetInlineUniformBlock){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,0,e->descriptorCount,from};
+            w->pNext=&blocks[n++];
+            continue;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            size=sizeof(VkBufferView); w->pTexelBufferView=(void*)next; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            size=sizeof(VkDescriptorBufferInfo); w->pBufferInfo=(void*)next; break;
+        default: w->pImageInfo=(void*)next;
+        }
+        for(uint32_t k=0;k<e->descriptorCount;k++,next+=size)memcpy(next,from+k*e->stride,size);
+        n++;
+    }
+    if(n)((PFN_vkUpdateDescriptorSets)vk_icdGetInstanceProcAddr(0,"vkUpdateDescriptorSets"))(device,n,writes,0,0);
+    if(room!=small)free(room);
+}
 void *vk_icdGetInstanceProcAddr(void *instance,const char *name){
     if(!strcmp(name,"vkGetDeviceProcAddr")||!strcmp(name,"vkGetInstanceProcAddr"))
         return vk_icdGetInstanceProcAddr;
     for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++)
         if(!strcmp(name,entries[i].name))return entries[i].fn;
+    static const struct {const char *name;void *fn;} local[]={
+        {"vkCreateDescriptorUpdateTemplate",create_template},{"vkDestroyDescriptorUpdateTemplate",destroy_template},
+        {"vkUpdateDescriptorSetWithTemplate",update_with_template},
+        {"vkCreateDescriptorUpdateTemplateKHR",create_template},{"vkDestroyDescriptorUpdateTemplateKHR",destroy_template},
+        {"vkUpdateDescriptorSetWithTemplateKHR",update_with_template}};
+    for(unsigned i=0;i<sizeof(local)/sizeof(local[0]);i++)
+        if(!strcmp(name,local[i].name))return local[i].fn;
     return 0;
 }
 #else
@@ -673,7 +739,6 @@ static void *serve_lane(void *arg){
         if(!header.command||header.command>=NOPS||header.length>CAP)fail();
         current=entries[header.command].name;
         if(strcmp(current,"vkCreateGraphicsPipelines") && strcmp(current,"vkCreateComputePipelines")){
-            // Another process of the app: this helper serves one, and its Vulkan stops here.
             fprintf(stderr,"alr-vk: %s on a compile connection, closing it\n",current);
             close(fd); free(arena); free(outputs);
             return NULL;
@@ -688,15 +753,80 @@ static void *serve_lane(void *arg){
         trim(arena,limit);
     }
 }
+/* One helper process per app process, each with the Vulkan of that process alone: an app may draw from
+ * several (WebView's, microG's DroidGuard). The parent never touches Vulkan; it hands each connection to
+ * the helper of the process that made it. The first is that helper's main connection, the others lanes. */
+static int pass_fd(int to,int passed){
+    char byte=0,control[CMSG_SPACE(sizeof(int))]={0};
+    struct iovec v={&byte,1};
+    struct msghdr m={.msg_iov=&v,.msg_iovlen=1,.msg_control=control,.msg_controllen=sizeof(control)};
+    struct cmsghdr *c=CMSG_FIRSTHDR(&m);
+    c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c),&passed,sizeof(int));
+    return sendmsg(to,&m,MSG_NOSIGNAL)==1?0:-1;
+}
+static int take_fd(int from){
+    char byte,control[CMSG_SPACE(sizeof(int))];
+    struct iovec v={&byte,1};
+    struct msghdr m={.msg_iov=&v,.msg_iovlen=1,.msg_control=control,.msg_controllen=sizeof(control)};
+    ssize_t n;
+    while((n=recvmsg(from,&m,MSG_CMSG_CLOEXEC))<0 && errno==EINTR);
+    struct cmsghdr *c=n==1?CMSG_FIRSTHDR(&m):NULL;
+    int got=-1;
+    if(c && c->cmsg_type==SCM_RIGHTS)memcpy(&got,CMSG_DATA(c),sizeof(int));
+    return got;
+}
 static void *accept_lanes(void *arg){
-    for(;;){
-        int s=accept4((int)(long)arg,NULL,NULL,SOCK_CLOEXEC);
+    int s;
+    while((s=take_fd((int)(long)arg))>=0){
         pthread_t t;
-        if(s<0){ usleep(10000); continue; }
         if(pthread_create(&t,NULL,serve_lane,(void*)(long)s))close(s);
         else pthread_detach(t);
     }
     return NULL;
+}
+/* Returns only in a new helper, with its main connection in `fd`: the socket its lanes arrive on. */
+static int broker(int server){
+    enum { CLIENTS=64 };
+    static struct {pid_t pid;int control;} clients[CLIENTS];
+    int count=0;
+    signal(SIGCHLD,SIG_IGN);
+    for(;;){
+        int s=accept4(server,NULL,NULL,SOCK_CLOEXEC),known=-1,pair[2];
+        if(s<0){ usleep(10000); continue; }
+        struct ucred who={0};
+        socklen_t size=sizeof(who);
+        getsockopt(s,SOL_SOCKET,SO_PEERCRED,&who,&size);
+        for(int i=0;i<count;i++)if(clients[i].pid==who.pid)known=i;
+        if(known>=0 && !pass_fd(clients[known].control,s)){ close(s); continue; }
+        if(known>=0){ // its helper is gone: the pid belongs to a new process
+            close(clients[known].control);
+            clients[known]=clients[--count];
+        }
+        for(int i=0;i<count;){ // forget processes that ended
+            char byte;
+            if(recv(clients[i].control,&byte,1,MSG_DONTWAIT|MSG_PEEK)==0){ close(clients[i].control); clients[i]=clients[--count]; }
+            else i++;
+        }
+        pid_t parent=getpid(),child=-1;
+        if(count<CLIENTS && !socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)){
+            child=fork();
+            if(!child){
+                prctl(PR_SET_PDEATHSIG,SIGTERM);
+                if(getppid()!=parent)_exit(0);
+                signal(SIGCHLD,SIG_DFL);
+                close(server);close(pair[0]);
+                for(int i=0;i<count;i++)close(clients[i].control);
+                fd=s;
+                return pair[1];
+            }
+            close(pair[1]);
+            if(child<0)close(pair[0]);
+            else { clients[count].pid=who.pid; clients[count++].control=pair[0]; }
+        }
+        if(child<0)fprintf(stderr,"alr-vk: no helper for another process\n");
+        close(s);
+    }
 }
 int main(int argc,char **argv){
     if(argc!=2)return 2;
@@ -709,10 +839,9 @@ int main(int argc,char **argv){
     umask(0077);
     int server=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     if(bind(server,(void*)&addr,sizeof(addr))||listen(server,8)){perror("alr-vk");return 1;}
-    fd=accept(server,NULL,NULL);
-    if(fd<0)return 1;
+    int more=broker(server);
     pthread_t acceptor;
-    if(pthread_create(&acceptor,NULL,accept_lanes,(void*)(long)server))close(server);
+    if(pthread_create(&acceptor,NULL,accept_lanes,(void*)(long)more))close(more);
     arena=malloc(CAP);
     if(!arena)fail();
     unsigned submits=0;

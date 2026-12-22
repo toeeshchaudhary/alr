@@ -152,7 +152,7 @@ final class SurfaceFeed {
         List<SurfaceView> gone = new ArrayList<>();
         collect(root, gone);
         for (SurfaceView sv : gone) drop(sv);
-        MiniRuntime.publishedDecor = null; // the last frame on screen was not a decor frame
+        DecorLoop.forgetShown(); // the last frame on screen was not a decor frame
     }
 
     private static void drop(SurfaceView sv) {
@@ -171,7 +171,7 @@ final class SurfaceFeed {
         if (current != f) return;
         current = null; // the next surface takes over
         for (Feed other : feeds.values()) if (other != null) { current = other; break; }
-        MiniRuntime.publishedDecor = null;
+        DecorLoop.forgetShown();
     }
 
     /** View.isShown() needs a ViewRootImpl parent, which this decor does not have. */

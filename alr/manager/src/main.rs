@@ -6,10 +6,12 @@
 mod audio_stream;
 mod bench;
 mod binder_ipc;
+mod config;
 mod gpu;
 mod gpu_bridge;
 mod gpu_present;
 mod microg;
+mod packages;
 mod dns;
 mod sys;
 mod controls;
@@ -110,6 +112,9 @@ struct AppRecord {
     permissions: Vec<String>,
     #[serde(default)]
     granted_permissions: Vec<String>,
+    /// The app store that installed it, if one running in ALR did.
+    #[serde(default)]
+    installer: Option<String>,
     min_sdk: Option<i32>,
     target_sdk: Option<i32>,
     installed_at: u64,
@@ -580,7 +585,29 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
         return Err("usage: alr install <apk> [split.apk ...] [--json]".into());
     }
     let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let set = analyze_package(&path_bufs, &host_arch())?;
+    let record = install_set(&path_bufs, None)?;
+    if json {
+        return print_json(&record);
+    }
+    println!(
+        "installed {} {} (versionCode {}) as {}",
+        record.package,
+        record.version_name.clone().unwrap_or_default(),
+        record.version_code,
+        record.label
+    );
+    match (&record.abi, &record.route) {
+        (Some(a), Some(r)) => println!("execution profile: {a} via {r}"),
+        _ => println!("execution profile: dex-only"),
+    }
+    println!("desktop entry: {}", applications_dir().join(format!("{}.desktop", record.package)).display());
+    println!("launch with: alr run {}", record.package);
+    Ok(())
+}
+
+/// Verify an APK set and put it in the registry. `installer` is the app store that brought it.
+fn install_set(path_bufs: &[PathBuf], installer: Option<&str>) -> Result<AppRecord, String> {
+    let set = analyze_package(path_bufs, &host_arch())?;
 
     // PKG-01: signature must verify (v2/v3).
     if !set.base.signature.verified {
@@ -657,7 +684,7 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
                 old.version_code, set.version_code
             ));
         }
-        if set.version_code == old.version_code && old.updated_at != 0 && old.apk_files == file_names(&path_bufs) {
+        if set.version_code == old.version_code && old.updated_at != 0 && old.apk_files == file_names(path_bufs) {
             return Err(format!(
                 "{} versionCode {} is already installed (same APK set)",
                 set.package, set.version_code
@@ -673,7 +700,7 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
     fs::create_dir_all(tmp_dir.join("logs")).map_err(|e| e.to_string())?;
 
     let mut apk_files = Vec::new();
-    for p in &path_bufs {
+    for p in path_bufs {
         let name = p
             .file_name()
             .and_then(|n| n.to_str())
@@ -730,6 +757,7 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
             .as_ref()
             .map(|o| o.granted_permissions.clone())
             .unwrap_or_default(),
+        installer: installer.map(Into::into),
         min_sdk: set.base.min_sdk,
         target_sdk: set.base.target_sdk,
         installed_at: existing.as_ref().map(|o| o.installed_at).unwrap_or(now),
@@ -762,24 +790,7 @@ fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
     let _ = fs::create_dir_all(&apps_dir);
     let desktop_path = apps_dir.join(format!("{}.desktop", set.package));
     fs::write(&desktop_path, desktop_entry(&record)).map_err(|e| e.to_string())?;
-
-    if json {
-        return print_json(&record);
-    }
-    println!(
-        "installed {} {} (versionCode {}) as {}",
-        record.package,
-        record.version_name.clone().unwrap_or_default(),
-        record.version_code,
-        record.label
-    );
-    match (&record.abi, &record.route) {
-        (Some(a), Some(r)) => println!("execution profile: {a} via {r}"),
-        _ => println!("execution profile: dex-only"),
-    }
-    println!("desktop entry: {}", desktop_path.display());
-    println!("launch with: alr run {}", record.package);
-    Ok(())
+    Ok(record)
 }
 
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
@@ -1128,7 +1139,10 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
     let sysroot = if let Some(i) = options.iter().position(|a| a == "--sysroot") {
         PathBuf::from(options.get(i + 1).ok_or("--sysroot requires a directory")?)
     } else if rec.abi.as_deref() == Some("arm64-v8a") {
-        arm64_sysroot().ok_or("ARM64 sysroot missing; set ALR_ANDROID_SYSROOT_ARM64 or pass --sysroot")?
+        match default_sysroot().map(PathBuf::from).filter(|s| config::on("ALR_TRANSLATE") && translator_ready(s)) {
+            Some(s) => s,
+            None => arm64_sysroot().ok_or("this app is ARM64 only: run scripts/build-tachyon.sh for the translator, or set ALR_ANDROID_SYSROOT_ARM64")?,
+        }
     } else {
         default_sysroot().map(PathBuf::from).or_else(arm64_sysroot)
             .ok_or("no Android sysroot found; pass --sysroot")?
@@ -1139,7 +1153,12 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
     }
     let abi = if is_arm64_sysroot(&sysroot) { "arm64-v8a" } else { "x86_64" };
     if let Some(required) = rec.abi.as_deref() {
-        if required != abi {
+        if required == "arm64-v8a" && abi == "x86_64" && config::on("ALR_TRANSLATE") && translator_ready(&sysroot) {
+            fs::copy(bootstrap_cache_dir().join("libtachyon.so"), sysroot.join("system/lib64/libtachyon.so"))
+                .map_err(|e| format!("stage translator: {e}"))?;
+            std::env::set_var("ALR_NATIVE_ABI", "arm64-v8a");
+            std::env::set_var("ALR_APP_PROCESS_FLAGS", "-XX:NativeBridge=libtachyon.so -Xforce-nb-testing");
+        } else if required != abi {
             return Err(format!("{package} requires {required}, selected sysroot is {abi}"));
         }
     }
@@ -1157,12 +1176,33 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
         fs::create_dir_all(data.join(name)).map_err(|e| format!("prepare app storage: {e}"))?;
     }
     std::env::set_var("ALR_REGISTRY_DATA", fs::canonicalize(data).map_err(|e| e.to_string())?);
-    if options.iter().any(|v| v == "--host-network") &&
-        !rec.permissions.iter().any(|p| p == "android.permission.INTERNET") {
+    let internet = rec.permissions.iter().any(|p| p == "android.permission.INTERNET");
+    if options.iter().any(|v| v == "--host-network") && !internet {
         return Err(format!("{package} does not declare android.permission.INTERNET"));
     }
     args.extend_from_slice(options);
+    if internet && config::on("ALR_NETWORK") { args.push("--host-network".into()); }
+    if config::on("ALR_AUDIO") { args.push("--audio".into()); }
+    if config::on("ALR_HOST_VULKAN") && !(bootstrap_arch_dir(&sysroot).join("alr-vk-host").is_file()
+        && sysroot.join("vendor/lib64/hw/vulkan.alrhost.so").is_file()) {
+        eprintln!("alr: the Vulkan bridge is not built, drawing without the GPU (scripts/bootstrap-framework.sh)");
+        std::env::set_var("ALR_HOST_VULKAN", "0");
+    }
+    if translator_ready(&sysroot) { std::env::set_var("ALR_TRANSLATOR", "1"); }
+    std::env::set_var("ALR_GRANTED", rec.granted_permissions.join(","));
+    if let Some(i) = &rec.installer { std::env::set_var("ALR_INSTALLER_PACKAGE", i); }
     cmd_framework_activity(&sysroot, &args, json, Some(&rec))
+}
+
+/// Can ARM64 code run in this sysroot through Tachyon?
+fn translator_ready(sysroot: &Path) -> bool {
+    !is_arm64_sysroot(sysroot) && bootstrap_cache_dir().join("libtachyon.so").is_file()
+}
+
+/// Is Android set up, so that apps run for real?
+fn framework_ready() -> bool {
+    default_sysroot().map(PathBuf::from).is_some_and(|s| s.join("system/bin/app_process64").is_file()
+        && s.join("data/classpath.env").is_file())
 }
 
 fn cmd_run(package: &str, json: bool, isolate: bool, engine: &str, run_window: bool, window_seconds: f32, enforce_perms: bool) -> Result<(), String> {
@@ -2472,6 +2512,7 @@ fn cmd_sysroot_init(raw: &[String]) -> Result<(), String> {
     if raw.len() < 3 {
         return Err("__sysroot-init: expected <sysroot> <uid> <program> [args...]".into());
     }
+    sys::die_with_parent();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(exe);
     c.arg("__sysroot-exec").arg(&raw[0]).arg("--");
@@ -2507,7 +2548,8 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     if framework_boot {
         sys::mount_system_read_only(&sysroot);
         if let Some(data) = std::env::var_os("ALR_REGISTRY_DATA") {
-            sys::mount_app_storage(&sysroot, Path::new(&data))?;
+            let package = std::env::var("ALR_APP_PKG").map_err(|_| "ALR_APP_PKG is not set")?;
+            sys::mount_app_storage(&sysroot, Path::new(&data), &package)?;
             std::env::remove_var("ALR_REGISTRY_DATA");
             std::env::set_var("ALR_PRIVATE_DATA", "/data/alr-private");
         }
@@ -2517,6 +2559,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     }
     sys::chroot_into(&sysroot)?;
     let limits = sys::apply_limits_and_seccomp();
+    sys::die_with_parent();
     let ev = sys::sandbox_evidence();
     let get = |k: &str| {
         ev.iter()
@@ -3299,10 +3342,11 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
     let fwdir = sysroot.join("data/alr-framework");
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
-    set_code_writable(&fwdir, true);
     // The APK, frame and input stream are shared by all launches in this sysroot.
     // Serialize staging through presentation, including the initial frame cleanup.
     let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
+    // Not before the lock: ART refuses writable code, and another app may be starting right now.
+    set_code_writable(&fwdir, true);
     let names: Vec<_> = set.splits.iter().map(|s| s.split.as_deref().unwrap()).collect();
     std::env::set_var("ALR_SPLIT_NAMES", names.join(","));
     for entry in fs::read_dir(&fwdir).map_err(|e| e.to_string())? {
@@ -3336,11 +3380,15 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             .map_err(|e| format!("stage priority helper: {e}"))?;
         std::env::set_var("ALR_TARGET_PRELOAD", "/data/alr-framework/libalr_priority.so");
     }
-    // Reads video frames for SurfaceView (java/alr/SurfaceFeed.java).
-    if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join("libalr_surface.so")) {
-        fs::write(fwdir.join("libalr_surface.so"), lib).map_err(|e| format!("stage surface helper: {e}"))?;
+    // Native halves of java/alr/SurfaceFeed.java and SoftBitmaps.java.
+    for name in ["libalr_surface.so", "libalr_bitmaps.so"] {
+        if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join(name)) {
+            fs::write(fwdir.join(name), lib).map_err(|e| format!("stage {name}: {e}"))?;
+        }
     }
-    let provider = microg::stage(&fwdir, &pkg, abi)?;
+    fs::write(fwdir.join("components.tsv"), microg::component_table(&set.base)).map_err(|e| format!("stage components: {e}"))?;
+    // microG runs untranslated in processes of its own, whatever the app is built for.
+    let provider = microg::stage(&fwdir, &pkg, if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" })?;
     if let Some(stage) = &provider {
         std::env::set_var("ALR_MICROG_DIR", stage.guest_path());
     }
@@ -3385,12 +3433,14 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_FRAMEWORK_JAR", &jar);
     std::env::set_var("ALR_FRAMEWORK_MAIN", "alr.MiniRuntime");
     std::env::set_var("ALR_APP_PKG", &pkg);
+    // Without a uses-sdk target, the target is the minimum, and that is 1 by default.
+    std::env::set_var("ALR_APP_TARGET_SDK", set.base.target_sdk.or(set.base.min_sdk).unwrap_or(1).to_string());
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
     if activity == "android.app.NativeActivity" || open_window || rest.iter().any(|arg| arg == "--seconds") {
         // Installed interactive apps need time for first-run downloads and setup.
         if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") {
-            window_seconds = 1800.0;
+            window_seconds = 30.0 * 86400.0; // until the window is closed
         }
         // Native Activity loads its .so and then needs time to create its renderer/surface.
         std::env::set_var("ALR_EXIT_SECONDS", format!("{}", (window_seconds as u64 + 14).max(18)));
@@ -3416,6 +3466,14 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         fs::write(frame_host_dir.join("input.events"), b"")
             .map_err(|e| format!("initialize input stream: {e}"))?;
     }
+    // App stores and launchers get to see and change the registry through a desk of ours.
+    let _desk = match installed {
+        Some(rec) => {
+            std::env::set_var("ALR_PACKAGES", "1");
+            Some(packages::start(&fwdir, frame_host_dir.join("window.closed"), rec)?)
+        }
+        None => { std::env::remove_var("ALR_PACKAGES"); None }
+    };
     // Live presentation (frames streamed while the guest runs, input sent back) for every
     // activity type, not only NativeActivity.
     let native_window = open_window;
@@ -3483,7 +3541,8 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let frame_rgba = frame_host_dir.join("frame.rgba");
     let frame_png_len = fs::metadata(&frame_png).map(|m| m.len()).unwrap_or(0);
     let rgba_len = fs::metadata(&frame_rgba).map(|m| m.len()).unwrap_or(0);
-    let rendered = logs.lines().any(|l| l.contains(&format!("rendered frame {fw}x{fh}")));
+    // The app may have turned the screen.
+    let rendered = logs.lines().any(|l| [(fw, fh), (fh, fw)].iter().any(|(w, h)| l.contains(&format!("rendered frame {w}x{h}"))));
     let frame_ok = rendered && rgba_len == (fw * fh * 4) as u64;
     let frame_display = if frame_png_len > 0 { frame_png.display().to_string() } else { frame_rgba.display().to_string() };
     // Java activities must render an offscreen DecorView frame; NativeActivity may hand off
@@ -3830,12 +3889,6 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         Some(gpu_bridge::Bridge::start(&binary, &sockdir)?)
     } else { None };
     let _audio = if audio {
-        // The OpenSL replacement is only built for ARM64 sysroots; AAudio below covers both.
-        if is_arm64_sysroot(sysroot) {
-            let lib = bootstrap_arch_dir(sysroot).join("libOpenSLES.so");
-            libs.push(("libOpenSLES.so".into(), fs::read(&lib).map_err(|e|
-                format!("read {}: {e}; run ARM64 setup with ALR_OPENSL_HEADERS", lib.display()))?));
-        }
         Some(audio_stream::Output::start(&sockdir)?)
     } else { None };
     // libhidlbase waits forever for hwservicemanager.ready while its binary is installed; without the
@@ -3847,10 +3900,12 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
             let _ = fs::rename(&path, sysroot.join(format!("{bin}.unused")));
         }
     }
-    // The platform's libaaudio aborts without an audioserver; ours plays to the --audio socket, or
-    // silently in real time without it.
-    if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join("libaaudio.so")) {
-        libs.push(("libaaudio.so".into(), lib));
+    // The platform's libaaudio aborts without an audioserver, and its OpenSL ES cannot open a player; ours
+    // play to the --audio socket, or silently in real time without it.
+    for name in ["libaaudio.so", "libOpenSLES.so"] {
+        if let Ok(lib) = fs::read(bootstrap_arch_dir(sysroot).join(name)) {
+            libs.push((name.into(), lib));
+        }
     }
     let _dns = if host_network { Some(dns::Proxy::start(&sockdir)?) } else { None };
     let res = run_dalvik_uid(sysroot, "framework-probe", Some(0), &cmd, &libs, &extra, None);
@@ -4173,9 +4228,12 @@ fn usage() -> &'static str {
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
        install [--splits] <apk>... [--json]  verify and install a package\n\
        list [--json]                      list installed packages\n\
-       run <package> [--engine interpreter|art|framework] [--activity CLASS] [--sysroot DIR] [--no-window] [--host-network] [--audio] [--isolate] [--window [--seconds N]] [--no-enforce-permissions] [--json]
-                                          start the app (interpreter + host-dlopen JNI, or real Android 16 ART;
-                                          --isolate uses namespaces/seccomp; --window presents an xdg-shell window)
+       run <package> [--size WxH] [--host-network] [--audio] [--no-window] [--seconds N] [--activity CLASS]
+                                          start the app on Android 16's framework, in a window
+           [--engine framework|art|interpreter] [--sysroot DIR] [--enforce-permissions] [--isolate] [--json]
+                                          interpreter is the default until `alr framework setup` has run;
+                                          --isolate (interpreter) uses namespaces and seccomp
+       config [<package>] [NAME=VALUE]...   show or change settings, for every app or for one
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
        compat run [--out file.json] [--json] run every installed package on both engines, write compatibility matrix
@@ -4320,13 +4378,15 @@ fn main() {
         }
         return;
     }
+    // What the user set, as opposed to what this run is about to.
+    let launch_env: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
     let mut json = false;
     let mut purge = false;
     let mut isolate = false;
-    let mut engine = "interpreter".to_string();
+    let mut engine = String::new();
     let mut framework_options = Vec::new();
     let mut run_window = false;
-    let mut enforce_perms = true;
+    let mut enforce_perms: Option<bool> = None;
     let mut window_seconds = 2.0f32;
     let mut log_lines = 20usize;
     let mut positional: Vec<String> = Vec::new();
@@ -4349,12 +4409,16 @@ fn main() {
                 i += 1;
             }
             "--no-window" | "--host-network" | "--audio" if command == "run" => framework_options.push(args[i].clone()),
+            "--size" if command == "run" => {
+                i += 1;
+                framework_options.extend(["--size".into(), args.get(i).cloned().unwrap_or_default()]);
+            }
             "--window" => {
                 run_window = true;
                 framework_options.push(args[i].clone());
             }
-            "--enforce-permissions" => enforce_perms = true,
-            "--no-enforce-permissions" => enforce_perms = false,
+            "--enforce-permissions" => enforce_perms = Some(true),
+            "--no-enforce-permissions" => enforce_perms = Some(false),
             "--seconds" => {
                 i += 1;
                 window_seconds = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2.0);
@@ -4376,15 +4440,38 @@ fn main() {
         }
         i += 1;
     }
+    if command == "run" && engine.is_empty() && !isolate && framework_ready() { engine = "framework".into(); }
+    if engine.is_empty() { engine = "interpreter".into(); }
+    if command == "run" && engine == "framework" {
+        if let Err(e) = config::apply(positional.first().map_or("default", |p| p)) {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+    }
+    // In the framework an app starts without its runtime permissions and is refused what needs them,
+    // as on a phone. The other engines have nobody to refuse it later.
+    let enforce_perms = enforce_perms.unwrap_or(engine != "framework");
     let result = match command {
+        "config" => config::command(&positional),
         "doctor" => cmd_doctor(json),
         "inspect" => cmd_inspect(&positional, json),
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
         "run" | "__worker" => match positional.first() {
             Some(p) if command == "run" && engine == "framework" =>
-                run_installed_framework(p, &framework_options, json, enforce_perms),
-            Some(_) if framework_options.iter().any(|v| matches!(v.as_str(), "--activity" | "--sysroot" | "--no-window" | "--host-network" | "--audio")) =>
+                run_installed_framework(p, &framework_options, json, enforce_perms).and_then(|_| match packages::next_app() {
+                    // An app opened another one: this window has closed, that one starts.
+                    Some(next) => {
+                        use std::os::unix::process::CommandExt;
+                        let env = |c: &mut std::process::Command| std::env::vars_os().filter(|(k, _)|
+                            k.to_string_lossy().starts_with("ALR_") && !launch_env.contains(k)).for_each(|(k, _)| { c.env_remove(k); });
+                        let mut c = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+                        env(&mut c);
+                        Err(format!("start {next}: {}", c.args(["run", &next, "--engine", "framework"]).exec()))
+                    }
+                    None => Ok(()),
+                }),
+            Some(_) if framework_options.iter().any(|v| matches!(v.as_str(), "--activity" | "--sysroot" | "--size" | "--no-window" | "--host-network" | "--audio")) =>
                 Err("--activity, --sysroot, --host-network, --audio and --no-window require --engine framework".into()),
             Some(p) => cmd_run(p, json, isolate, &engine, run_window, window_seconds, enforce_perms),
             None => Err("usage: alr run <package>".into()),

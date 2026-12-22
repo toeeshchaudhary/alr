@@ -38,23 +38,48 @@ final class SubWindows {
     private static View focused;
     private static Win touched;
 
-    /** Find and lay out the windows over `decor` in a w x h frame. */
-    static void update(View decor, int w, int h) {
+    private static List<?> views, params;
+    /** View roots that ask for a frame when they change. */
+    private static final java.util.Map<View, Boolean> heard = new java.util.WeakHashMap<>();
+
+    /** The visible windows besides the activity's own. */
+    private static List<Win> find(View decor) {
         List<Win> now = new ArrayList<>();
         try {
-            Class<?> c = Class.forName("android.view.WindowManagerGlobal");
-            Object global = c.getMethod("getInstance").invoke(null);
-            Field views = c.getDeclaredField("mViews"), params = c.getDeclaredField("mParams");
-            views.setAccessible(true);
-            params.setAccessible(true);
-            List<?> vs = (List<?>) views.get(global), ps = (List<?>) params.get(global);
-            for (int i = 0; i < vs.size(); i++) {
-                View v = (View) vs.get(i);
+            if (views == null) {
+                Class<?> c = Class.forName("android.view.WindowManagerGlobal");
+                Object global = c.getMethod("getInstance").invoke(null);
+                Field vs = c.getDeclaredField("mViews"), ps = c.getDeclaredField("mParams");
+                vs.setAccessible(true);
+                ps.setAccessible(true);
+                params = (List<?>) ps.get(global);
+                views = (List<?>) vs.get(global);
+            }
+            for (int i = 0; i < views.size(); i++) {
+                View v = (View) views.get(i);
                 if (v == decor || v.getVisibility() != View.VISIBLE) continue;
-                now.add(new Win(v, (WindowManager.LayoutParams) ps.get(i)));
+                now.add(new Win(v, (WindowManager.LayoutParams) params.get(i)));
             }
         } catch (Throwable t) {
             Log.w(TAG, "windows unavailable: " + t);
+        }
+        return now;
+    }
+
+    /** Whether there are windows over `decor`, or were at the last frame. */
+    static boolean any(View decor) {
+        return !windows.isEmpty() || !find(decor).isEmpty();
+    }
+
+    /** Find and lay out the windows over `decor` in a w x h frame. */
+    static void update(View decor, int w, int h) {
+        List<Win> now = find(decor);
+        for (Win win : now) {
+            if (heard.put(win.root, true) != null) continue;
+            win.root.getViewTreeObserver().addOnPreDrawListener(() -> {
+                DecorLoop.request();
+                return true;
+            });
         }
         for (Win win : now) {
             WindowManager.LayoutParams lp = win.lp;
@@ -156,9 +181,6 @@ final class SubWindows {
                 attachInfo = ai;
             }
             Object info = attachInfo.get(root);
-            // The activity's decor is not attached itself, only its children are.
-            if (info == null && root instanceof ViewGroup && ((ViewGroup) root).getChildCount() > 0)
-                info = attachInfo.get(((ViewGroup) root).getChildAt(0));
             if (info != null) drawingTime.setLong(info, android.os.SystemClock.uptimeMillis());
         } catch (Throwable t) { Log.w(TAG, "drawing time: " + t); }
     }

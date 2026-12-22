@@ -87,6 +87,19 @@ final class IsolatedServices {
         } catch (Exception e) { Log.w(TAG, "command line unavailable: " + e); }
     }
 
+    /** Another framework process like this one, to be told apart by `arg`. */
+    static ProcessBuilder sibling(String arg) {
+        List<String> cmd = new ArrayList<>(command);
+        cmd.add(arg);
+        return new ProcessBuilder(cmd).inheritIO();
+    }
+
+    static int pid(Process process) throws ReflectiveOperationException {
+        java.lang.reflect.Field f = process.getClass().getDeclaredField("pid");
+        f.setAccessible(true);
+        return f.getInt(process);
+    }
+
     /** The isolated service `cn` names, or null. */
     static ServiceInfo lookup(ComponentName cn) {
         if (cn == null) return null;
@@ -132,15 +145,11 @@ final class IsolatedServices {
             if (i == null) {
                 if (command == null) return false;
                 i = new Instance(key, info, new Intent(intent), FIRST_UID + started++ % 1000);
-                List<String> cmd = new ArrayList<>(command);
-                cmd.add(ARG);
-                ProcessBuilder pb = new ProcessBuilder(cmd).inheritIO();
+                ProcessBuilder pb = sibling(ARG);
                 pb.environment().put("ALR_PROCESS_UID", Integer.toString(i.uid));
                 try {
                     i.process = pb.start();
-                    java.lang.reflect.Field f = i.process.getClass().getDeclaredField("pid");
-                    f.setAccessible(true);
-                    i.pid = f.getInt(i.process);
+                    i.pid = pid(i.process);
                 } catch (Exception e) {
                     Log.e(TAG, "cannot start a process for " + key, e);
                     if (i.process != null) i.process.destroy();

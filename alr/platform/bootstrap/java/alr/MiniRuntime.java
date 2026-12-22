@@ -293,8 +293,10 @@ public class MiniRuntime {
         setField(appInfo, "deviceProtectedDataDir", appInfo.dataDir);
         appInfo.className = null;
         appInfo.uid = hostedUid();
-        appInfo.targetSdkVersion = 36;
-        appInfo.minSdkVersion = 24;
+        // Android behaves differently for apps written for older versions, so this has to be the app's own.
+        String sdk = pkg.equals(System.getenv("ALR_APP_PKG")) ? System.getenv("ALR_APP_TARGET_SDK") : null;
+        appInfo.targetSdkVersion = sdk != null ? Integer.parseInt(sdk) : 36;
+        appInfo.minSdkVersion = Math.min(24, appInfo.targetSdkVersion);
         appInfo.compileSdkVersion = 36;
         appInfo.enabled = true;
         appInfo.flags = 4; // FLAG_HAS_CODE
@@ -437,6 +439,7 @@ public class MiniRuntime {
             if (pm == null) return null;
             try {
                 int flags = android.content.pm.PackageManager.GET_SERVICES
+                        | android.content.pm.PackageManager.GET_RECEIVERS
                         | android.content.pm.PackageManager.GET_META_DATA
                         | android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
                         | android.content.pm.PackageManager.GET_SIGNATURES
@@ -457,6 +460,8 @@ public class MiniRuntime {
                 if (android.os.Process.myUid() == GMS_UID) KeyStoreProvider.install(new File(appInfo.dataDir));
                 if (parsed.services != null) for (android.content.pm.ServiceInfo service : parsed.services)
                     service.applicationInfo = appInfo;
+                if (parsed.receivers != null) for (ActivityInfo receiver : parsed.receivers)
+                    if (receiver != null) receiver.applicationInfo = appInfo;
                 if (parsed.providers != null) for (ProviderInfo provider : parsed.providers)
                     if (provider != null) provider.applicationInfo = appInfo;
                 spoofGoogleSignature(parsed);
@@ -798,7 +803,7 @@ public class MiniRuntime {
         if (GMS_PACKAGE.equals(requested)) return gmsPackageInfo();
         if (VENDING_PACKAGE.equals(requested)) return vendingPackageInfo();
         if (isWebViewPackage(requested)) return webViewPackageInfo();
-        return null;
+        return Packages.info(requested);
     }
 
     static ApplicationInfo applicationInfoFor(String requested, String pkg, String apk) {
@@ -817,7 +822,8 @@ public class MiniRuntime {
             PackageInfo info = webViewPackageInfo();
             return info == null ? null : info.applicationInfo;
         }
-        return null;
+        PackageInfo other = Packages.info(requested);
+        return other == null ? null : other.applicationInfo;
     }
 
     // ---- WebView provider: the system image's own WebView package ---------------------------------
@@ -888,6 +894,8 @@ public class MiniRuntime {
             if (gmsPackageInfo() != null) names.add(GMS_PACKAGE);
         } else if (uid == FRAMEWORK_UID) {
             names.add(FRAMEWORK_PACKAGE);
+        } else {
+            return Packages.forUid(uid);
         }
         return names.isEmpty() ? null : names.toArray(new String[0]);
     }
@@ -1176,6 +1184,8 @@ public class MiniRuntime {
                     throw new IllegalStateException("Timed out waiting for package and activity services");
                 Thread.sleep(50);
             }
+            microgProcess = "--microg-service".equals(args[0]);
+            if (microgProcess) startThreadDiagnostics();
             // This process has no ViewRootImpl/Choreographer backing either: install the same shims the
             // client process gets, on its main thread, before any bound application code runs.
             new Thread(() -> {
@@ -1185,6 +1195,7 @@ public class MiniRuntime {
                         installChoreographerShim();
                         installWindowSessionStub();
                         installNoSensorManager();
+                        SoftBitmaps.install();
                     });
                 } catch (Throwable t) { Log.w(TAG, "microG shim install failed: " + t); }
             }, "alr-microg-shims").start();
@@ -1246,20 +1257,19 @@ public class MiniRuntime {
             final Object settingsHolder = makeProviderHolder(settingsProvider);
 
             SystemStubs.init(pkg, apk, act);
-            final ServiceBinding services = new ServiceBinding();
+            ServiceBinding.init(pkg);
             final Binder activity = new SystemStubs.ServiceBinder() {
                 @Override
                 boolean answer(int code, Parcel data, Parcel reply, int flags)
                         throws RemoteException {
                     Log.i(TAG, "activity txn code=" + code + " " + SystemStubs.methodName("android.app.IActivityManager", code));
                     if (IsolatedServices.activityTransaction(code, data, reply)) return true;
-                    if (services.activityTransaction(code,data,reply)) return true;
                     if (SystemStubs.dispatch("activity", SystemStubs.AM, code, data, reply, false,
                             SystemStubs::activityCall)) return true;
                     if (code == ATTACH) {
-                        final boolean provider = services.providerCaller();
+                        final String provider = ServiceBinding.providerProcess();
                         final IsolatedServices.Instance isolated = IsolatedServices.caller();
-                        if (!provider && isolated == null && Binder.getCallingPid() != android.os.Process.myPid())
+                        if (provider == null && isolated == null && Binder.getCallingPid() != android.os.Process.myPid())
                             throw new SecurityException("Unexpected application process");
                         data.enforceInterface("android.app.IActivityManager");
                         final IBinder appThread = data.readStrongBinder();
@@ -1273,10 +1283,10 @@ public class MiniRuntime {
                                     return;
                                 }
                                 Thread.sleep(200);
-                                if (provider) {
+                                if (provider != null) {
                                     if (!HOST_BOUND.await(15,java.util.concurrent.TimeUnit.SECONDS))
                                         throw new IllegalStateException("Client application did not bind");
-                                    bindAndLaunch(appThread,GMS_PACKAGE,null,MICROG_APK,services,null);
+                                    bindAndLaunch(appThread,GMS_PACKAGE,null,MICROG_APK,provider,null);
                                 } else {
                                     bindAndLaunch(appThread,pkg,act,apk,null,null);
                                 }
@@ -1443,8 +1453,8 @@ public class MiniRuntime {
                         android.content.pm.ServiceInfo found = IsolatedServices.lookup(cn);
                         if (found == null && cn != null && isWebViewPackage(cn.getPackageName())) {
                             found = webViewService(cn.getClassName());
-                        } else if (found == null && cn != null && cn.getPackageName().equals(pkg)) {
-                            found = hostedServices.get(cn.getClassName());
+                        } else if (found == null) {
+                            found = ServiceBinding.service(cn);
                         }
                         if (found != null && found.packageName.equals(pkg)) {
                             found = new android.content.pm.ServiceInfo(found);
@@ -1456,12 +1466,7 @@ public class MiniRuntime {
                     }
                     if (receiverInfoTxn >= 0 && code == receiverInfoTxn) {
                         android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
-                        ActivityInfo found = cn == null || !cn.getPackageName().equals(pkg)
-                                ? null : hostedReceivers.get(cn.getClassName());
-                        if (found != null) {
-                            found = new ActivityInfo(found);
-                            found.applicationInfo = makeAppInfo(pkg, apk);
-                        }
+                        ActivityInfo found = ServiceBinding.receiver(cn);
                         reply.writeNoException();
                         reply.writeTypedObject(found, 0);
                         return true;
@@ -1471,7 +1476,7 @@ public class MiniRuntime {
                         reply.writeStrongBinder(installerBinder);
                         return true;
                     }
-                    if (services.packageTransaction(code,data,reply)) return true;
+                    if (ServiceBinding.packageTransaction(code,data,reply)) return true;
                     if (code == 3) {
                         String requested = data.readString();
                         data.readLong();
@@ -1497,6 +1502,7 @@ public class MiniRuntime {
                         packages.add(makeHostedPackageInfo(pkg, apk));
                         PackageInfo gms = gmsPackageInfo();
                         if (gms != null) packages.add(gms);
+                        packages.addAll(Packages.all());
                         reply.writeNoException();
                         writePackageList(reply, packages);
                         return true;
@@ -1630,7 +1636,7 @@ public class MiniRuntime {
             // Name-dispatched framework services (permissions, audio, power, window, notification, ...).
             SystemStubs.register(add);
             // No tracked operations can become active yet. Accept subscriptions
-            // without retaining remote callbacks. Never approve an operation.
+            // without retaining remote callbacks.
             Method opName = Class.forName("com.android.internal.app.IAppOpsService$Stub")
                     .getMethod("getDefaultTransactionName", int.class);
             add.invoke(null, "appops", new Binder() {
@@ -1670,10 +1676,12 @@ public class MiniRuntime {
                         return true;
                     }
                     if (name != null && name.startsWith("checkOperation")) {
-                        // Queries must not throw (apps poll these at startup); the answer stays a
-                        // denial: MODE_IGNORED. Nothing is ever approved here.
+                        // Queries must not throw (apps poll these at startup).
+                        int op = data.readInt();
+                        data.readInt(); // uid: shared, the package says who
+                        boolean ok = SystemStubs.operationAllowed(op, data.readString());
                         reply.writeNoException();
-                        reply.writeInt(1);
+                        reply.writeInt(ok ? 0 /* MODE_ALLOWED */ : 1 /* MODE_IGNORED */);
                         return true;
                     }
                     Log.w(TAG, "appops unsupported: " + name);
@@ -1744,15 +1752,7 @@ public class MiniRuntime {
                 "media.metrics" // every native audio or codec object reports to it
             };
             // IActivityTaskManager: only startActivity does anything -- launch the target in-process.
-            final int startActivityTxn;
-            {
-                int t = -1;
-                try {
-                    t = (Integer) getStatic(Class.forName("android.app.IActivityTaskManager$Stub"),
-                            "TRANSACTION_startActivity");
-                } catch (Throwable ignored) {}
-                startActivityTxn = t;
-            }
+            final int startActivityTxn = activityTaskCall("startActivity"), startSenderTxn = activityTaskCall("startActivityIntentSender");
             int cfgInfoTxn = -1;
             try {
                 cfgInfoTxn = (Integer) getStatic(Class.forName("android.app.IActivityTaskManager$Stub"),
@@ -1775,74 +1775,34 @@ public class MiniRuntime {
                         reply.writeTypedObject(ci, 0);
                         return true;
                     }
-                    if (code == startActivityTxn) {
+                    if (code == startActivityTxn || code == startSenderTxn) {
+                        int result = 0; // START_SUCCESS
                         try {
                             data.enforceInterface("android.app.IActivityTaskManager");
                             data.readStrongBinder(); // caller app thread
-                            data.readString();       // calling package
-                            data.readString();       // calling feature
-                            final Intent target = data.readTypedObject(Intent.CREATOR);
-                            String cls = target == null || target.getComponent() == null
-                                    ? null : target.getComponent().getClassName();
-                            if (cls != null && cls.startsWith(".")) cls = launchPkg + cls;
-                            if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
-                            if (cls != null && hostedActivities.containsKey(cls)) {
-                                Log.i(TAG, "startActivity -> " + cls);
-                                if (cls.contains("Crash") && target.getExtras() != null) {
-                                    // Crash-reporter activities carry the stack trace: surface it.
-                                    for (String k : target.getExtras().keySet()) {
-                                        Object v = target.getExtras().get(k);
-                                        Log.w(TAG, "crash-report extra " + k + " = " + String.valueOf(v));
-                                    }
-                                }
-                                final String clsFinal = cls;
-                                data.readString(); // resolvedType
-                                final IBinder resultTo = data.readStrongBinder();
-                                final String who = data.readString();
-                                final int request = data.readInt();
-                                new Thread(() -> {
-                                    try {
-                                        launchActivity(clsFinal, target, resultTo, who, request);
-                                    } catch (Throwable t) {
-                                        Log.e(TAG, "startActivity launch failed", t);
-                                    }
-                                }, "alr-start-activity").start();
-                            } else if (target != null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(target.getAction())) {
-                                // Runtime permission request: there is no permission UI. Deliver a result so the app
-                                // does not wait forever. Denied unless ALR_GRANT_PERMISSIONS=1 (nothing is approved on
-                                // the user's behalf by default).
-                                data.readString();            // resolvedType
-                                data.readStrongBinder();      // resultTo
-                                data.readString();            // resultWho
-                                final int requestCode = data.readInt();
-                                final String[] names = target.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
-                                final boolean grant = "1".equals(System.getenv("ALR_GRANT_PERMISSIONS"));
-                                Log.i(TAG, "permission request code=" + requestCode + " "
-                                        + java.util.Arrays.toString(names) + (grant ? " -> granted" : " -> denied"));
-                                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                                    try {
-                                        Object act = findActivity();
-                                        if (act == null || names == null) return;
-                                        int[] results = new int[names.length];
-                                        java.util.Arrays.fill(results, grant ? 0 : -1);
-                                        Intent result = new Intent();
-                                        result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names);
-                                        result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
-                                        Method m = android.app.Activity.class.getDeclaredMethod("dispatchRequestPermissionsResult",
-                                                int.class, Intent.class);
-                                        m.setAccessible(true);
-                                        m.invoke(act, requestCode, result);
-                                    } catch (Throwable t) { Log.w(TAG, "permission result delivery failed: " + t); }
-                                }, 200);
+                            Intent target;
+                            if (code == startActivityTxn) {
+                                data.readString();       // calling package
+                                data.readString();       // calling feature
+                                target = data.readTypedObject(Intent.CREATOR);
                             } else {
-                                Log.w(TAG, "startActivity ignored (not an own explicit activity): " + target
-                                        + " cls=" + cls + " known=" + hostedActivities.keySet());
+                                IBinder sender = data.readStrongBinder();
+                                data.readStrongBinder(); // allowlist token
+                                target = PendingIntents.activity(sender, data.readTypedObject(Intent.CREATOR));
                             }
+                            data.readString();           // resolved type
+                            IBinder resultTo = data.readStrongBinder();
+                            String who = data.readString();
+                            int request = data.readInt();
+                            if (target == null && code == startSenderTxn) {
+                                Log.i(TAG, "startActivityIntentSender: not an activity of this app");
+                                result = -96; // START_CANCELED: the caller gets a SendIntentException
+                            } else startActivity(launchPkg, target, resultTo, who, request);
                         } catch (Throwable t) {
                             Log.e(TAG, "startActivity parse failed", t);
                         }
                         reply.writeNoException();
-                        reply.writeInt(0); // START_SUCCESS
+                        reply.writeInt(result);
                     } else {
                         SystemStubs.unhandled("activity_task", "android.app.IActivityTaskManager", code);
                     }
@@ -1915,10 +1875,12 @@ public class MiniRuntime {
                     }
                 } catch (Throwable t2) { Log.w(TAG, "bound-provider dump failed: " + t2); }
             }
+            // The main thread is gone. Threads that wait for it would keep a dead app on the screen.
+            android.os.Process.killProcess(android.os.Process.myPid());
         }
     }
 
-    static void bindAndLaunch(IBinder appThread, String pkg, String act, String apk, ServiceBinding services,
+    static void bindAndLaunch(IBinder appThread, String pkg, String act, String apk, String provider,
             IsolatedServices.Instance isolated) throws Exception {
         Class<?> proxyCls = Class.forName("android.app.IApplicationThread$Stub$Proxy");
         Constructor<?> pc = proxyCls.getDeclaredConstructor(IBinder.class);
@@ -1930,6 +1892,7 @@ public class MiniRuntime {
                     installChoreographerShim();
                     installWindowSessionStub();
                     installNoSensorManager();
+                    SoftBitmaps.install();
                     // Apps (ACRA, Crashlytics, ...) replace the default handler and may swallow the
                     // trace: log first, then delegate to whatever was there.
                     final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
@@ -1947,7 +1910,8 @@ public class MiniRuntime {
             PackageInfo gms = gmsPackageInfo();
             if (gms != null && gms.providers != null)
                 for (ProviderInfo p : gms.providers)
-                    if (p != null && p.authority != null && p.enabled) parsedProviders.add(new ProviderInfo(p));
+                    if (p != null && p.authority != null && p.enabled && ServiceBinding.processOf(p).equals(provider))
+                        parsedProviders.add(new ProviderInfo(p));
             Log.i(TAG, "microG providers to install: " + parsedProviders.size());
         }
         if (isolated == null && pkg.equals(System.getenv("ALR_APP_PKG"))) {
@@ -2056,14 +2020,14 @@ public class MiniRuntime {
             if (m.getName().equals("bindApplication")) { bind = m; break; }
         }
         if (bind == null) throw new RuntimeException("bindApplication method not found");
-        RandomAccessFile shm = new RandomAccessFile(services == null ? "/data/alr-framework/shmem.bin" : GMS_DIR + "/shmem.bin", "rw");
+        RandomAccessFile shm = new RandomAccessFile(provider == null ? "/data/alr-framework/shmem.bin" : GMS_DIR + "/shmem-" + provider + ".bin", "rw");
         shm.setLength(16384);
         FileDescriptor appMemFd = shm.getFD();
         Object[] bargs = new Object[] {
-            pkg, appInfo, null, null, Boolean.FALSE, providerList, null, null, null, null, null,
+            provider != null ? provider : pkg, appInfo, null, null, Boolean.FALSE, providerList, null, null, null, null, null,
             0, Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Boolean.FALSE,
             config, compat, null, new Bundle(), "alr", null, null,
-            new long[0], new long[0], null, appMemFd, 0L, 0L
+            CompatChanges.disabledFor(appInfo.targetSdkVersion), new long[0], null, appMemFd, 0L, 0L
         };
         Log.i(TAG, "calling bindApplication params=" + bind.getParameterCount());
         bind.invoke(proxy, bargs);
@@ -2073,10 +2037,8 @@ public class MiniRuntime {
             isolated.attached(proxy, compat, appThread);
             return;
         }
-        if (services != null) {
-            services.attached(proxy,compat,appThread);
-            return;
-        }
+        ServiceBinding.attached(provider != null ? provider : pkg, proxy, compat, appThread);
+        if (provider != null) return;
         HOST_BOUND.countDown();
 
         launchProxy = proxy;
@@ -2089,6 +2051,55 @@ public class MiniRuntime {
     }
 
     /** Launch `act` of the hosted app through the app thread (LaunchActivityItem). */
+    private static int activityTaskCall(String name) {
+        try {
+            return (Integer) getStatic(Class.forName("android.app.IActivityTaskManager$Stub"), "TRANSACTION_" + name);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** Start an activity of the app, or do what comes closest to starting one of another app. */
+    private static void startActivity(String launchPkg, Intent target, IBinder resultTo, String who, int request) {
+        String cls = target == null || target.getComponent() == null ? null : target.getComponent().getClassName();
+        if (cls != null && cls.startsWith(".")) cls = launchPkg + cls;
+        if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
+        if (cls != null && hostedActivities.containsKey(cls)) {
+            Log.i(TAG, "startActivity -> " + cls);
+            if (cls.contains("Crash") && target.getExtras() != null) {
+                // Crash-reporter activities carry the stack trace: surface it.
+                for (String k : target.getExtras().keySet())
+                    Log.w(TAG, "crash-report extra " + k + " = " + target.getExtras().get(k));
+            }
+            final String name = cls;
+            new Thread(() -> {
+                try {
+                    launchActivity(name, target, resultTo, who, request);
+                } catch (Throwable t) {
+                    Log.e(TAG, "startActivity launch failed", t);
+                }
+            }, "alr-start-activity").start();
+        } else if (Packages.startActivity(target)) {
+            Log.i(TAG, "startActivity outside the app: " + target.getAction());
+        } else if (target != null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(target.getAction())) {
+            // Runtime permission request: there is no permission UI. Deliver a result so the app does not wait
+            // forever: what `alr grant` allowed (nothing is approved on the user's behalf by default).
+            String[] names = target.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
+            Log.i(TAG, "permission request code=" + request + " " + java.util.Arrays.toString(names));
+            mainHandler().post(() -> {
+                try {
+                    Object act = findActivity();
+                    if (act instanceof android.app.Activity && names != null)
+                        BackStack.permissions((android.app.Activity) act, request, names);
+                } catch (Exception e) { Log.e(TAG, "permission request failed", e); }
+            });
+        } else {
+            Log.w(TAG, "startActivity ignored (not an own explicit activity): " + target
+                    + " cls=" + cls + " known=" + hostedActivities.keySet());
+            BackStack.cancelled(resultTo, who, request);
+        }
+    }
+
     static void launchActivity(String act, Intent fromIntent, IBinder resultTo, String who, int request)
             throws Exception {
         final Object proxy = launchProxy;
@@ -2269,7 +2280,9 @@ public class MiniRuntime {
 
     /** ALR_DEBUG_THREADS=1: 60 s (ALR_DEBUG_THREADS_SECONDS) after start, log the main looper's queue
      *  and every non-idle thread; =all: every thread. Again whenever /data/alr-dump-threads appears, then
-     *  with the activities' own dumps and a heap dump. */
+     *  with the activities' own dumps and a heap dump. microG's process watches /data/alr-dump-gms. */
+    private static boolean microgProcess;
+
     static void startThreadDiagnostics() {
         final String mode = System.getenv("ALR_DEBUG_THREADS"); // 1: busy threads only, all: every thread
         final boolean all = "all".equals(mode);
@@ -2279,12 +2292,12 @@ public class MiniRuntime {
             try {
                 long delay = 60000;
                 try { delay = Long.parseLong(System.getenv("ALR_DEBUG_THREADS_SECONDS")) * 1000; } catch (Exception ignored) {}
-                java.io.File now = new java.io.File("/data/alr-dump-threads");
+                java.io.File now = new java.io.File(microgProcess ? "/data/alr-dump-gms" : "/data/alr-dump-threads");
                 for (long due = android.os.SystemClock.uptimeMillis() + delay; ; ) {
                 while (!now.delete() && (due == 0 || android.os.SystemClock.uptimeMillis() < due)) Thread.sleep(500);
                 boolean asked = due == 0 || android.os.SystemClock.uptimeMillis() < due;
                 due = 0;
-                if (asked) dumpActivities();
+                if (asked && !microgProcess) dumpActivities();
                 android.os.Looper.getMainLooper().dump(new android.util.Printer() {
                     @Override public void println(String x) { Log.w(TAG, "mainq " + x); }
                 }, "");
@@ -2449,42 +2462,8 @@ public class MiniRuntime {
                         // Paint the Java launcher decor as a startup fallback but
                         // keep polling: the real NativeActivity replaces it.
                         javaDecorPosted = true;
-                        final Object actObj = activity;
                         android.os.Handler handler = new SystemStubs.RuntimeHandler(android.os.Looper.getMainLooper());
-                        handler.post(() -> {
-                            // Render now, then keep refreshing so the last frame is the settled UI.
-                            // The on-screen activity can change (splash -> main): re-resolve every tick
-                            // and run Start/Resume once for each new Java activity (LaunchActivityItem
-                            // alone stops at onCreate; content loaders and Compose need resume).
-                            final boolean live = new File("/dev/alr-frames/input.events").isFile();
-                            final int[] left = {live ? Integer.MAX_VALUE : 25};
-                            if (live) startJavaInput(handler);
-                            Runnable[] again = new Runnable[1];
-                            again[0] = () -> {
-                                boolean animating = false;
-                                try {
-                                    Object cur = findActivity();
-                                    if (cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)) {
-                                        android.app.Activity a = (android.app.Activity) cur;
-                                        if (BackStack.start(a)) {
-                                            loadPostLaunchProbe(a);
-                                            Log.i(TAG, "on screen: " + a.getClass().getName());
-                                            try {
-                                                BackStack.resume(a);
-                                            } catch (Throwable t) {
-                                                Log.e(TAG, "java lifecycle failed", t);
-                                            }
-                                        }
-                                        renderJavaDecor(a);
-                                        animating = SubWindows.animating(a.getWindow().getDecorView());
-                                    }
-                                } catch (Throwable t) {
-                                    Log.e(TAG, "render failed", t);
-                                }
-                                if (--left[0] > 0) handler.postDelayed(again[0], !live ? 1000 : animating ? 16 : 100);
-                            };
-                            again[0].run();
-                        });
+                        handler.post(() -> DecorLoop.start(handler));
                     }
                 }
                 if (nativeActivity == null) {
@@ -2498,7 +2477,7 @@ public class MiniRuntime {
                     try {
                         // LaunchActivityItem alone stops at onCreate. Native event
                         // loops need START and RESUME before they process redraws.
-                        BackStack.resume(nativeActivityObj);
+                        BackStack.start(nativeActivityObj);
                         startNativeSurface(nativeActivityObj);
                     } catch (Throwable t) {
                         Log.e(TAG, "native lifecycle failed", t);
@@ -2852,6 +2831,10 @@ public class MiniRuntime {
                         case "equals": return proxy == args[0];
                         case "hashCode": return System.identityHashCode(proxy);
                         case "toString": return "ALR root of " + decor;
+                        case "requestLayout": case "invalidateChild": case "invalidateChildInParent":
+                        case "onDescendantInvalidated":
+                            DecorLoop.request();
+                            return null;
                         default:
                             Class<?> r = method.getReturnType();
                             return r == boolean.class ? (Object) false : r == int.class ? (Object) 0 : null;
@@ -2905,11 +2888,12 @@ public class MiniRuntime {
                 assign.setAccessible(true);
                 assign.invoke(decor, rootParent(decor));
             }
-            // DecorView.onAttachedToWindow needs a real ViewRootImpl, so attach its children only.
+            // The decor too, not only what is in it: apps post to it and ask it for the window's insets, and
+            // attaching it is what calls Activity.onAttachedToWindow.
             if (decor instanceof android.view.ViewGroup) {
                 android.view.ViewGroup g = (android.view.ViewGroup) decor;
-                for (int i = 0; i < g.getChildCount(); i++) dispatch.invoke(g.getChildAt(i), info, View.VISIBLE);
-                Log.i(TAG, "decor children attached: " + (g.getChildCount() > 0 && g.getChildAt(0).isAttachedToWindow()));
+                dispatch.invoke(decor, info, View.VISIBLE);
+                Log.i(TAG, "decor attached: " + decor.isAttachedToWindow());
                 // ViewRootImpl would now report window focus (the only window on screen): views
                 // (hasWindowFocus) and the activity (onWindowFocusChanged) both see it. Game engines
                 // (Unity) do not start rendering without it.
@@ -2918,8 +2902,7 @@ public class MiniRuntime {
                     hf.setAccessible(true);
                     hf.setBoolean(info, true);
                 } catch (Throwable ignored) {}
-                for (int i = 0; i < g.getChildCount(); i++) g.getChildAt(i).dispatchWindowFocusChanged(true);
-                activity.onWindowFocusChanged(true);
+                decor.dispatchWindowFocusChanged(true); // the decor tells the activity
                 Log.i(TAG, "window focus delivered to " + activity.getClass().getName());
             }
         } catch (Throwable t) {
@@ -2932,7 +2915,7 @@ public class MiniRuntime {
      * request stops at a parent that is itself being laid out and then loses its mark, and later requests
      * from below stop at the views still marked: that part of the window would never be laid out again.
      */
-    private static void layoutDecor(View decor, int w, int h) {
+    static void layoutDecor(View decor, int w, int h) {
         for (int pass = 0; pass < 2; pass++) {
             decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
@@ -2953,71 +2936,6 @@ public class MiniRuntime {
         if (below && !v.isLayoutRequested()) v.forceLayout();
         return below || v.isLayoutRequested();
     }
-
-    static void renderJavaDecor(android.app.Activity activity) throws Exception {
-        View decor = activity.getWindow().getDecorView();
-        Rotation.follow(activity);
-        int w = frameW, h = frameH;
-        installChoreographerShim();
-        attachDecor(activity, decor);
-        layoutDecor(decor, w, h);
-        // ViewRootImpl.performTraversals normally fires these; listeners (androidx splash-screen
-        // compat, layout-dependent setup) gate content on them.
-        dispatchTreeObserver(decor, "dispatchOnGlobalLayout");
-        boolean drawOk = dispatchTreeObserver(decor, "dispatchOnPreDraw");
-        if (drawOk) { // a listener asked for another pass (content changed): lay out again
-            layoutDecor(decor, w, h);
-        }
-        if (DUMP_VIEWS && dumpTick++ % 50 == 0) dumpViews(decor, 0);
-        if (decorBitmap == null || decorBitmap.getWidth() != w || decorBitmap.getHeight() != h) decorBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        else decorBitmap.eraseColor(0);
-        Bitmap bmp = decorBitmap;
-        Canvas canvas = new Canvas(bmp);
-        SubWindows.beginDraw(decor);
-        decor.draw(canvas);
-        SubWindows.update(decor, w, h);
-        SubWindows.draw(canvas);
-        // SurfaceViews (games, video, maps) get a real BufferQueue; once one produces frames it
-        // publishes the composite (surface + this decor on top) and this path stops writing frames.
-        SurfaceFeed.update(decor, bmp, w, h);
-        if (SurfaceFeed.active()) {
-            everRendered = true;
-            return;
-        }
-        // Periodic refreshes can be cut off by process exit: write temp + rename so readers never see
-        // a torn frame.
-        // The PNG is only for headless inspection: when streaming live, refresh it about once a second.
-        boolean live = new File("/dev/alr-frames/input.events").isFile();
-        if (!live || (++pngTick % 10) == 1) {
-            FileOutputStream fos = new FileOutputStream("/data/alr-framework/frame.png.tmp");
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-            fos.close();
-            new File("/data/alr-framework/frame.png.tmp").renameTo(new File("/data/alr-framework/frame.png"));
-        }
-        int[] pixels = new int[w * h];
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
-        if (java.util.Arrays.equals(pixels, publishedDecor)) return; // nothing new to show
-        publishedDecor = pixels;
-        ByteBuffer raw = ByteBuffer.allocate(w * h * 4);
-        for (int px : pixels) {
-            raw.put((byte) ((px >> 16) & 0xff));
-            raw.put((byte) ((px >> 8) & 0xff));
-            raw.put((byte) (px & 0xff));
-            raw.put((byte) ((px >>> 24) & 0xff));
-        }
-        FileOutputStream rfo = new FileOutputStream("/dev/alr-frames/frame.rgba.tmp");
-        rfo.write(raw.array());
-        rfo.close();
-        new File("/dev/alr-frames/frame.rgba.tmp").renameTo(new File("/dev/alr-frames/frame.rgba"));
-        everRendered = true;
-        Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
-    }
-
-    private static final boolean DUMP_VIEWS = "1".equals(System.getenv("ALR_DUMP_VIEWS"));
-    private static int dumpTick;
-    private static int pngTick;
-    static int[] publishedDecor; // pixels of the last frame this path wrote
-    private static Bitmap decorBitmap; // frame-sized, reused by every decor draw
 
     /** Feed host window input (6-byte records: kind, action, a, b; kind 1 = key scan/keycode,
      *  kind 2 = touch x/y in frame pixels, 3-5 = controller, see HostInput) to whichever Java activity is on screen. Main looper. */

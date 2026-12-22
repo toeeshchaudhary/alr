@@ -468,8 +468,10 @@ const MAX_THREADS: u64 = 4096;
 /// syscalls return EPERM). Returns evidence for isolation.json / logs.
 pub fn apply_limits_and_seccomp() -> SandboxLimits {
     let mut out = SandboxLimits::default();
+    // `ALR_DEBUG_CORE=1`: leave core dumps on, to see where native code crashed.
+    let core = if std::env::var_os("ALR_DEBUG_CORE").is_some_and(|v| v == "1") { 4 << 30 } else { 0u64 };
     unsafe {
-        for (res, val) in [(RLIMIT_CORE, 0u64), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, MAX_THREADS)] {
+        for (res, val) in [(RLIMIT_CORE, core), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, MAX_THREADS)] {
             let lim = RLimit { rlim_cur: val, rlim_max: val };
             if setrlimit(res, &lim) != 0 && out.error.is_none() {
                 out.error = Some(format!("setrlimit({res}): {}", last_err()));
@@ -477,7 +479,7 @@ pub fn apply_limits_and_seccomp() -> SandboxLimits {
         }
         out.rlimit_nofile = 1024;
         out.rlimit_nproc = MAX_THREADS;
-        out.rlimit_core = 0;
+        out.rlimit_core = core;
 
         if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             out.error = Some(format!("prctl(NO_NEW_PRIVS): {}", last_err()));
@@ -517,6 +519,14 @@ extern "C" {
 }
 const LOCK_EX: c_int = 2;
 
+/// Be killed when the process that started this one ends, however it ends. An app left running without
+/// its `alr` would keep its files locked against the next start. The kernel forgets this whenever
+/// privileges change, so call it after that.
+pub fn die_with_parent() {
+    const PR_SET_PDEATHSIG: c_int = 1;
+    unsafe { prctl(PR_SET_PDEATHSIG, 9 as c_ulong, 0, 0, 0) };
+}
+
 /// Make the current process a process-group leader (so `alr stop` can kill the whole
 /// sandboxed ART process tree with kill(-pid)).
 pub fn become_process_group_leader() {
@@ -549,7 +559,7 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
         }
     }
     let _ = std::fs::create_dir_all(sysroot.join("dev"));
-    for d in ["null", "zero", "urandom", "random"] {
+    for d in ["null", "zero", "urandom", "random", "tty"] {
         let target = sysroot.join("dev").join(d);
         if !target.exists() {
             let _ = std::fs::write(&target, b"");
@@ -562,6 +572,7 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
             }
         }
     }
+    mount_terminals(&sysroot.join("dev"));
     let tmp = sysroot.join("tmp");
     let _ = std::fs::create_dir_all(&tmp);
     let ctmp = CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
@@ -601,6 +612,26 @@ pub fn mount_sysroot_runtime(sysroot: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `/dev/pts` and `/dev/ptmx` of the sandbox's own, for terminal apps: none of the host's terminals are in
+/// it. Best effort: nothing else needs them.
+fn mount_terminals(dev: &Path) {
+    let (pts, ptmx) = (dev.join("pts"), dev.join("ptmx"));
+    let _ = std::fs::create_dir(&pts);
+    if !ptmx.exists() {
+        let _ = std::fs::write(&ptmx, b"");
+    }
+    let c = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).unwrap();
+    let options = CString::new("newinstance,ptmxmode=0666,mode=0620").unwrap();
+    let kind = CString::new("devpts").unwrap();
+    unsafe {
+        if mount(kind.as_ptr(), c(&pts).as_ptr(), kind.as_ptr(), 2 | 8 /* MS_NOSUID | MS_NOEXEC */, options.as_ptr() as *const _) != 0
+            || mount(c(&pts.join("ptmx")).as_ptr(), c(&ptmx).as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) != 0
+        {
+            eprintln!("alr: no terminals in the sandbox: {}", last_err());
+        }
+    }
+}
+
 /// Mount the system partitions read-only, as on a device: apps cannot modify them, and ART refuses to
 /// load code an app could write. Best effort (mount_setattr needs Linux 5.12).
 pub fn mount_system_read_only(sysroot: &Path) {
@@ -627,10 +658,11 @@ pub fn mount_system_read_only(sysroot: &Path) {
 
 /// Bind-mount the app's private and external storage into the sysroot before chroot:
 /// `<data>/internal` -> `<sysroot>/data/alr-private` and `<data>/external` ->
-/// `<sysroot>/storage/emulated/0`. Rejects symlinked sources/targets and any source that
+/// `<sysroot>/storage/emulated/0`. The private storage is also at `/data/data/<package>`, which native
+/// code often has built in. Rejects symlinked sources/targets and any source that
 /// escapes the `data` root after canonicalization. Must run inside the private mount
 /// namespace with CAP_SYS_ADMIN.
-pub fn mount_app_storage(sysroot: &Path, data: &Path) -> Result<(), String> {
+pub fn mount_app_storage(sysroot: &Path, data: &Path, package: &str) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 
     fn cpath(path: &Path, what: &str) -> Result<CString, String> {
@@ -673,8 +705,13 @@ pub fn mount_app_storage(sysroot: &Path, data: &Path) -> Result<(), String> {
         .map_err(|e| format!("canonicalize sysroot {}: {e}", sysroot.display()))?;
     let data_real = std::fs::canonicalize(data)
         .map_err(|e| format!("canonicalize data {}: {e}", data.display()))?;
-    let binds: [(&str, &str); 2] = [
+    if package.is_empty() || package.starts_with('.') || !package.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)) {
+        return Err(format!("bad package name {package:?}"));
+    }
+    let named = format!("data/data/{package}");
+    let binds: [(&str, &str); 3] = [
         ("internal", "data/alr-private"),
+        ("internal", &named),
         ("external", "storage/emulated/0"),
     ];
     for (src_name, rel_target) in binds {

@@ -243,7 +243,7 @@ fn install_and_run_dex_app() {
     assert!(dt.contains("Exec=alr run com.example.hello"));
     assert!(dt.contains("Name=Hello DEX"));
 
-    let out = run_alr(&root, &xdg, &["run", "com.example.hello"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.hello", "--engine", "interpreter"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -282,7 +282,7 @@ fn install_and_run_native_app_with_jni_bridge() {
     let out = run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     grant(&root, &xdg, "com.example.nativeapp", "CAMERA");
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "interpreter"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     // value produced by the host-compiled C library through our fake JNIEnv
@@ -572,7 +572,7 @@ fn run_window_and_stop_app() {
     let (root, xdg) = workdir("run-window");
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-dex.apk")]).status.success());
     let child = Command::new(alr_bin())
-        .args(["run", "com.example.hello", "--window", "--seconds", "8"])
+        .args(["run", "com.example.hello", "--engine", "interpreter", "--window", "--seconds", "8"])
         .env("ALR_ROOT", &root)
         .env("XDG_DATA_HOME", &xdg)
         .stdout(Stdio::piped())
@@ -773,11 +773,11 @@ fn permissions_grant_revoke_and_enforcement() {
     let (root, xdg) = workdir("perms");
     assert!(run_alr(&root, &xdg, &["install", &fixture("hello-native.apk")]).status.success());
     // camera is sensitive -> a normal run is denied by default until granted
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "interpreter"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("CAMERA"));
     // explicit opt-out still works
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--no-enforce-permissions"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "interpreter", "--no-enforce-permissions"]);
     assert!(out.status.success(), "opt-out run failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("not granted"));
@@ -785,12 +785,12 @@ fn permissions_grant_revoke_and_enforcement() {
     assert!(run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "CAMERA"]).status.success());
     let out = run_alr(&root, &xdg, &["permissions", "com.example.nativeapp"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("[    granted] android.permission.CAMERA"));
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "interpreter"]);
     assert!(out.status.success(), "enforced run failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello from native JNI"));
     // revoke effective on next launch
     assert!(run_alr(&root, &xdg, &["revoke", "com.example.nativeapp", "android.permission.CAMERA"]).status.success());
-    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.nativeapp", "--engine", "interpreter"]);
     assert!(!out.status.success());
     // unknown permission rejected
     let out = run_alr(&root, &xdg, &["grant", "com.example.nativeapp", "ACCESS_FINE_LOCATION"]);
@@ -841,7 +841,7 @@ fn alternate_v2_signature_schemes_verify() {
     // installs and runs through the normal flow
     let out = run_alr(&root, &xdg, &["install", &fixture("hello-ecdsa.apk")]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = run_alr(&root, &xdg, &["run", "com.example.helloecdsa"]);
+    let out = run_alr(&root, &xdg, &["run", "com.example.helloecdsa", "--engine", "interpreter"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello from DEX (com/example/helloecdsa/MainActivity)"));
 

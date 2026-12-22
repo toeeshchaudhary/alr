@@ -220,7 +220,7 @@ impl Controls {
         self.axes = [0.0; 8];
     }
 
-    pub fn playing(&self) -> bool { self.profile.enabled && !self.ui.open }
+    pub fn playing(&self) -> bool { self.profile.enabled && !self.ui.modal() }
 
     pub fn set_enabled(&mut self, on: bool) {
         self.release();
