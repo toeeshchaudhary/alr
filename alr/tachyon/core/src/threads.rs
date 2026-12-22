@@ -350,8 +350,8 @@ pub fn spawn(proc: &Arc<Process>, parent: &Cpu, s: ThreadSpawn) -> i64 {
 /// Run one spawned guest thread until it exits (or the process exits), then perform
 /// CHILD_CLEARTID.
 fn run_guest_thread(cpu: &mut Cpu, proc: &Arc<Process>) {
-    // Each thread owns its JIT (no shared mutable translation state).
-    let mut jit = if std::env::var_os("TACHYON_NO_JIT").is_some() { None } else { Some(crate::jit::Jit::new()) };
+    // Each thread owns its JIT while it runs (no shared mutable translation state).
+    let mut jit = if std::env::var_os("TACHYON_NO_JIT").is_some() { None } else { Some(crate::jit::ThreadJit::take(cpu.pc)) };
     loop {
         if cpu.exit.is_some() || proc.exited() {
             break;

@@ -3,7 +3,7 @@
 use crate::cpu::Cpu;
 use crate::hostcall::host_call;
 use crate::interp::Fault;
-use crate::jit::Jit;
+use crate::jit::ThreadJit;
 use crate::threads::{self, GuestTls, Process};
 use std::sync::Arc;
 
@@ -52,7 +52,9 @@ pub struct CallResult {
 
 /// A guest execution context: owns a guest stack and decides which addresses are guest code.
 pub struct Machine {
-    jit: Option<Jit>,
+    /// Taken at the first call.
+    jit: Option<ThreadJit>,
+    interpret: bool,
     /// Shared per-process state handed to every guest thread.
     proc: Arc<Process>,
     /// Guest TLS block (Bionic TCB) for the main thread.
@@ -67,7 +69,8 @@ impl Machine {
     /// a branch to any other address is treated as a call into x86-64 host code.
     pub fn new(is_guest: impl Fn(u64) -> bool + Send + Sync + 'static) -> Machine {
         Machine {
-            jit: if std::env::var_os("TACHYON_NO_JIT").is_some() { None } else { Some(Jit::new()) },
+            jit: None,
+            interpret: std::env::var_os("TACHYON_NO_JIT").is_some(),
             proc: Arc::new(Process::new(is_guest)),
             tls: GuestTls::new(),
             tpidr_el0: 0,
@@ -77,7 +80,8 @@ impl Machine {
 
     /// Force the interpreter (true) or the JIT (false) regardless of the environment.
     pub fn use_interpreter(&mut self, yes: bool) {
-        self.jit = if yes { None } else { Some(Jit::new()) };
+        self.interpret = yes;
+        self.jit = None;
     }
 
     /// Per-process state shared by all guest threads.
@@ -138,6 +142,9 @@ impl Machine {
         cpu.x[30] = SENTINEL;
         cpu.pc = entry;
         self.steps = 0;
+        if self.jit.is_none() && !self.interpret {
+            self.jit = Some(ThreadJit::take(entry));
+        }
         crate::jit::set_last_cpu(&cpu as *const Cpu);
         // Restore the outer call's CPU on every exit path (also a fault): crash reporters and
         // nested calls read it.

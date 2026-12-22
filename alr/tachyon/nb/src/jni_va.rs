@@ -33,7 +33,28 @@ enum Kind {
 }
 
 static LEARNED: AtomicBool = AtomicBool::new(false);
-static ENTRIES: OnceLock<HashMap<u64, Kind>> = OnceLock::new();
+/// The intercepted entries by address. Every call from guest to host asks here, and nearly all are
+/// about functions of other libraries, so the span of addresses is looked at first.
+struct Entries { low: u64, span: u64, kinds: Vec<(u64, Kind)> }
+
+impl Entries {
+    fn new(mut kinds: Vec<(u64, Kind)>) -> Entries {
+        kinds.sort_by_key(|e| e.0);
+        kinds.dedup_by_key(|e| e.0);
+        let (low, high) = (kinds.first().map_or(0, |e| e.0), kinds.last().map_or(0, |e| e.0));
+        Entries { low, span: high - low, kinds }
+    }
+
+    #[inline]
+    fn get(&self, pc: u64) -> Option<Kind> {
+        if pc.wrapping_sub(self.low) > self.span {
+            return None;
+        }
+        self.kinds.binary_search_by_key(&pc, |e| e.0).ok().map(|i| self.kinds[i].1)
+    }
+}
+
+static ENTRIES: OnceLock<Entries> = OnceLock::new();
 static SIGS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
 // JNI function table indices (JNI specification order).
@@ -71,7 +92,7 @@ pub fn learn(is_jni_on_load: bool, arg0: u64) {
     }
     let table = unsafe { *(env as *const *const u64) };
     let at = |i: usize| unsafe { *table.add(i) };
-    let mut m = HashMap::new();
+    let mut m: HashMap<u64, Kind> = HashMap::new();
     m.insert(at(GET_METHOD_ID), Kind::GetMethod);
     m.insert(at(GET_STATIC_METHOD_ID), Kind::GetMethod);
     m.insert(at(NEW_OBJECT_V), Kind::V3);
@@ -87,7 +108,7 @@ pub fn learn(is_jni_on_load: bool, arg0: u64) {
     }
     let n = m.len();
     register_pairs(table);
-    let _ = ENTRIES.set(m);
+    let _ = ENTRIES.set(Entries::new(m.into_iter().collect()));
     tachyon_core::machine::set_host_call_hook(hook);
     crate::trace(&format!("[jni-va] intercepting {n} JNI table entries (table {table:p})"));
 }
@@ -208,7 +229,7 @@ fn sig_of(mid: u64) -> Option<String> {
 
 fn hook(cpu: &mut Cpu) -> bool {
     let Some(entries) = ENTRIES.get() else { return false };
-    let Some(&kind) = entries.get(&cpu.pc) else { return false };
+    let Some(kind) = entries.get(cpu.pc) else { return false };
     let f = cpu.pc;
     let gp = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]];
     let mut xmm = [[0u64; 2]; 8];
@@ -307,6 +328,14 @@ mod tests {
             gr_offs: -64 + 8 * used_gp as i32,
             vr_offs: -128 + 16 * used_fp as i32,
         }
+    }
+
+    #[test]
+    fn entries_are_found_and_nothing_else_is() {
+        let e = Entries::new(vec![(900, Kind::V4), (100, Kind::V3), (500, Kind::GetMethod)]);
+        assert!(matches!((e.get(100), e.get(500), e.get(900)), (Some(Kind::V3), Some(Kind::GetMethod), Some(Kind::V4))));
+        for pc in [0, 99, 101, 499, 901, u64::MAX] { assert!(e.get(pc).is_none(), "{pc}"); }
+        assert!(Entries::new(vec![]).get(5).is_none());
     }
 
     #[test]

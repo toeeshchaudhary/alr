@@ -3,7 +3,8 @@
 //! Version 1 keeps every guest register in the [`Cpu`] struct (reachable through `rbx`) and
 //! computes with a handful of scratch registers. Any instruction the JIT does not compile is
 //! executed by the interpreter from inside the block, so coverage can grow without ever
-//! affecting correctness. Flags are materialised eagerly into `cpu.nzcv`.
+//! affecting correctness. Flags stay in the host flags while the next
+//! instruction can use them there, and reach `cpu.nzcv` only when something may read them.
 
 use crate::cpu::Cpu;
 use crate::interp::{bitfield_masks, Fault};
@@ -209,6 +210,77 @@ struct Gen {
     fma: bool,
     /// Fast FP ops have run since the last MXCSR -> FPSR sync (compile-time state).
     fp_dirty: bool,
+    /// The last instruction's ARM flags are still in the host flags, not in `cpu.nzcv` (compile-time state).
+    pending: Option<HostFlags>,
+    /// Where translation stops; everything is live there.
+    stop: Option<u64>,
+}
+
+/// What produced the host flags, which decides how ARM's C reads from them.
+#[derive(Clone, Copy, PartialEq)]
+enum HostFlags {
+    /// Subtraction: ARM C = !CF.
+    Sub,
+    /// Addition or logic: ARM C = CF.
+    Add,
+}
+
+impl HostFlags {
+    /// The host condition equal to `cond`, if one exists.
+    fn cond(self, cond: Cond) -> Option<X> {
+        let sub = self == HostFlags::Sub;
+        Some(match cond {
+            Cond::Eq => X::E,
+            Cond::Ne => X::NE,
+            Cond::Cs => if sub { X::AE } else { X::B },
+            Cond::Cc => if sub { X::B } else { X::AE },
+            Cond::Mi => X::S,
+            Cond::Pl => X::NS,
+            Cond::Vs => X::O,
+            Cond::Vc => X::NO,
+            Cond::Hi if sub => X::A,
+            Cond::Ls if sub => X::BE,
+            Cond::Ge => X::GE,
+            Cond::Lt => X::L,
+            Cond::Gt => X::G,
+            Cond::Le => X::LE,
+            _ => return None,
+        })
+    }
+}
+
+/// Can code from `pc` read NZCV before setting it? Looks only at code in `page`, which holds the
+/// block being translated and so is known to be readable; anything not understood counts as a reader.
+fn flags_live(mut pc: u64, page: u64, stop: Option<u64>, mut budget: u32) -> bool {
+    while budget > 0 {
+        budget -= 1;
+        if pc >> 12 != page || pc & 3 != 0 || Some(pc) == stop {
+            return true;
+        }
+        match decode(unsafe { std::ptr::read_unaligned(pc as *const u32) }) {
+            Insn::AddSubImm { set_flags, .. } | Insn::AddSubShifted { set_flags, .. } | Insn::AddSubExtended { set_flags, .. } => {
+                if set_flags { return false; }
+            }
+            Insn::LogicalImm { opc, .. } | Insn::LogicalShifted { opc, .. } => {
+                if opc == LogicalOp::Ands { return false; }
+            }
+            Insn::FpCompare { .. } => return false,
+            Insn::MoveWide { .. } | Insn::Bitfield { .. } | Insn::Extract { .. } | Insn::Adr { .. } | Insn::Madd { .. }
+            | Insn::MaddLong { .. } | Insn::MulHi { .. } | Insn::LoadStoreImm { .. } | Insn::LoadStoreReg { .. }
+            | Insn::LoadStoreLiteral { .. } | Insn::LoadStorePair { .. } | Insn::FpMovGpr { .. } => {}
+            Insn::Branch { link: false, offset } => {
+                pc = pc.wrapping_add(offset as i64 as u64);
+                continue;
+            }
+            Insn::CompareBranch { offset, .. } | Insn::TestBranch { offset, .. } => {
+                budget /= 2;
+                if flags_live(pc.wrapping_add(offset as i64 as u64), page, stop, budget) { return true; }
+            }
+            _ => return true,
+        }
+        pc += 4;
+    }
+    true
 }
 
 macro_rules! w2 {
@@ -281,26 +353,29 @@ impl Gen {
         }
     }
 
-    /// Zero the four scratch registers that collect flag bits. Must precede the flag-setting op.
-    fn flags_prologue(&mut self) {
-        for r in [R8_, R9_, R10_, R11_] {
-            self.c.xor_rr(R32(r), R32(r));
+    /// Put the pending host flags into `cpu.nzcv`. Leaves the host flags unusable. Clobbers R8-R11.
+    fn store_flags(&mut self, kind: HostFlags) {
+        let (n, z, c, v) = (R8_, R9_, R10_, R11_);
+        self.c.setcc(X::S, R8(n));
+        self.c.setcc(X::E, R8(z));
+        self.c.setcc(if kind == HostFlags::Sub { X::AE } else { X::B }, R8(c));
+        self.c.setcc(X::O, R8(v));
+        for r in [n, z, c, v] {
+            self.c.movzx_r32_r8(R32(r), R8(r));
         }
+        self.c.lea_r32(R32(n), Mem::base_index(R64(z), R64(n), 2));
+        self.c.lea_r32(R32(c), Mem::base_index(R64(v), R64(c), 2));
+        self.c.lea_r32(R32(n), Mem::base_index(R64(c), R64(n), 4));
+        self.c.shl_ri(R32(n), 28);
+        self.c.mov_mr(cpu_mem(off_nzcv()), R32(n));
     }
-    /// Convert x86 flags to ARM NZCV and store them. `sub_carry`: ARM C = NOT x86 CF.
-    fn flags_epilogue(&mut self, sub_carry: bool) {
-        self.c.setcc(X::S, R8(R8_));
-        self.c.setcc(X::E, R8(R9_));
-        self.c.setcc(if sub_carry { X::AE } else { X::B }, R8(R10_));
-        self.c.setcc(X::O, R8(R11_));
-        self.c.shl_ri(R32(R8_), 31);
-        self.c.shl_ri(R32(R9_), 30);
-        self.c.shl_ri(R32(R10_), 29);
-        self.c.shl_ri(R32(R11_), 28);
-        self.c.or_rr(R32(R8_), R32(R9_));
-        self.c.or_rr(R32(R10_), R32(R11_));
-        self.c.or_rr(R32(R8_), R32(R10_));
-        self.c.mov_mr(cpu_mem(off_nzcv()), R32(R8_));
+    /// End the pending state before the code at `pc`, storing the flags if it may read them.
+    fn settle_flags(&mut self, pc: u64, page: u64) {
+        if let Some(kind) = self.pending.take() {
+            if flags_live(pc, page, self.stop, 12) {
+                self.store_flags(kind);
+            }
+        }
     }
 
     /// Evaluate an ARM condition into R10 (0 or 1). Clobbers R10, R11.
@@ -429,12 +504,9 @@ impl Gen {
             Insn::AddSubImm { sf, sub, set_flags, shift12, imm, rn, rd } => {
                 let v = ((imm as i32) << if shift12 { 12 } else { 0 }) as i64;
                 self.ld_sp(RAX, rn);
-                if set_flags {
-                    self.flags_prologue();
-                }
                 if sub { wi!(self, sf, sub_ri, RAX, v) } else { wi!(self, sf, add_ri, RAX, v) }
                 if set_flags {
-                    self.flags_epilogue(sub);
+                    self.pending = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
                     self.st(RAX, rd);
                 } else {
                     self.st_sp(RAX, rd);
@@ -448,12 +520,9 @@ impl Gen {
                 self.ld(RAX, rn);
                 self.ld(RCX, rm);
                 self.shift_reg(sf, RCX, shift, amount as u32);
-                if set_flags {
-                    self.flags_prologue();
-                }
                 if sub { w2!(self, sf, sub_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
                 if set_flags {
-                    self.flags_epilogue(sub);
+                    self.pending = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
                 }
                 self.st(RAX, rd);
                 Some(false)
@@ -461,16 +530,13 @@ impl Gen {
             Insn::LogicalImm { sf, opc, imm, rn, rd, .. } => {
                 self.ld(RAX, rn);
                 self.imm64(RCX, if sf { imm } else { imm & 0xFFFF_FFFF });
-                if opc == LogicalOp::Ands {
-                    self.flags_prologue();
-                }
                 match opc {
                     LogicalOp::And | LogicalOp::Ands => w2!(self, sf, and_rr, RAX, RCX),
                     LogicalOp::Orr => w2!(self, sf, or_rr, RAX, RCX),
                     LogicalOp::Eor => w2!(self, sf, xor_rr, RAX, RCX),
                 }
                 if opc == LogicalOp::Ands {
-                    self.flags_epilogue(false);
+                    self.pending = Some(HostFlags::Add);
                     self.st(RAX, rd);
                 } else {
                     self.st_sp(RAX, rd);
@@ -484,16 +550,13 @@ impl Gen {
                 if invert {
                     w1!(self, sf, not_r, RCX);
                 }
-                if opc == LogicalOp::Ands {
-                    self.flags_prologue();
-                }
                 match opc {
                     LogicalOp::And | LogicalOp::Ands => w2!(self, sf, and_rr, RAX, RCX),
                     LogicalOp::Orr => w2!(self, sf, or_rr, RAX, RCX),
                     LogicalOp::Eor => w2!(self, sf, xor_rr, RAX, RCX),
                 }
                 if opc == LogicalOp::Ands {
-                    self.flags_epilogue(false);
+                    self.pending = Some(HostFlags::Add);
                 }
                 self.st(RAX, rd);
                 Some(false)
@@ -523,6 +586,23 @@ impl Gen {
                 let base = if page { pc & !0xFFF } else { pc };
                 self.imm64(RAX, base.wrapping_add(imm as u64));
                 self.st(RAX, rd);
+                Some(false)
+            }
+            Insn::CondSelect { sf, op, cond, rm, rn, rd } if self.pending.is_some() => {
+                // Nothing here may touch the host flags: a later reader can still use them.
+                let x = self.pending.and_then(|k| k.cond(cond))?;
+                for (dst, r) in [(RDX, rn), (RCX, rm)] {
+                    if r == 31 { self.c.mov_ri(R32(dst), 0) } else { self.ld(dst, r) }
+                }
+                if matches!(op, SelectOp::Csinv | SelectOp::Csneg) {
+                    w1!(self, sf, not_r, RCX);
+                }
+                if matches!(op, SelectOp::Csinc | SelectOp::Csneg) {
+                    let m = Mem::base_disp(R64(RCX), 1);
+                    if sf { self.c.lea_r64(R64(RCX), m) } else { self.c.lea_r32(R32(RCX), m) }
+                }
+                if sf { self.c.cmov_rr(x.invert(), R64(RDX), R64(RCX)) } else { self.c.cmov_rr(x.invert(), R32(RDX), R32(RCX)) }
+                self.st(RDX, rd);
                 Some(false)
             }
             Insn::CondSelect { sf, op, cond, rm, rn, rd } => {
@@ -1029,18 +1109,21 @@ impl Gen {
             }
             Insn::CondCompare { sf, sub, is_imm, imm5, rm, cond, nzcv, rn } => {
                 let (skip, done) = (self.c.new_label(), self.c.new_label());
-                self.cond_bool(cond);
-                self.c.test_rr(R32(R10_), R32(R10_));
-                self.c.jcc_label(X::E, skip);
+                if let Some(x) = self.pending.take().and_then(|k| k.cond(cond)) {
+                    self.c.jcc_label(x.invert(), skip);
+                } else {
+                    self.cond_bool(cond);
+                    self.c.test_rr(R32(R10_), R32(R10_));
+                    self.c.jcc_label(X::E, skip);
+                }
                 self.ld(RAX, rn);
                 if is_imm {
                     self.c.mov_ri(R32(RCX), imm5 as i64);
                 } else {
                     self.ld(RCX, rm);
                 }
-                self.flags_prologue();
                 if sub { w2!(self, sf, cmp_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
-                self.flags_epilogue(sub);
+                self.store_flags(if sub { HostFlags::Sub } else { HostFlags::Add });
                 self.c.jmp_label(done);
                 self.c.bind_label(skip);
                 self.c.mov_mi(cpu_mem(off_nzcv()), tachyon_x86emit::Width::D, (((nzcv as u32) << 28) as i32) as i64);
@@ -1063,12 +1146,9 @@ impl Gen {
                 if amount != 0 {
                     self.c.shl_ri(R64(RCX), amount);
                 }
-                if set_flags {
-                    self.flags_prologue();
-                }
                 if sub { w2!(self, sf, sub_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
                 if set_flags {
-                    self.flags_epilogue(sub);
+                    self.pending = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
                     self.st(RAX, rd);
                 } else {
                     self.st_sp(RAX, rd);
@@ -1254,6 +1334,20 @@ impl Gen {
                     self.st(RDX, 30);
                 }
                 self.goto(pc.wrapping_add(offset as i64 as u64));
+                Some(true)
+            }
+            Insn::BranchCond { cond, offset } if self.pending.is_some() => {
+                let kind = self.pending.take()?;
+                let (x, taken) = (kind.cond(cond)?, self.c.new_label());
+                let to = pc.wrapping_add(offset as i64 as u64);
+                self.c.jcc_label(x, taken);
+                self.pending = Some(kind);
+                self.settle_flags(pc + 4, pc >> 12);
+                self.goto(pc + 4);
+                self.c.bind_label(taken);
+                self.pending = Some(kind);
+                self.settle_flags(to, pc >> 12);
+                self.goto(to);
                 Some(true)
             }
             Insn::BranchCond { cond, offset } => {
@@ -1831,6 +1925,47 @@ impl Gen {
     }
 }
 
+/// Translations of threads that ended, for threads to come. An engine that starts a thread for every
+/// frame would otherwise translate the same code again every frame.
+static IDLE: std::sync::Mutex<Vec<Jit>> = std::sync::Mutex::new(Vec::new());
+const MAX_IDLE: usize = 32;
+
+/// A thread's own JIT, passed on when the thread ends.
+pub struct ThreadJit(Option<Jit>);
+
+impl ThreadJit {
+    /// For a thread that starts at guest address `entry`: the translations that already have it, or
+    /// else the largest set there is, or else a new one.
+    pub fn take(entry: u64) -> ThreadJit {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let best = (0..idle.len()).max_by_key(|&i| (idle[i].blocks.contains_key(&entry), idle[i].blocks.len()));
+        let jit = best.map(|i| idle.swap_remove(i));
+        drop(idle);
+        ThreadJit(Some(jit.unwrap_or_default()))
+    }
+}
+
+impl std::ops::Deref for ThreadJit {
+    type Target = Jit;
+    fn deref(&self) -> &Jit { self.0.as_ref().unwrap() }
+}
+
+impl std::ops::DerefMut for ThreadJit {
+    fn deref_mut(&mut self) -> &mut Jit { self.0.as_mut().unwrap() }
+}
+
+impl Drop for ThreadJit {
+    fn drop(&mut self) {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let surplus = if idle.len() < MAX_IDLE { None } else {
+            (0..idle.len()).min_by_key(|&i| idle[i].blocks.len()).map(|i| idle.swap_remove(i))
+        };
+        idle.extend(self.0.take());
+        drop(idle);
+        drop(surplus); // unmaps its cache: not under the lock
+    }
+}
+
 impl Jit {
     pub fn new() -> Jit {
         // Sparse: only what is translated uses memory. The main thread of a large game fills 64 MiB
@@ -1929,7 +2064,7 @@ impl Jit {
         let exit = c.new_label();
         c.push_r64(R64::RBX);
         c.mov_rr(R64::RBX, R64::RDI);
-        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, fma: self.fma, fp_dirty: false, ibtc: self.ibtc.as_ptr() as u64 };
+        let mut g = Gen { exits: Vec::new(), c, exit, lzcnt: self.lzcnt, sse41: self.sse41, fma: self.fma, fp_dirty: false, ibtc: self.ibtc.as_ptr() as u64, pending: None, stop };
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;
@@ -1940,6 +2075,14 @@ impl Jit {
             }
             let word = unsafe { std::ptr::read_unaligned(pc as *const u32) };
             let insn = decode(word);
+            let direct = match insn {
+                Insn::BranchCond { cond, .. } | Insn::CondSelect { cond, .. } | Insn::CondCompare { cond, .. } =>
+                    g.pending.is_some_and(|k| k.cond(cond).is_some()),
+                _ => false,
+            };
+            if !direct {
+                g.settle_flags(pc, pc >> 12);
+            }
             match g.translate(&insn, pc) {
                 Some(term) => {
                     if term {
@@ -1962,6 +2105,7 @@ impl Jit {
             pc += 4;
         }
         if !ended {
+            g.settle_flags(pc, (pc - 4) >> 12);
             g.goto(pc);
         }
         self.last_end = pc + 4;

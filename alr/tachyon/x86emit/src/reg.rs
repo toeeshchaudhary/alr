@@ -108,6 +108,11 @@ pub enum Cond {
 impl Cond {
     #[inline]
     pub const fn code(self) -> u8 { self as u8 }
+    /// The opposite condition.
+    pub fn invert(self) -> Cond {
+        use Cond::*;
+        [NO, O, AE, B, NE, E, A, BE, NS, S, NP, P, GE, L, G, LE][self as usize]
+    }
 }
 
 
