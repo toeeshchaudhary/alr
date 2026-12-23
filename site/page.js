@@ -1,8 +1,9 @@
 {
 const $=i=>document.getElementById(i), still=matchMedia('(prefers-reduced-motion:reduce)').matches;
-const cmds=[['git clone https://github.com/toeeshchaudhary/alr.git','Get the source'],['cd alr && scripts/setup.sh','Fetches Google\'s public Android 16 image (0.8 GB) and builds ALR'],['export PATH="$PWD/alr/target/release:$PATH"','Makes alr a command'],['alr install markor','Any name on F-Droid, or an APK file'],['alr run net.gsantner.markor','Opens the app in a window']];
-for(const[c,n]of cmds){const b=document.createElement('button');b.innerHTML='<code></code><span></span><i>Copy</i>';const[k,s,i]=b.children;k.textContent=c;s.textContent=n;b.onclick=async()=>{try{await navigator.clipboard.writeText(c);i.textContent='Copied'}catch{i.textContent='Select it'}setTimeout(()=>i.textContent='Copy',1500)};$('cmd').append(b)}
-$('all').onclick=async()=>{let t='Copied';try{await navigator.clipboard.writeText(cmds.map(c=>c[0]).join('\n'))}catch{t='Copying is blocked here'}$('all').textContent=t;setTimeout(()=>$('all').textContent='Copy all five',1500)};
+const cmds=[['git clone https://github.com/toeeshchaudhary/alr','Download','The source, from GitHub.'],['cd alr && scripts/setup.sh','Build','Fetches Google\'s public Android 16 image, 0.8 GB, and builds ALR.'],['export PATH="$PWD/alr/target/release:$PATH"','Add to PATH','Now alr works as a command.'],['alr install markor','Install an app','Any name on F-Droid, or an APK file.'],['alr run net.gsantner.markor','Open it','It gets its own window.']];
+const rows=cmds.map(([c,word,note])=>{const d=document.createElement('div');d.className='step';d.innerHTML='<button class="word"></button><div class="fold"><div><button class="term"><code></code><i>Copy</i></button><p class="note"></p></div></div>';const q=x=>d.querySelector(x),i=q('i');q('.word').textContent=word;q('code').append(...c.split(/(?<=\/)/).flatMap(t=>[t,document.createElement('wbr')]));q('.note').textContent=note;q('.term').ariaLabel='Copy '+c;
+ q('.term').onclick=async()=>{try{await navigator.clipboard.writeText(c);i.textContent='Copied'}catch{i.textContent='Blocked'}setTimeout(()=>i.textContent='Copy',1500)};$('cmd').append(d);return d});
+$('all').onclick=async()=>{let t='Copied';try{await navigator.clipboard.writeText(cmds.map(c=>c[0]).join('\n'))}catch{t='Copying is blocked here'}$('all').textContent=t;setTimeout(()=>$('all').textContent='Copy all five commands',1500)};
 const lim=(v,a=0,b=1)=>Math.min(b,Math.max(a,v)), ease=t=>t<.5?4*t*t*t:1-(2-2*t)**3/2;
 /* call draw(time) every frame while el is on screen */
 const live=(el,draw)=>{let on=false;const f=t=>{if(on){draw(t);requestAnimationFrame(f)}};new IntersectionObserver(e=>{const was=on;on=e.at(-1).isIntersecting;if(on&&!was)requestAnimationFrame(f)}).observe(el)};
@@ -21,12 +22,13 @@ if(!still){
  const run=n=>{if(n==shown)return;shown=n;const i=n>>2,pc=n&3,sum=list.slice(0,i+(pc>0)).reduce((a,b)=>a+b,0);[list[i],list.length-i-(pc>1),sum].forEach((v,k)=>{if(out[k].textContent!=v){out[k].textContent=v;out[k].animate([{transform:'translateY(-.09em)'},{transform:'none'}],{duration:260,easing:'cubic-bezier(.2,1.6,.4,1)'})}});
   keys.forEach((b,k)=>b.className=k<i||k==i&&pc>0?'gone':k==i?'now':'')};
  live(arm,()=>{const goal=lim(travel(arm)*1.05-.02)*last;at+=(goal-at)*.16;if(Math.abs(goal-at)<.002)at=goal;turn(wheels[0],at);turn(wheels[1],Math.max(0,at-.14*(1-lim((at-last+.3)/.3))));run(Math.min(last,Math.floor(at+.25)))});
- // setting up: every command does its part of the phone
- const go=$('go'),kit=$('kit'),rows=[...$('cmd').children],gb=kit.querySelector('.gb'),pin=matchMedia('(min-width:861px) and (min-height:640px)');let s=0,t0=0;
- const mode=()=>go.classList.toggle('run',pin.matches);mode();pin.onchange=mode;
- live(kit,t=>{let goal;if(pin.matches)goal=lim(travel(go)*1.12)*5;else{t0||=t;goal=lim((t-t0-300)/1300,0,5)}
-  s+=(goal-s)*(pin.matches?.14:1);if(Math.abs(goal-s)<.001)s=goal;
-  rows.forEach((r,k)=>{const p=lim(s-k);r.style.setProperty('--p',p.toFixed(3));r.style.setProperty('--o',k<4?lim(1.6-Math.max(0,s-k-1)*4).toFixed(2):1)});
-  'abceg'.split('').forEach((c,k)=>kit.style.setProperty('--'+c,ease(lim(s-k)).toFixed(4)));gb.textContent=(lim(s-1)*.8).toFixed(1)});
+ // setting up: the open word types its command while the phone does what it says
+ const go=$('go'),kit=$('kit'),gbs=kit.querySelectorAll('.gb'),count=t=>gbs.forEach(e=>{if(e.textContent!=t)e.textContent=t}),codes=rows.map(r=>r.querySelector('code')),pin=matchMedia('(min-height:600px)');let s=0,open=-1;
+ const mode=()=>{go.classList.toggle('run',pin.matches);if(!pin.matches){codes.forEach(c=>c.style.clipPath='');'abceg'.split('').forEach(c=>kit.style.removeProperty('--'+c));count('0.8')}};mode();pin.onchange=mode;
+ rows.forEach((r,k)=>r.querySelector('.word').onclick=()=>{if(pin.matches)scrollTo({top:go.getBoundingClientRect().top+scrollY+(go.offsetHeight-innerHeight)*(k+.8)/5,behavior:'smooth'})});
+ live(go,()=>{if(!pin.matches)return;const goal=travel(go)*5,come=lim(1-go.getBoundingClientRect().top/innerHeight);s+=(goal-s)*.16;if(Math.abs(goal-s)<.001)s=goal;
+  const n=Math.min(4,Math.floor(s));if(n!=open){open=n;rows.forEach((r,k)=>r.classList.toggle('on',k==n))}
+  const len=cmds[n][0].length,typed=Math.round(lim(n?(s-n)*3:come*1.6-.6)*len);codes[n].style.clipPath=innerWidth>860?`inset(0 ${100-typed/len*100}% 0 0)`:'';
+  kit.style.setProperty('--a',(1-(1-come)**2).toFixed(4));[1,2,3,4].forEach(k=>kit.style.setProperty('--'+'bceg'[k-1],ease(lim((s-k-.15)*1.6)).toFixed(4)));count((lim((s-1.15)*1.6)*.8).toFixed(1))});
 }
 }
