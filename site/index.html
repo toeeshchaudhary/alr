@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#ff4b1f">
 <meta property="og:title" content="ALR: Android apps on Linux"><meta property="og:image" content="https://toeeshchaudhary.github.io/alr/img/card.png"><meta property="og:url" content="https://toeeshchaudhary.github.io/alr/"><meta property="og:description" content="ALR runs unmodified Android apps on Linux. No phone, no emulator, no virtual machine."><meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg?2"><link rel="preload" href="font/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?2">
+<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?5">
 <script>{const c=document.createElement('canvas');document.documentElement.className=c.getContext('webgl2')?'gl':'flat'}</script>
 <noscript><style>.film .act{height:auto!important}#still{display:block!important}</style></noscript>
 </head><body>
@@ -49,7 +49,8 @@
  <div><dt>Firefox</dt><dd>It crashes while starting.</dd></div></dl></div></section>
 
 </main>
-<footer><div><p>Version 0.1, under development. Apache 2.0. Android, Google Play, YouTube, Zenless Zone Zero and the apps pictured belong to their owners. ALR is not affiliated with any of them.</p><a href="https://github.com/toeeshchaudhary/alr">GitHub</a><a href="https://github.com/toeeshchaudhary/alr#readme">Manual</a><a href="https://github.com/toeeshchaudhary/alr/issues">Report a problem</a></div><svg class="mark" viewBox="8 0 2593 688" aria-hidden="true"><use href="#alr"/></svg></footer>
+<footer><div><p>Version 0.1, under development. Apache 2.0. Android, Google Play, YouTube, Zenless Zone Zero and the apps pictured belong to their owners. ALR is not affiliated with any of them.</p><a href="https://github.com/toeeshchaudhary/alr">GitHub</a><a href="https://github.com/toeeshchaudhary/alr#readme">Manual</a><a href="https://github.com/toeeshchaudhary/alr/issues">Report a problem</a></div><canvas id="pile" aria-hidden="true"></canvas><svg class="mark" viewBox="8 0 2593 688" aria-hidden="true"><use href="#alr"/></svg></footer>
 <script src="page.js"></script>
-<script type="module">if(document.documentElement.className=='gl')import('./film.js').catch(e=>{console.warn(e);document.documentElement.className='flat'})</script>
+<script type="module">if(document.documentElement.className=='gl')import('./film.js').catch(e=>{console.warn(e);document.documentElement.className='flat'});
+if(document.documentElement.className=='gl')new IntersectionObserver((x,o)=>{if(x[0].isIntersecting){o.disconnect();import('./finale.js').catch(console.warn)}},{rootMargin:'1400px'}).observe(document.querySelector('footer'))</script>
 </body></html>

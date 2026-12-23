@@ -46,3 +46,6 @@ footer div{display:flex;flex-wrap:wrap;gap:14px 34px;font-weight:650;font-size:1
 .vals small{font-size:13px;line-height:1.3}.cmd button{grid-template-columns:minmax(0,1fr) auto}.cmd span{grid-row:2}.cmd i{grid-row:1/3;grid-column:2}.no{columns:1}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 .flat .gl-only{display:none}
+#pile{display:none;position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y}footer>div{position:relative;z-index:1;pointer-events:none}footer a{pointer-events:auto}.pile #pile{display:block}.pile .mark{display:none}.pile footer{min-height:max(100svh,66vw);padding-top:104px}
+.logo .card{transform-box:fill-box;animation:pop .7s .35s cubic-bezier(.2,1.4,.4,1) backwards}@keyframes pop{from{translate:0 -900px;scale:.4}}.logo:hover .card{animation:spin .6s cubic-bezier(.3,1.3,.5,1)}@keyframes spin{from{transform:rotate(-346deg)}}
+@media(max-width:860px){.pile footer{min-height:170vw}}
