@@ -390,7 +390,7 @@ impl State {
         let root = alr_root();
         let copy = Scratch::new(&root)?;
         let mut paths = vec![];
-        for name in names(&from) {
+        for name in names(&from).into_iter().filter(|n| !beside_apk(n)) {
             let to = copy.0.join(format!("{}.apk", paths.len()));
             open_file(&from, &name).and_then(|mut f| std::io::copy(&mut f, &mut File::create_new(&to)?))
                 .map_err(|e| format!("copy {}: {e}", plain(&name)))?;
@@ -418,6 +418,11 @@ impl State {
         self.publish()?;
         Ok(Some(rec.package))
     }
+}
+
+/// Stores deliver files that go with an APK and are not one: a profile for the compiler, signatures, checksums.
+fn beside_apk(name: &str) -> bool {
+    [".dm", ".idsig", ".fsv_sig", ".digests", ".digests.signature"].iter().any(|end| name.ends_with(end))
 }
 
 struct Scratch(PathBuf);
@@ -455,6 +460,12 @@ mod tests {
         assert!(write_new(&dir, "link", b"y").is_err(), "never write through a link");
         assert_eq!(fs::read(base.join("secret")).unwrap(), b"x");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn files_beside_an_apk_are_not_apks() {
+        for name in ["org.videolan.vlc.dm", "base.apk.idsig", "base.digests"] { assert!(beside_apk(name), "{name}"); }
+        for name in ["base.apk", "org.videolan.vlc", "config.x86_64", "admin"] { assert!(!beside_apk(name), "{name}"); }
     }
 
     #[test]

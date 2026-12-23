@@ -17,6 +17,26 @@ pub enum SvcOutcome {
     Exit(i32),
 }
 
+/// `mask` without the signals a fault raises: the translator, ART and the graphics drivers rely on their
+/// handlers, and a fault that is blocked ends the process.
+pub fn without_faults(mask: u64) -> u64 {
+    mask & !(1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 10) // ILL, TRAP, BUS, FPE, SEGV
+}
+
+/// rt_sigprocmask for the guest, who may ask to block everything.
+///
+/// # Safety
+/// As the system call.
+pub unsafe fn sigprocmask(mut args: [u64; 6]) -> isize {
+    const SIG_UNBLOCK: u64 = 1;
+    let mask;
+    if args[1] != 0 && args[0] != SIG_UNBLOCK {
+        mask = without_faults(std::ptr::read_unaligned(args[1] as *const u64));
+        args[1] = &mask as *const u64 as u64;
+    }
+    tachyon_sys::translate_and_call(135, args)
+}
+
 /// Execute the syscall in x8 with arguments x0..x5; writes the result to x0.
 pub fn svc(cpu: &mut Cpu) -> SvcOutcome {
     let nr = cpu.x[8];
@@ -60,8 +80,9 @@ pub fn svc(cpu: &mut Cpu) -> SvcOutcome {
         98 => tachyon_sys::translate_and_call(98, args) as i64,
         // rt_sigaction: record in the guest table; do not install into the host kernel.
         134 => do_rt_sigaction(cpu, &args),
-        // rt_sigprocmask, sigaltstack: pass through via tachyon_sys.
-        135 => tachyon_sys::translate_and_call(135, args) as i64,
+        // SAFETY: the pointers are the guest's own, as for every other call.
+        135 => (unsafe { sigprocmask(args) }) as i64,
+        // sigaltstack: pass through via tachyon_sys.
         132 => tachyon_sys::translate_and_call(132, args) as i64,
         // kill (129) and tgkill (131): signals to our own process are recorded as pending.
         129 => do_kill(cpu, args[0], args[1]),

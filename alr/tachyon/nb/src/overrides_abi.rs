@@ -51,7 +51,6 @@ const NR_INOTIFY_RM_WATCH: u64 = 28;
 const NR_PPOLL: u64 = 73;
 const NR_PSELECT6: u64 = 72;
 const NR_RT_SIGACTION: u64 = 134;
-const NR_RT_SIGPROCMASK: u64 = 135;
 const NR_SIGALTSTACK: u64 = 132;
 const NR_UNAME: u64 = 160;
 const NR_SYSINFO: u64 = 179;
@@ -167,6 +166,16 @@ unsafe fn finish_int(r: isize) -> i32 {
 // libc errno access
 // ---------------------------------------------------------------------------
 
+/// fork, and vfork too: the child of a real vfork runs on its parent's memory, the translator's own stack
+/// included. POSIX lets vfork be fork.
+pub unsafe extern "C" fn abi_fork() -> i32 {
+    let pid = tachyon_core::jit::fork();
+    if pid < 0 {
+        set_errno(EAGAIN);
+    }
+    pid
+}
+
 /// libc `syscall(number, ...)` called with an ARM64 syscall number: translate it to the host
 /// kernel's (futex, clone, openat, ... all differ between arm64 and x86-64) and run it.
 pub unsafe extern "C" fn abi_syscall(nr: i64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
@@ -175,15 +184,14 @@ pub unsafe extern "C" fn abi_syscall(nr: i64, a0: u64, a1: u64, a2: u64, a3: u64
     if matches!(nr, 215 | 216 | 222 | 226 | 288) {
         tachyon_core::jit::invalidate_code_range(a0, a1);
     }
+    if nr == 135 {
+        return finish_i64(tachyon_core::syscalls::sigprocmask([a0, a1, a2, a3, a4, a5]) as _);
+    }
     let r = tachyon_core::guestmem::syscall(nr as u64, [a0, a1, a2, a3, a4, a5]) as _;
     finish_i64(r)
 }
 
-/// ARM64 hwcap bits for the features Tachyon implements and verifies against qemu: FP, ASIMD, AES,
-/// PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE), ASIMDRDM, ASIMDDP. Deliberately absent: FPHP/ASIMDHP,
-/// SHA3/SHA512/SM3/SM4, SVE*, BF16, I8MM, CPUID (mrs ID-register emulation), EVTSTRM.
-pub const TACHYON_AARCH64_HWCAP: u64 =
-    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 20);
+use tachyon_sys::AARCH64_HWCAP as TACHYON_AARCH64_HWCAP;
 
 /// `getauxval`: the host's AT_HWCAP/AT_HWCAP2/AT_PLATFORM describe an x86-64 CPU, and ARM64 libraries
 /// (libyuv, BoringSSL, zstd, ffmpeg, Rust's std_detect, ...) would read those bits as ARM features and
@@ -774,17 +782,7 @@ pub unsafe extern "C" fn abi_sigprocmask(
     set: *const u64,
     oldset: *mut u64,
 ) -> c_int {
-    let r = tachyon_sys::translate_and_call(
-        NR_RT_SIGPROCMASK,
-        [
-            how as u32 as u64,
-            set as u64,
-            oldset as u64,
-            8,
-            0,
-            0,
-        ],
-    );
+    let r = tachyon_core::syscalls::sigprocmask([how as u32 as u64, set as u64, oldset as u64, 8, 0, 0]);
     finish_int(r)
 }
 
@@ -793,17 +791,7 @@ pub unsafe extern "C" fn abi_pthread_sigmask(
     set: *const u64,
     oldset: *mut u64,
 ) -> c_int {
-    let r = tachyon_sys::translate_and_call(
-        NR_RT_SIGPROCMASK,
-        [
-            how as u32 as u64,
-            set as u64,
-            oldset as u64,
-            8,
-            0,
-            0,
-        ],
-    );
+    let r = tachyon_core::syscalls::sigprocmask([how as u32 as u64, set as u64, oldset as u64, 8, 0, 0]);
     if raw_is_error(r) {
         (-r) as c_int
     } else {
@@ -1397,6 +1385,7 @@ pub fn lookup(name: &str) -> Option<u64> {
     let f: u64 = match name {
         "syscall" => sym!(abi_syscall),
         "getauxval" => sym!(abi_getauxval),
+        "fork" | "vfork" => sym!(abi_fork),
         "__errno" => sym!(abi_errno),
         "__errno_location" => sym!(abi_errno_location),
         "stat" | "stat64" | "__stat" | "__stat64" => sym!(abi_stat),
@@ -1438,8 +1427,8 @@ pub fn lookup(name: &str) -> Option<u64> {
         "prlimit" | "prlimit64" | "__prlimit" | "__prlimit64" => sym!(abi_prlimit64),
         "sigaction" | "__sigaction" => sym!(abi_sigaction),
         "signal" => sym!(abi_signal),
-        "sigprocmask" | "__sigprocmask" => sym!(abi_sigprocmask),
-        "pthread_sigmask" => sym!(abi_pthread_sigmask),
+        "sigprocmask" | "__sigprocmask" | "sigprocmask64" => sym!(abi_sigprocmask),
+        "pthread_sigmask" | "pthread_sigmask64" => sym!(abi_pthread_sigmask),
         "sigaltstack" => sym!(abi_sigaltstack),
         "sigemptyset" => sym!(abi_sigemptyset),
         "sigfillset" => sym!(abi_sigfillset),
@@ -1511,6 +1500,17 @@ mod tests {
         unsafe {
             assert_eq!(abi_getauxval(16), TACHYON_AARCH64_HWCAP);
             assert_eq!(abi_getauxval(26), 0);
+            // The same in the file, however it is opened.
+            let mut fds = [abi_open(c"/proc/self/auxv".as_ptr(), 0, 0), 0];
+            fds[1] = tachyon_sys::translate_and_call(56, [AT_FDCWD_U64, c"/proc/self/auxv".as_ptr() as u64, 0, 0, 0, 0]) as i32;
+            for fd in fds {
+                let mut file = std::fs::File::from(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd));
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+                let words: Vec<u64> = bytes.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect();
+                let value = |kind| words.chunks_exact(2).find(|p| p[0] == kind).unwrap()[1];
+                assert_eq!((value(16), value(6)), (TACHYON_AARCH64_HWCAP, 4096));
+            }
             let platform = std::ffi::CStr::from_ptr(abi_getauxval(15) as *const std::ffi::c_char);
             assert_eq!(platform.to_str().unwrap(), "aarch64");
             assert_eq!(abi_getauxval(6), 4096); // AT_PAGESZ is the host's
@@ -2038,6 +2038,12 @@ mod tests {
         let mut now2 = 0u64;
         assert_eq!(unsafe { abi_sigprocmask(SIG_BLOCK, ptr::null(), &mut now2) }, 0);
         assert_eq!(unsafe { abi_sigismember(&now2, SIGUSR2) }, 0);
+
+        // everything, but not the signals a fault raises
+        let mut all = !0u64;
+        assert_eq!(unsafe { abi_pthread_sigmask(SIG_SETMASK, &all, ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { abi_sigprocmask(SIG_BLOCK, ptr::null(), &mut all) }, 0);
+        assert_eq!([SIGUSR2, 4, 5, 7, 8, 11].map(|s| unsafe { abi_sigismember(&all, s) }), [1, 0, 0, 0, 0, 0]);
 
         // restore the original mask
         assert_eq!(unsafe { abi_sigprocmask(SIG_SETMASK, &old, ptr::null_mut()) }, 0);

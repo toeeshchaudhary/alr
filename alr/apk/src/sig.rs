@@ -5,6 +5,7 @@
 use crate::zip::Zip;
 use num_bigint::BigUint;
 use serde::Serialize;
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 pub const APK_SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
@@ -13,6 +14,8 @@ pub const V3_BLOCK_ID: u32 = 0xf05368c0;
 
 const ALG_RSA_PKCS1_SHA256: u32 = 0x0103;
 const ALG_RSA_PKCS1_SHA512: u32 = 0x0104;
+/// Ours, for v1 signatures only; no signing block can ask for it.
+const ALG_JAR_RSA_SHA1: u32 = u32::MAX;
 const ALG_RSA_PSS_SHA256: u32 = 0x0101;
 const ALG_RSA_PSS_SHA512: u32 = 0x0102;
 const ALG_ECDSA_SHA256: u32 = 0x0201;
@@ -69,6 +72,9 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
+    /// Verified by a signature over the whole file, as everything newer than Android 7 has.
+    pub fn whole_file(&self) -> bool { self.verified && (self.v2.is_some() || self.v3.is_some()) }
+
     pub fn signer_cert_sha256(&self) -> Vec<String> {
         let mut out = Vec::new();
         for s in [self.v2.as_ref(), self.v3.as_ref()].into_iter().flatten() {
@@ -378,7 +384,10 @@ pub fn verify_apk(zip: &Zip) -> VerifyReport {
         Some(v) => v,
         None => {
             if report.v1_present && report.v1_files.iter().any(|f| !f.is_empty()) {
-                report.notes.push("no APK Signing Block (v2/v3) present; v1-only APK".into());
+                match verify_v1(zip) {
+                    Ok(cert) => { report.verified = true; report.v1_cert_sha256.push(cert); }
+                    Err(e) => report.notes.push(format!("no v2/v3 signature, and v1: {e}")),
+                }
             } else {
                 report.notes.push("no APK Signing Block".into());
             }
@@ -554,7 +563,9 @@ fn rsa_pkcs1_verify(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
         0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
         0x05, 0x00, 0x04, 0x40,
     ];
+    const SHA1_PREFIX: &[u8] = &[0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14];
     let (prefix, digest): (&[u8], Vec<u8>) = match alg {
+        ALG_JAR_RSA_SHA1 => (SHA1_PREFIX, Sha1::digest(msg).to_vec()),
         ALG_RSA_PKCS1_SHA256 => (SHA256_PREFIX, Sha256::digest(msg).to_vec()),
         ALG_RSA_PKCS1_SHA512 => (SHA512_PREFIX, Sha512::digest(msg).to_vec()),
         _ => return false,
@@ -573,13 +584,14 @@ fn rsa_pkcs1_verify(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
     padded == expected
 }
 
-/// The entry `name` of a JAR, if the certificate with this SHA-256 (lower-case hex) signed it.
-/// Only what F-Droid's repositories use: one RSA signer, SHA-256 throughout.
-pub fn read_signed_jar_entry(zip: &Zip, name: &str, cert_sha256: &str) -> Result<Vec<u8>, String> {
-    let bad = |what: &str| format!("{name}: {what}");
-    let block = zip.names().into_iter()
-        .find(|n| n.strip_prefix("META-INF/").is_some_and(|f| f.ends_with(".RSA") && !f.contains('/')))
-        .ok_or_else(|| bad("the JAR is not signed"))?;
+/// What the one RSA signer of a JAR signed: the signature file, and the certificate it was signed with.
+/// SHA-1 is only for old APKs (`old`); F-Droid's repositories use SHA-256 throughout.
+fn jar_signer(zip: &Zip, old: bool, trusted: impl Fn(&str) -> bool) -> Result<(Vec<u8>, String), String> {
+    let bad = |what: &str| what.to_string();
+    let blocks: Vec<_> = zip.names().into_iter()
+        .filter(|n| n.strip_prefix("META-INF/").is_some_and(|f| f.ends_with(".RSA") && !f.contains('/'))).collect();
+    let block = *blocks.first().ok_or_else(|| bad("the JAR is not signed"))?;
+    if old && blocks.len() > 1 { return Err(bad("more than one signer")); }
     let sf = zip.read(&format!("{}.SF", &block[..block.len() - 4]))?;
     let block = zip.read(block)?;
     // ContentInfo { oid, [0] SignedData { version, digests, content, [0] certificates, [1] crls?, signers } }
@@ -591,37 +603,81 @@ pub fn read_signed_jar_entry(zip: &Zip, name: &str, cert_sha256: &str) -> Result
     let data = part(&parse_tlv(&wrapped)?.0, 0)?;
     let data = children(parse_tlv(&data)?.0.content)?;
     let certs = data.iter().find(|t| t.tag == 0xa0).ok_or_else(|| bad("no certificate"))?;
-    let cert = children(certs.content)?.into_iter().map(|c| c.raw)
-        .find(|c| hex(&Sha256::digest(c)) == cert_sha256)
-        .ok_or_else(|| bad("signed with an unexpected key"))?;
     let signers = data.last().filter(|t| t.tag == 0x31).ok_or_else(|| bad("no signer"))?;
     let signers = children(signers.content)?;
     let [signer] = &signers[..] else { return Err(bad("expected one signer")) };
     // SignerInfo { version, issuer and serial, digest algorithm, signature algorithm, signature }.
     // With signed attributes ([0], fourth) the signature would cover those and not the file.
     let signer = children(signer.content)?;
-    let sha256 = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-    if signer.len() < 5 || !signer[2].content.starts_with(&sha256) || signer[4].tag != 0x04 {
-        return Err(bad("unsupported kind of signature"));
+    let (sha256, sha1) = ([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01], [0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a]);
+    if signer.len() < 5 || signer[4].tag != 0x04 { return Err(bad("unsupported kind of signature")); }
+    let alg = if signer[2].content.starts_with(&sha256) { ALG_RSA_PKCS1_SHA256 }
+        else if old && signer[2].content.starts_with(&sha1) { ALG_JAR_RSA_SHA1 }
+        else { return Err(bad("unsupported kind of signature")) };
+    // The certificate is the one whose key made the signature.
+    let mut known = false;
+    for cert in children(certs.content)? {
+        let id = hex(&Sha256::digest(cert.raw));
+        if !trusted(&id) { continue; }
+        known = true;
+        let key = spki_from_cert(cert.raw).ok_or_else(|| bad("bad certificate"))?;
+        if rsa_pkcs1_verify(key, alg, &sf, signer[4].content) { return Ok((sf, id)); }
     }
-    let key = spki_from_cert(cert).ok_or_else(|| bad("bad certificate"))?;
-    if !rsa_pkcs1_verify(key, ALG_RSA_PKCS1_SHA256, &sf, signer[4].content) {
-        return Err(bad("the signature is wrong"));
-    }
+    Err(bad(if known { "the signature is wrong" } else { "signed with an unexpected key" }))
+}
+
+/// The sections of a manifest or signature file; the first is about the file itself. Long lines are folded.
+fn jar_sections(text: &[u8]) -> Vec<Vec<(String, String)>> {
+    let text = String::from_utf8_lossy(text).replace("\r\n", "\n").replace("\n ", "");
+    text.split("\n\n").map(|s| s.lines().filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.to_string(), v.to_string())).collect()).collect()
+}
+
+/// Whether a section vouches for `data`: at least one digest we know, and none of those wrong.
+fn jar_digest_ok(section: &[(String, String)], suffix: &str, data: &[u8], old: bool) -> bool {
+    let of = |key: &str| section.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("{key}-{suffix}"))).map(|(_, v)| v);
+    if let Some(v) = of("SHA-256") { return *v == base64(&Sha256::digest(data)); }
+    old && of("SHA1").or_else(|| of("SHA-1")).is_some_and(|v| *v == base64(&Sha1::digest(data)))
+}
+
+/// The entry `name` of a JAR, if the certificate with this SHA-256 (lower-case hex) signed it.
+pub fn read_signed_jar_entry(zip: &Zip, name: &str, cert_sha256: &str) -> Result<Vec<u8>, String> {
+    let bad = |what: &str| format!("{name}: {what}");
+    let (sf, _) = jar_signer(zip, false, |id| id == cert_sha256).map_err(|e| bad(&e))?;
     // The signature file vouches for the manifest, and that for the entry.
     let manifest = zip.read("META-INF/MANIFEST.MF")?;
     let content = zip.read(name)?;
-    let has = |text: &[u8], section: Option<&str>, key: &str, of: &[u8]| {
-        let text = String::from_utf8_lossy(text).replace("\r\n", "\n");
-        let want = format!("{key}: {}", base64(&Sha256::digest(of)));
-        text.split("\n\n").enumerate().any(|(i, s)| {
-            let mine = match section { None => i == 0, Some(n) => i > 0 && s.lines().next() == Some(&format!("Name: {n}")) };
-            mine && s.lines().any(|l| l == want)
-        })
-    };
-    if !has(&sf, None, "SHA-256-Digest-Manifest", &manifest) { return Err(bad("the manifest was changed")); }
-    if !has(&manifest, Some(name), "SHA-256-Digest", &content) { return Err(bad("the content was changed")); }
+    if !jar_digest_ok(&jar_sections(&sf)[0], "Digest-Manifest", &manifest, false) { return Err(bad("the manifest was changed")); }
+    if !jar_sections(&manifest)[1..].iter().any(|s| s.first().is_some_and(|(k, v)| k == "Name" && v == name)
+        && jar_digest_ok(s, "Digest", &content, false)) { return Err(bad("the content was changed")); }
     Ok(content)
+}
+
+/// APK signature scheme v1, for old apps that have nothing newer: one RSA signer who vouches for every file.
+fn verify_v1(zip: &Zip) -> Result<String, String> {
+    // Unlike v2 it covers the files and not the archive around them, so nothing may hide there.
+    if !zip.data.starts_with(b"PK\x03\x04") { return Err("something comes before the archive".into()); }
+    let mut names = std::collections::HashSet::new();
+    if let Some(n) = zip.names().into_iter().find(|n| !names.insert(*n)) { return Err(format!("{n} is there twice")); }
+    let (sf, cert) = jar_signer(zip, true, |_| true)?;
+    let head = &jar_sections(&sf)[0];
+    // Signers note here that a newer signature was there; without it, somebody took it out.
+    if head.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Android-APK-Signed")) { return Err("its v2 signature was removed".into()); }
+    let manifest = zip.read("META-INF/MANIFEST.MF")?;
+    if !jar_digest_ok(head, "Digest-Manifest", &manifest, true) { return Err("the manifest was changed".into()); }
+    let mut vouched = std::collections::HashMap::new();
+    for s in jar_sections(&manifest).into_iter().skip(1) {
+        let Some(name) = s.first().filter(|(k, _)| k == "Name").map(|(_, v)| v.clone()) else { continue };
+        if vouched.insert(name.clone(), s).is_some() { return Err(format!("{name} is listed twice")); }
+    }
+    for name in zip.names() {
+        let signature = name.strip_prefix("META-INF/").is_some_and(|f| !f.contains('/')
+            && (f == "MANIFEST.MF" || [".SF", ".RSA", ".DSA", ".EC"].iter().any(|e| f.ends_with(e))));
+        if signature || name.ends_with('/') { continue; }
+        let section = vouched.get(name).ok_or_else(|| format!("{name} is not signed"))?;
+        if !jar_digest_ok(section, "Digest", &zip.read(name)?, true) { return Err(format!("{name} was changed")); }
+    }
+    Ok(cert)
 }
 
 fn base64(data: &[u8]) -> String {

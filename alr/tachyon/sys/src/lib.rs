@@ -36,7 +36,7 @@ pub mod signal;
 pub mod structs;
 pub mod sysnr;
 
-pub use dispatch::{host_restore_rt_addr, raw_syscall6, translate_and_call, translate_and_call_raw};
+pub use dispatch::{AARCH64_HWCAP, host_restore_rt_addr, raw_syscall6, translate_and_call, translate_and_call_raw};
 pub use sysnr::{
     arm64_nr_to_x86_exec, lookup, name_of, nr_by_name, x86_nr_to_arm64, Action, Handler,
     ARM64_SYSCALL_COUNT, ARM64_SYSCALL_MAX, SYSCALL_NAMES, SYSCALL_TABLE,

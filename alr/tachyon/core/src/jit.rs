@@ -15,7 +15,7 @@ use tachyon_a64::{
     decode, FpBinaryOp, FpType, FpUnaryOp, AddrMode, Arrangement, ElemSize, BitfieldOp, SimdThreeOp, SimdThreeFpOp, SimdByElementOp, SimdScalarPairOp, Cond, Dp1Op, Dp2Op, Insn, LogicalOp, MemKind, MemSize,
     MoveWideOp, RegBranchKind, SelectOp, ShiftKind, SimdPermuteOp,
 };
-use tachyon_rt::CodeCache;
+use tachyon_rt::{CacheMap, CodeCache};
 use tachyon_x86emit::{Code, Cond as X, Label, Mem, Xmm, R16, R32, R64, R8};
 
 mod neon;
@@ -2242,8 +2242,51 @@ impl ThreadJit {
         let best = (0..idle.len()).max_by_key(|&i| (idle[i].blocks.contains_key(&entry), idle[i].blocks.len()));
         let jit = best.map(|i| idle.swap_remove(i));
         drop(idle);
-        ThreadJit(Some(jit.unwrap_or_default()))
+        let jit = jit.unwrap_or_default();
+        OWNED.lock().unwrap_or_else(|e| e.into_inner()).push((std::thread::current().id(), jit.cache.map()));
+        ThreadJit(Some(jit))
     }
+}
+
+/// The code caches in use, each with the thread whose translations it holds.
+static OWNED: std::sync::Mutex<Vec<(std::thread::ThreadId, CacheMap)>> = std::sync::Mutex::new(Vec::new());
+
+/// fork() for guest code. The code caches are shared mappings, so the child takes copies of those of this
+/// thread, the only one it has, before either process translates anything more.
+///
+/// # Safety
+/// As fork().
+pub unsafe fn fork() -> i32 {
+    use tachyon_rt::libc::{_exit, close, pipe2, read};
+    const O_CLOEXEC: i32 = 0o2000000;
+    let _hold = crate::hold::Hold::new();
+    let me = std::thread::current().id();
+    // Held across the fork: no other thread leaves them locked, or half changed, in the child.
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ends = [0i32; 2];
+    if pipe2(ends.as_mut_ptr(), O_CLOEXEC) != 0 {
+        return -1;
+    }
+    let pid = tachyon_rt::libc::fork();
+    if pid == 0 {
+        if !owned.iter().filter(|(thread, _)| *thread == me).all(|(_, cache)| cache.unshare()) {
+            _exit(127);
+        }
+        // The parent's threads may take these up.
+        std::mem::forget(std::mem::take(&mut *idle));
+        close(ends[0]);
+        close(ends[1]);
+        return 0;
+    }
+    close(ends[1]);
+    if pid > 0 {
+        // Until the child has closed its end, or is gone.
+        let mut byte = 0u8;
+        while read(ends[0], &mut byte as *mut u8 as *mut _, 1) < 0 && tachyon_rt::libc::errno() == 4 {}
+    }
+    close(ends[0]);
+    pid
 }
 
 impl std::ops::Deref for ThreadJit {
@@ -2258,6 +2301,10 @@ impl std::ops::DerefMut for ThreadJit {
 impl Drop for ThreadJit {
     fn drop(&mut self) {
         let _hold = crate::hold::Hold::new();
+        if let Some(jit) = &self.0 {
+            let base = jit.cache.map();
+            OWNED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, cache)| *cache != base);
+        }
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let surplus = if idle.len() < MAX_IDLE { None } else {
             (0..idle.len()).min_by_key(|&i| idle[i].blocks.len()).map(|i| idle.swap_remove(i))

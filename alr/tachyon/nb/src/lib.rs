@@ -23,8 +23,16 @@ fn trace_calls() -> bool {
     *ON.get_or_init(|| std::env::var_os("TACHYON_TRACE_CALLS").is_some())
 }
 
+static GUEST_CODE: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether a function pointer leads into an ARM64 library rather than to host code.
+pub(crate) fn is_guest_code(addr: u64) -> bool {
+    GUEST_CODE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end)| start <= addr && addr < end)
+}
+
 mod diag;
 mod jni_va;
+mod jumps;
 mod va_format;
 mod overrides;
 mod heap;
@@ -413,6 +421,7 @@ extern "C" fn install() {
     // Translated code calls host functions directly: it must notice when a guest library takes the place of one.
     bridge::on_code_mapped(|start, end| {
         tachyon_core::jit::invalidate_code_range(start, end - start);
+        GUEST_CODE.write().unwrap_or_else(|e| e.into_inner()).push((start, end));
     });
     bridge::set_symbol_override(overrides::lookup);
     trace("installed interpreter executor");

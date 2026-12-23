@@ -287,6 +287,10 @@ extern "C" {
     pub fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     pub fn ftruncate(fd: c_int, len: off_t) -> c_int;
     pub fn close(fd: c_int) -> c_int;
+    pub fn dup3(from: c_int, to: c_int, flags: c_int) -> c_int;
+    pub fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
+    pub fn pipe2(ends: *mut c_int, flags: c_int) -> c_int;
+    pub fn read(fd: c_int, buf: *mut c_void, len: size_t) -> isize;
     pub fn syscall(num: c_long, ...) -> c_long;
     #[cfg_attr(target_os = "android", link_name = "__errno")]
     pub fn __errno_location() -> *mut c_int;

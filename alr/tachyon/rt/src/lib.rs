@@ -39,7 +39,7 @@ pub mod signal;
 pub mod trampoline;
 
 pub use blockmap::{inline_slot_index, BlockMap, InlineCache, InlineSlot};
-pub use codecache::{CodeAlloc, CodeCache};
+pub use codecache::{CacheMap, CodeAlloc, CodeCache};
 pub use ctx::{
     current_context, ThreadContext, CONTEXT_POINTER_REG, CTX_EXIT_STUB_OFF, CTX_FPCR_OFF,
     CTX_FPSR_OFF, CTX_GUEST_PC_OFF, CTX_HOST_SCRATCH_OFF, CTX_NZCV_OFF, CTX_PC_OFF, CTX_RESERVED_OFF,

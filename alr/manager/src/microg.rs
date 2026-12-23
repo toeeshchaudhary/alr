@@ -41,7 +41,7 @@ pub fn attach_accounts(root: &Path, rec: &crate::AppRecord) -> Result<(), String
         PACKAGE => {
             let apk = crate::app_dir(root, PACKAGE).join("apks").join(rec.apk_files.first().ok_or("microG has no APK")?);
             let info = alr_apk::analyze_apk(&apk)?;
-            if !info.signature.verified || info.signature.signer_cert_sha256() != [SIGNER] {
+            if !info.signature.whole_file() || info.signature.signer_cert_sha256() != [SIGNER] {
                 return Err("this com.google.android.gms is not microG: it gets no access to the account".into());
             }
             enable(&data)
@@ -49,7 +49,7 @@ pub fn attach_accounts(root: &Path, rec: &crate::AppRecord) -> Result<(), String
         STORE => {
             let apk = crate::app_dir(root, STORE).join("apks").join(rec.apk_files.first().ok_or("the Play Store has no APK")?);
             let info = alr_apk::analyze_apk(&apk)?;
-            if !info.signature.verified || info.signature.signer_cert_sha256() != [STORE_SIGNER] {
+            if !info.signature.whole_file() || info.signature.signer_cert_sha256() != [STORE_SIGNER] {
                 return Err("this com.android.vending is not Google's Play Store: it gets no access to the account".into());
             }
             fs::create_dir_all(&data).map_err(|e| e.to_string())?;
@@ -110,7 +110,7 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     let info = alr_apk::analyze_apk(&file)?;
     if info.package != PACKAGE
         || info.split.is_some()
-        || !info.signature.verified
+        || !info.signature.whole_file()
         || info.signature.signer_cert_sha256() != [SIGNER]
     {
         return Err("expected a verified standalone microG Services APK signed by microG".into());

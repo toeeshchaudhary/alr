@@ -279,6 +279,24 @@ extern "C" fn cb_cxa_thread_atexit_impl(
     unsafe { __cxa_thread_atexit_impl(f, obj, dso) }
 }
 
+extern "C" {
+    fn timer_create(clock: c_int, event: *mut u64, id: *mut u64) -> c_int;
+}
+
+/// struct sigevent: value, signal and how to notify, then the function a new thread calls (SIGEV_THREAD).
+extern "C" fn cb_timer_create(clock: c_int, event: *const u64, id: *mut u64) -> c_int {
+    const SIGEV_THREAD: u64 = 2;
+    if event.is_null() {
+        return unsafe { timer_create(clock, std::ptr::null_mut(), id) };
+    }
+    // SAFETY: a sigevent is 64 bytes on both.
+    let mut e: [u64; 8] = unsafe { std::ptr::read_unaligned(event as *const [u64; 8]) };
+    if e[1] >> 32 == SIGEV_THREAD {
+        e[2] = thunk_for(e[2], "timer_create function");
+    }
+    unsafe { timer_create(clock, e.as_mut_ptr(), id) }
+}
+
 type AtQuickExitFn = unsafe extern "C" fn(Option<VoidFn>) -> c_int;
 type CxaAtQuickExitFn = unsafe extern "C" fn(Option<VoidArgFn>, *mut c_void) -> c_int;
 
@@ -540,7 +558,7 @@ fn set_action(sig: c_int, act: Option<BionicSigaction>) -> Option<BionicSigactio
             let host = if a.sa_handler <= SIG_IGN {
                 host_sigaction(a.sa_handler, a.sa_mask, a.sa_flags)
             } else {
-                host_sigaction(deliver_signal as *const () as usize as u64, a.sa_mask, a.sa_flags | SA_SIGINFO)
+                host_sigaction(deliver_signal as *const () as usize as u64, tachyon_core::syscalls::without_faults(a.sa_mask), a.sa_flags | SA_SIGINFO)
             };
             if unsafe { sigaction(sig, &host, std::ptr::null_mut()) } != 0 {
                 let why = unsafe { *errno_ptr() };
@@ -1289,6 +1307,7 @@ pub fn lookup(name: &str) -> Option<u64> {
         "__system_property_read_callback" => cb_property_read_callback as *const () as usize,
         "__system_property_foreach" => cb_property_foreach as *const () as usize,
         "atexit" => cb_atexit as *const () as usize,
+        "timer_create" => cb_timer_create as *const () as usize,
         "at_quick_exit" => cb_at_quick_exit as *const () as usize,
         "__cxa_atexit" => cb_cxa_atexit as *const () as usize,
         "__cxa_thread_atexit_impl" => cb_cxa_thread_atexit_impl as *const () as usize,

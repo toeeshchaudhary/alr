@@ -29,7 +29,7 @@ fn resolve(name: &'static str) -> usize {
     let mut p = host_sym(name);
     if p == 0 {
         let sym = CString::new(name).unwrap_or_default();
-        for lib in [c"libaaudio.so", c"libandroid.so", c"libmediandk.so", c"libbinder_ndk.so", c"libEGL.so", c"libGLESv2.so"] {
+        for lib in [c"libaaudio.so", c"libandroid.so", c"libmediandk.so", c"libbinder_ndk.so", c"libEGL.so", c"libGLESv2.so", c"libz.so"] {
             let h = unsafe { dlopen(lib.as_ptr(), 2 /* RTLD_NOW */) };
             if !h.is_null() {
                 p = unsafe { dlsym(h, sym.as_ptr()) } as usize;
@@ -113,12 +113,49 @@ extern "C" fn codec_async_callback(codec: u64, callbacks: *const CodecCallbacks,
     unsafe { f(codec, CodecCallbacks(guest.0.map(|p| thunk_for(p, "AMediaCodec callback"))), user) }
 }
 
+/// The host's `z_stream`, whose layout is the guest's: an app may bring its own allocator. zlib replaces a missing one
+/// with its own, and either may still be there when the stream is set up again, so only guest code gets a thunk.
+fn zlib_init(name: &'static str, strm: u64, args: [u64; 7]) -> i32 {
+    let f = resolve(name);
+    if f == 0 {
+        return -6; // Z_VERSION_ERROR
+    }
+    if strm != 0 {
+        for at in [64, 72] {
+            let hook = unsafe { &mut *((strm + at) as *mut u64) };
+            if crate::is_guest_code(*hook) {
+                *hook = thunk_for(*hook, "zlib allocator");
+            }
+        }
+    }
+    let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> i32 = unsafe { std::mem::transmute(f) };
+    unsafe { f(strm, args[0], args[1], args[2], args[3], args[4], args[5], args[6]) }
+}
+
+macro_rules! zlib_inits {
+    ($wanted:expr; $($name:literal)+) => {
+        match $wanted {
+            $($name if cfg!(not(target_os = "android")) || resolve($name) != 0 => {
+                extern "C" fn wrapper(s: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> i32 {
+                    zlib_init($name, s, [a, b, c, d, e, f, g])
+                }
+                Some(wrapper as *const () as usize)
+            })+
+            _ => None,
+        }
+    };
+}
+
 pub fn lookup(name: &str) -> Option<u64> {
+    if let Some(f) = zlib_inits! { name; "inflateInit_" "inflateInit2_" "inflateBackInit_" "deflateInit_" "deflateInit2_" } {
+        return Some(f as u64);
+    }
     let f = match name {
         "AImageReader_setImageListener" => Some(image_listener as *const () as usize),
         "AImageReader_setBufferRemovedListener" => Some(buffer_removed_listener as *const () as usize),
         "AMediaCodec_setAsyncNotifyCallback" => Some(codec_async_callback as *const () as usize),
         _ => ndk_callbacks! { name;
+            "inflateBack" => [1, 3];
             "AAudioStreamBuilder_setDataCallback" => [1];
             "AAudioStreamBuilder_setErrorCallback" => [1];
             "AAudioStreamBuilder_setPresentationEndCallback" => [1];

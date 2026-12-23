@@ -75,7 +75,12 @@ unsigned _ZNK7android14IPCThreadState13getCallingUidEv(const void *self) {
         if (!real_uid) return 0;
     }
     unsigned uid = real_uid(self);
-    return uid == 0 && process_uid() > 0 && real_pid && same_app(real_pid(self)) ? (unsigned)process_uid() : uid;
+    int own = process_uid(), pid;
+    if (uid || own <= 0 || !real_pid) return uid;
+    pid = real_pid(self);
+    /* One-way calls do not say which process they are from. In an app's process they count as its own, which most
+     * are; an isolated service (uids from 90000) does not get to take them for that. */
+    return (pid == 0 && own < 90000) || same_app(pid) ? (unsigned)own : 0;
 }
 
 int setpriority(int which, int who, int priority) {

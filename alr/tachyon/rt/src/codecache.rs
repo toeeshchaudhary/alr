@@ -14,7 +14,7 @@
 use crate::libc::*;
 use crate::mem::{align_up_checked, PAGE_SIZE};
 use crate::RtError;
-use core::ffi::{c_char, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
 /// A slice of the code cache: write through `rw`, execute through `rx`.
@@ -302,6 +302,66 @@ impl CodeCache {
         self.high.store(self.capacity, Ordering::Release);
         self.allocations.store(0, Ordering::Relaxed);
         self.flush();
+    }
+}
+
+/// Where a [`CodeCache`] is, for [`CacheMap::unshare`].
+#[derive(Clone, Copy, PartialEq)]
+pub struct CacheMap {
+    fd: i32,
+    rw: usize,
+    rx: usize,
+    capacity: usize,
+}
+
+impl CodeCache {
+    pub fn map(&self) -> CacheMap {
+        CacheMap { fd: self.fd, rw: self.base_rw as usize, rx: self.base_rx as usize, capacity: self.capacity }
+    }
+}
+
+impl CacheMap {
+    /// In the child of a fork: the two processes would write into the same file. Put a copy in its place,
+    /// at the same addresses. False when that fails.
+    ///
+    /// # Safety
+    /// Nothing may write to or run from the cache meanwhile, in the parent either.
+    pub unsafe fn unshare(&self) -> bool {
+        if self.fd < 0 {
+            return true; // a private mapping
+        }
+        const SEEK_DATA: c_int = 3;
+        const SEEK_HOLE: c_int = 4;
+        const MAP_FIXED: c_int = 0x10;
+        let failed = usize::MAX as *mut c_void;
+        let len = self.capacity;
+        let new = memfd_create(c"tachyon-code".as_ptr(), MFD_CLOEXEC);
+        if new < 0 || ftruncate(new, len as off_t) != 0 {
+            return false;
+        }
+        let copy = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, new, 0);
+        if copy == failed {
+            return false;
+        }
+        // Only the parts in use: the file is mostly holes.
+        let mut at = lseek(self.fd, 0, SEEK_DATA);
+        while at >= 0 {
+            let end = lseek(self.fd, at, SEEK_HOLE);
+            if end <= at {
+                return false;
+            }
+            let (from, n) = (at as usize, (end - at) as usize);
+            core::ptr::copy_nonoverlapping((self.rw + from) as *const u8, (copy as *mut u8).add(from), n);
+            at = lseek(self.fd, end, SEEK_DATA);
+        }
+        munmap(copy, len);
+        let placed = [(self.rw, PROT_WRITE), (self.rx, PROT_EXEC)].iter().all(|&(base, prot)| {
+            mmap(base as *mut c_void, len, PROT_READ | prot, MAP_SHARED | MAP_FIXED, new, 0) != failed
+        });
+        const O_CLOEXEC: c_int = 0o2000000;
+        let kept = dup3(new, self.fd, O_CLOEXEC) == self.fd;
+        close(new);
+        placed && kept
     }
 }
 

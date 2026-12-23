@@ -25,6 +25,9 @@ pub fn lookup(name: &str) -> Option<u64> {
     if let Some(a) = crate::overrides_ndk::lookup(name) {
         return Some(a);
     }
+    if let Some(a) = crate::jumps::lookup(name) {
+        return Some(a);
+    }
     crate::overrides_abi::lookup(name)
 }
 

@@ -131,3 +131,20 @@ __attribute__((visibility("default"))) jint Java_alr_SoftBitmaps_wrap(JNIEnv *en
                 (void **)&real_region, region);
     return r;
 }
+
+/* View.removeFrameMetricsListener throws for a listener that was not added, and in a window drawn in software adding
+ * one only logs a warning: apps that measure their frames die taking the listener off again. It gets the body of
+ * `blank`, an empty method with the same parameters. 0 when done. */
+__attribute__((visibility("default"))) jint Java_alr_SoftBitmaps_ignoreFrameMetrics(JNIEnv *env, jobject cls, jobject blank) {
+    const char *sig = "(Landroid/view/Window$OnFrameMetricsAvailableListener;)V";
+    void *(*method)(JNIEnv *, jobject, const char *, const char *) = CALL(env, 33 /* GetMethodID */, void *(*)(JNIEnv *, jobject, const char *, const char *));
+    jobject view = CALL(env, FIND_CLASS, jobject (*)(JNIEnv *, const char *))(env, "android/view/View");
+    void **to = view ? method(env, view, "removeFrameMetricsListener", sig) : 0;
+    if (!to) CALL(env, EXCEPTION_CLEAR, void (*)(JNIEnv *))(env);
+    void **from = method(env, blank, "removeFrameMetricsListener", sig);
+    (void)cls;
+    if (!to || !from || ((unsigned long)to & 7) || ((unsigned long)from & 7) || !from[2] || !from[3]) return 1;
+    to[2] = from[2]; /* ArtMethod: the code, */
+    to[3] = from[3]; /* and what runs it */
+    return 0;
+}

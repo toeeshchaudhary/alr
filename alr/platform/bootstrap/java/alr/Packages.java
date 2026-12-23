@@ -389,6 +389,7 @@ final class Packages {
         volatile float progress;
         volatile boolean active, sealed;
         Object label, wanted;
+        private File metadata; // what a store says about the app (its data safety labels); not part of the app
 
         Session(PackageInstaller.SessionParams params, String owner) {
             synchronized (SESSIONS) { id = ++lastSession; }
@@ -407,8 +408,19 @@ final class Packages {
             return new File(dir, name);
         }
 
+        ParcelFileDescriptor openMetadata() throws java.io.IOException {
+            if (metadata == null) metadata = File.createTempFile("app", ".metadata");
+            return ParcelFileDescriptor.open(metadata, ParcelFileDescriptor.MODE_READ_WRITE);
+        }
+
+        void dropMetadata() {
+            if (metadata != null) metadata.delete();
+            metadata = null;
+        }
+
         void discard() {
             SESSIONS.remove(id);
+            dropMetadata();
             File[] files = dir.listFiles();
             if (files != null) for (File f : files) f.delete();
             dir.delete();
@@ -472,6 +484,13 @@ final class Packages {
                     reply.writeTypedObject(fd, Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
                     return true;
                 }
+                case "openWriteAppMetadata": case "getAppMetadataFd": {
+                    ParcelFileDescriptor fd = m.startsWith("open") || hasMetadata() ? openMetadata() : null;
+                    reply.writeNoException();
+                    reply.writeTypedObject(fd, Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+                    return true;
+                }
+                case "removeAppMetadata": dropMetadata(); break;
                 case "removeSplit": file(data.readString()).delete(); break;
                 case "requestUserPreapproval": {
                     PackageInstaller.PreapprovalDetails d = data.readTypedObject(PackageInstaller.PreapprovalDetails.CREATOR);
@@ -495,6 +514,7 @@ final class Packages {
             return true;
         });
 
+        private boolean hasMetadata() { return metadata != null; }
         private int id() { return id; }
         private File dir() { return dir; }
     }

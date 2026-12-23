@@ -2,7 +2,6 @@ package alr;
 
 import android.os.Binder;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
@@ -33,9 +32,16 @@ final class VsyncChannel extends Binder {
         } catch (android.system.ErrnoException e) { throw new java.io.IOException(e); }
         synchronized (VsyncChannel.class) {
             if (clock == null) {
-                HandlerThread t = new HandlerThread("alr-vsync");
+                // Not a HandlerThread: that sets its priority, which Linux refuses when ALR runs under nice.
+                java.util.concurrent.SynchronousQueue<Handler> made = new java.util.concurrent.SynchronousQueue<>();
+                Thread t = new Thread(() -> {
+                    android.os.Looper.prepare();
+                    try { made.put(new Handler(android.os.Looper.myLooper())); } catch (InterruptedException e) { return; }
+                    android.os.Looper.loop();
+                }, "alr-vsync");
+                t.setDaemon(true);
                 t.start();
-                clock = new Handler(t.getLooper());
+                try { clock = made.take(); } catch (InterruptedException e) { throw new java.io.IOException(e); }
             }
         }
     }

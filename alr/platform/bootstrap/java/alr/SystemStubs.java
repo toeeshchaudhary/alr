@@ -972,6 +972,7 @@ final class SystemStubs {
         {"appwidget", "com.android.internal.appwidget.IAppWidgetService"}, // no home screen: no widgets
         {"blob_store", "android.app.blob.IBlobStoreManager"},
         {"crossprofileapps", "android.content.pm.ICrossProfileApps"},
+        {"launcherapps", "android.content.pm.ILauncherApps"}, // no home screen: nothing to list
         {"domain_verification", "android.content.pm.verify.domain.IDomainVerificationManager"},
         {"dropbox", "com.android.internal.os.IDropBoxManagerService"},
         {"grammatical_inflection", "android.app.IGrammaticalInflectionManager"},

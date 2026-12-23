@@ -305,7 +305,8 @@ public class MiniRuntime {
         appInfo.minSdkVersion = Math.min(24, appInfo.targetSdkVersion);
         appInfo.compileSdkVersion = 36;
         appInfo.enabled = true;
-        appInfo.flags = 4; // FLAG_HAS_CODE
+        // Libraries are always unpacked, whatever the app asked for; Qt goes by this to find its own.
+        appInfo.flags = ApplicationInfo.FLAG_HAS_CODE | ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
         // Apps targeting API < 28 style libraries (YouTube still references org.apache.http.*) expect
         // the legacy Apache HTTP jar via <uses-library>; it is optional and harmless when unused.
         // LoadedApk.makePaths only takes shared-library entries ending in ".apk", so expose the jar under
@@ -447,6 +448,24 @@ public class MiniRuntime {
             if (h != null || android.os.SystemClock.elapsedRealtime() >= deadline) return h;
             try { Thread.sleep(100); } catch (InterruptedException e) { return null; }
         }
+    }
+
+    /** A provider the calling process hosts itself but has not published yet: a holder without a binder, which tells
+     *  it to use its own instance. Waiting for it would keep the caller from ever publishing it. */
+    private static Object callersOwnProvider(String authority) throws Exception {
+        String process = ServiceBinding.sideProcess();
+        if (process == null && Binder.getCallingPid() == android.os.Process.myPid()) process = hostedProcess;
+        if (process == null || authority == null) return null;
+        for (ProviderInfo p : hostedProviders.values()) {
+            if (!process.equals(p.processName) || !java.util.Arrays.asList(p.authority.split(";")).contains(authority)) continue;
+            Constructor<?> c = Class.forName("android.app.ContentProviderHolder").getDeclaredConstructor(ProviderInfo.class);
+            c.setAccessible(true);
+            Object holder = c.newInstance(p);
+            setField(holder, "mLocal", true);
+            setField(holder, "noReleaseNeeded", true);
+            return holder;
+        }
+        return null;
     }
 
     /** The app's provider for this authority when it belongs in a process other than the main one. */
@@ -1393,10 +1412,15 @@ public class MiniRuntime {
                                 reply.writeTypedObject((android.os.Parcelable) settingsHolder, 0);
                             } else {
                                 // Another process (microG's, or one of the app's own) may publish this authority.
-                                ProviderInfo own = sideProvider(name);
-                                if (own != null) ServiceBinding.start(own);
-                                Object published = publishedProviderHolder(name,
-                                        own != null || declaredProviderAuthority(name) ? 30000 : 0);
+                                Object published = publishedProviderHolder(name, 0);
+                                if (published == null) published = callersOwnProvider(name);
+                                if (published == null) {
+                                    ProviderInfo own = sideProvider(name);
+                                    if (own != null) ServiceBinding.start(own);
+                                    published = publishedProviderHolder(name,
+                                            own != null || declaredProviderAuthority(name) ? 30000 : 0);
+                                }
+                                if (published == null && EmptyProvider.publish(name)) published = publishedProviderHolder(name, 0);
                                 if (published != null) {
                                     try { setField(published, "noReleaseNeeded", true); } catch (Throwable ignored) {}
                                 }
@@ -1582,6 +1606,8 @@ public class MiniRuntime {
                         PackageInfo gms = gmsPackageInfo();
                         if (gms != null) packages.add(gms);
                         packages.addAll(Packages.all());
+                        java.util.Set<String> named = new java.util.HashSet<>(); // microG may be installed as an app too
+                        packages.removeIf(p -> !named.add(p.packageName));
                         reply.writeNoException();
                         writePackageList(reply, packages);
                         return true;
@@ -1595,6 +1621,7 @@ public class MiniRuntime {
                         return true;
                     }
                     SystemStubs.unhandled("package", SystemStubs.PM, code);
+                    if (reply != null) SystemStubs.neutral(SystemStubs.PM, SystemStubs.methodName(SystemStubs.PM, code), reply);
                     return true;
                 }
             };
@@ -1747,9 +1774,14 @@ public class MiniRuntime {
                     } catch (ReflectiveOperationException e) {
                         return false;
                     }
-                    if ("startWatchingActive".equals(name) || "stopWatchingActive".equals(name)) {
+                    if (name != null && (name.startsWith("startWatching") || name.startsWith("stopWatching"))) {
                         Log.i(TAG, "appops " + name);
                         if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    if ("extractAsyncOps".equals(name)) { // none were noted
+                        reply.writeNoException();
+                        reply.writeTypedList(new java.util.ArrayList<>());
                         return true;
                     }
                     if ("isOperationActive".equals(name)) {
@@ -2300,6 +2332,25 @@ public class MiniRuntime {
         Log.i(TAG, "scheduleTransaction sent");
     }
 
+    /** Where views send key clicks and vibrations: there is nothing here to click or vibrate. */
+    private static final Object ROOT_CALLBACKS = rootCallbacks();
+    private static Object rootCallbacks() {
+        try {
+            Class<?> type = Class.forName("android.view.View$AttachInfo$Callbacks");
+            return java.lang.reflect.Proxy.newProxyInstance(MiniRuntime.class.getClassLoader(), new Class<?>[] {type}, (p, m, args) -> {
+                switch (m.getName()) {
+                    case "equals": return p == args[0];
+                    case "hashCode": return System.identityHashCode(p);
+                    case "toString": return "ALR root callbacks";
+                    default: return m.getReturnType() == boolean.class ? false : null;
+                }
+            });
+        } catch (ReflectiveOperationException | IllegalArgumentException e) {
+            Log.w(TAG, "root callbacks: " + e);
+            return null;
+        }
+    }
+
     static Object findActivity() throws Exception {
         Class<?> atCls = Class.forName("android.app.ActivityThread");
         Object at = atCls.getMethod("currentActivityThread").invoke(null);
@@ -2698,6 +2749,17 @@ public class MiniRuntime {
         }
     }
 
+    private static final java.util.Map<IBinder, Object> WINDOW_IDS = new java.util.concurrent.ConcurrentHashMap<>();
+    /** What View.getWindowId tells windows apart by. */
+    private static Object windowId(IBinder window) {
+        try {
+            Class<?> idC = Class.forName("android.view.IWindowId");
+            Binder binder = new Binder();
+            return java.lang.reflect.Proxy.newProxyInstance(idC.getClassLoader(), new Class<?>[] {idC}, (proxy, method, args) ->
+                    method.getName().equals("asBinder") ? binder : method.getName().equals("isFocused") ? (Object) true : null);
+        } catch (ClassNotFoundException e) { return null; }
+    }
+
     static boolean windowSessionStubbed;
     /** No WindowManagerService: give WindowManagerGlobal an inert IWindowSession so ViewRootImpl
      *  (decor attach, Dialog/PopupWindow/Toast windows) can be created and setView()'d. */
@@ -2742,6 +2804,7 @@ public class MiniRuntime {
                             SubWindows.answerFrames(args, frameW, frameH);
                             return 3; // ADD_FLAG_IN_TOUCH_MODE | ADD_FLAG_APP_VISIBLE
                         }
+                        if (n.equals("getWindowId")) return WINDOW_IDS.computeIfAbsent((IBinder) args[0], MiniRuntime::windowId);
                         if (n.startsWith("relayout")) SubWindows.answerFrames(args, frameW, frameH);
                         Class<?> rt = method.getReturnType();
                         if (rt == boolean.class) return false;
@@ -2949,8 +3012,9 @@ public class MiniRuntime {
             } catch (Throwable t) {
                 Log.e(TAG, "ViewRootImpl creation failed", t);
             }
-            Object info = ctor.newInstance(null, window, activity.getDisplay(), vri,
-                    new android.os.Handler(android.os.Looper.getMainLooper()), null, activity);
+            Object session = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowSession").invoke(null);
+            Object info = ctor.newInstance(session, window, activity.getDisplay(), vri,
+                    new android.os.Handler(android.os.Looper.getMainLooper()), ROOT_CALLBACKS, activity);
             Method dispatch = View.class.getDeclaredMethod("dispatchAttachedToWindow", ai, int.class);
             dispatch.setAccessible(true);
             if (decor.getParent() == null) {

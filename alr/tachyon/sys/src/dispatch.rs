@@ -142,7 +142,43 @@ unsafe fn h_fstatat(a: &[u64; 6]) -> isize {
 /// arm64 openat (56) -> x86-64 openat (257), translating open flags.
 unsafe fn h_openat(a: &[u64; 6]) -> isize {
     let x86_flags = arm64_open_flags_to_x86(a[2] as u32) as u64;
-    syscall4(257, a[0], a[1], x86_flags, a[3])
+    let fd = syscall4(257, a[0], a[1], x86_flags, a[3]);
+    // The kernel has read the path, so it can be read here.
+    if fd >= 0 && core::ffi::CStr::from_ptr(a[1] as *const core::ffi::c_char) == c"/proc/self/auxv" {
+        return arm64_auxv(fd, x86_flags);
+    }
+    fd
+}
+
+/// What the translated CPU can do, as AT_HWCAP: FP, ASIMD, AES,
+/// PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE), ASIMDRDM, ASIMDDP: what Tachyon implements and verifies against qemu.
+/// Deliberately absent: FPHP/ASIMDHP, SHA3/SHA512/SM3/SM4, SVE*, BF16, I8MM, CPUID (mrs ID-register emulation), EVTSTRM.
+pub const AARCH64_HWCAP: u64 =
+    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 20);
+
+/// A copy of the opened /proc/self/auxv with the CPU features of the guest. Go's runtime reads the file itself,
+/// and would take the x86 bits for ARM ones.
+unsafe fn arm64_auxv(fd: isize, flags: u64) -> isize {
+    let mut pairs = [[0u64; 2]; 64];
+    let n = syscall4(0, fd as u64, pairs.as_mut_ptr() as u64, size_of_val(&pairs) as u64, 0); // read
+    if n < 0 {
+        return fd;
+    }
+    for pair in &mut pairs {
+        match pair[0] {
+            16 => pair[1] = AARCH64_HWCAP,
+            26 | 29 | 30 => pair[1] = 0, // AT_HWCAP2 to 4
+            _ => {}
+        }
+    }
+    let cloexec = (flags >> 19) & 1; // O_CLOEXEC to MFD_CLOEXEC
+    let copy = syscall4(319, c"auxv".as_ptr() as u64, cloexec, 0, 0); // memfd_create
+    syscall4(3, fd as u64, 0, 0, 0); // close
+    if copy >= 0 {
+        syscall4(1, copy as u64, pairs.as_ptr() as u64, n as u64, 0); // write
+        syscall4(8, copy as u64, 0, 0, 0); // lseek
+    }
+    copy
 }
 
 /// arm64 openat2 (437) -> x86-64 openat2 (437), translating `open_how.flags`.

@@ -63,7 +63,15 @@ static struct { unsigned memory; size_t offset; } bound[LIMIT]; // by buffer tok
 static AstcCommands *astc_commands;
 static AstcChunk *astc_chunks;
 static uint64_t copy_source,copy_image; // tokens seen by the packet walkers
-static struct { VkPhysicalDevice phys; int emulate; } astc_gpu;
+/* phys only tells one from another: the app may have destroyed its instance since (Flutter makes one per engine). */
+#define FAMILIES 16
+static struct {
+    VkPhysicalDevice phys;
+    int emulate;
+    VkPhysicalDeviceMemoryProperties memory;
+    uint32_t families,max_storage;
+    VkQueueFlags queues[FAMILIES];
+} astc_gpu;
 #include "texture_gpu.h"
 
 static int astc_format(VkFormat f,AstcFormat *a) { // returns the family, or 0
@@ -90,6 +98,14 @@ static int astc_emulated(VkPhysicalDevice phys) {
         VkPhysicalDeviceFeatures f;
         vkGetPhysicalDeviceFeatures(phys,&f);
         astc_gpu.phys=phys;
+        vkGetPhysicalDeviceMemoryProperties(phys,&astc_gpu.memory);
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(phys,&p);
+        astc_gpu.max_storage=p.limits.maxStorageBufferRange;
+        VkQueueFamilyProperties q[FAMILIES];
+        astc_gpu.families=FAMILIES;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys,&astc_gpu.families,q);
+        for (uint32_t i=0;i<astc_gpu.families;i++) astc_gpu.queues[i]=q[i].queueFlags;
         astc_gpu.emulate=(!f.textureCompressionASTC_LDR && !getenv("ALR_VK_NO_ASTC")?EMULATE_ASTC:0)|
                          (!f.textureCompressionETC2 && !getenv("ALR_VK_NO_ETC2")?EMULATE_ETC2:0);
         if (astc_gpu.emulate) fprintf(stderr,"alr-vk: emulated texture formats:%s%s\n",
@@ -192,10 +208,9 @@ static AstcChunk *astc_chunk(VkDevice dev,size_t size) {
     c->size=size>CHUNK_SIZE?size:CHUNK_SIZE;
     VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=c->size,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     VkMemoryRequirements req;
-    VkPhysicalDeviceMemoryProperties mem;
     if (vkCreateBuffer(dev,&bi,NULL,&c->buffer)!=VK_SUCCESS) { free(c); return NULL; }
     vkGetBufferMemoryRequirements(dev,c->buffer,&req);
-    vkGetPhysicalDeviceMemoryProperties(astc_gpu.phys,&mem);
+    const VkPhysicalDeviceMemoryProperties mem=astc_gpu.memory;
     VkMemoryPropertyFlags want=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     unsigned pick=UINT32_MAX;
     for (unsigned i=0;i<mem.memoryTypeCount;i++) {

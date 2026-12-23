@@ -997,6 +997,41 @@ _start:
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_timer_calls_guest_code_on_a_thread_of_its_own() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // cb(value): *value = 7
+    let code = Code::new(
+        r#"
+        .text
+        .globl _start
+_start:
+        mov w1, #7
+        str w1, [x0]
+        ret
+"#,
+    );
+    extern "C" {
+        fn timer_settime(id: u64, flags: c_int, new: *const [i64; 4], old: *mut c_void) -> c_int;
+        fn timer_delete(id: u64) -> c_int;
+    }
+    static RANG: AtomicU64 = AtomicU64::new(0);
+    // sigevent: value, SIGEV_THREAD, function
+    let event = [RANG.as_ptr() as u64, 2 << 32, code.base, 0, 0, 0, 0, 0];
+    let mut id = 0u64;
+    let create: extern "C" fn(c_int, *const u64, *mut u64) -> c_int = unsafe { std::mem::transmute(wrapper("timer_create")) };
+    assert_eq!(create(1, event.as_ptr(), &mut id), 0);
+    assert_eq!(unsafe { timer_settime(id, 0, &[0, 0, 0, 1_000_000], std::ptr::null_mut()) }, 0);
+    for _ in 0..500 {
+        if RANG.load(Ordering::SeqCst) == 7 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(RANG.load(Ordering::SeqCst), 7);
+    assert_eq!(unsafe { timer_delete(id) }, 0);
+}
+
+#[test]
 fn exit_family_and_atfork_wrappers_register_guest_callbacks() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // main: mov x19,x30; blr x7; mov x30,x19; ret (4 instructions => cb at +16)

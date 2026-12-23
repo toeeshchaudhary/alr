@@ -3819,7 +3819,16 @@ fn log_line(packet: &[u8]) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&seconds, &mut tm) };
     format!("{:02}:{:02}:{:02}.{:03} {} {}", tm.tm_hour, tm.tm_min, tm.tm_sec, word(7) / 1_000_000,
-        b"VDIWEFS"[usize::from(priority) - 2] as char, text(&packet[12..]))
+        b"VDIWEFS"[usize::from(priority) - 2] as char, without_tokens(&text(&packet[12..])))
+}
+
+/// microG logs the tokens it hands out; they do not belong in a file.
+fn without_tokens(line: &str) -> String {
+    if !["ya29.", "aas_et/", "oauth2rt_"].iter().any(|t| line.contains(t)) { return line.to_string(); }
+    line.split(' ').map(|word| match ["ya29.", "aas_et/", "oauth2rt_"].iter().filter_map(|t| word.find(t)).min() {
+        Some(at) => format!("{}(token)", &word[..at]),
+        None => word.to_string(),
+    }).collect::<Vec<_>>().join(" ")
 }
 
 fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio: bool) -> Result<(), String> {
@@ -4608,5 +4617,6 @@ mod tests {
         assert!(!log_line(&packet(2, 5)).contains(" W Tag"));
         assert_eq!(log_line(b"\0x\0"), "x");
         assert_eq!(log_line(b""), "");
+        assert_eq!(without_tokens("getAuthToken: ya29.a0-b_c next x=aas_et/AK"), "getAuthToken: (token) next x=(token)");
     }
 }

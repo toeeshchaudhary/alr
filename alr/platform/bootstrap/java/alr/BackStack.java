@@ -73,7 +73,7 @@ final class BackStack {
     static boolean show(Activity a) {
         try {
             Entry shown = find(a);
-            if (shown == null || shown.resumed || shown.finished || shown.asking || a.isFinishing()) return false;
+            if (shown == null || shown.resumed || shown.finished || shown.asking && shown.started || a.isFinishing()) return false;
             List<Entry> covered = new ArrayList<>();
             synchronized (BackStack.class) {
                 for (Entry e : stack) if (e != shown && e.resumed) covered.add(e);
@@ -84,6 +84,7 @@ final class BackStack {
             Log.i(TAG, "on screen: " + a.getClass().getName());
             if (first) start(a);
             else resume(a);
+            if (shown.asking) pause(shown); // asked while being created: the dialog comes over it only now
             return first;
         } catch (Throwable t) {
             Log.e(TAG, "java lifecycle failed", t);

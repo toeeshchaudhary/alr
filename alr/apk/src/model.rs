@@ -527,7 +527,8 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
                 .chain(splits.iter())
                 .flat_map(|apk| &apk.libs)
                 .filter(|lib| lib.abi == abi)
-                .all(|lib| lib.elf.as_ref().is_some_and(|elf| elf.abi == abi));
+                // Apps also put archives and programs' data there, named like libraries; Android just unpacks those.
+                .all(|lib| lib.elf.as_ref().is_none_or(|elf| elf.abi == abi));
             let host_native = native_abis.contains(&abi);
             let (route, available) = if host_native {
                 ("native".to_string(), true)
@@ -553,7 +554,11 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
     }
     let selected = candidates
         .iter()
-        .find(|c| c.complete && c.translation_available);
+        .find(|c| c.complete && c.translation_available && !lacks_engine(c, &candidates))
+        // A stray library of another processor in the folder keeps nobody from installing on Android either.
+        .or_else(|| candidates.iter().find(|c| c.host_native && std::iter::once(&base).chain(splits.iter())
+            .flat_map(|apk| &apk.libs)
+            .any(|lib| lib.abi == c.abi && lib.elf.as_ref().is_some_and(|elf| elf.abi == c.abi))));
 
     let abis: Vec<String> = by_abi.keys().cloned().collect();
     Ok(PackageSet {
@@ -570,6 +575,16 @@ pub fn analyze_package(paths: &[PathBuf], host_arch: &str) -> Result<PackageSet,
         host_arch: host_arch.to_string(),
         warnings,
     })
+}
+
+/// Libraries that an app built with them cannot start without.
+const ENGINES: [&str; 5] = ["libflutter.so", "libunity.so", "libil2cpp.so", "libreactnative.so", "libgodot_android.so"];
+
+/// Some apps are built for ARM only while a plugin of theirs brings x86 libraries along. Android would pick
+/// those, and the app would end at once for want of its engine.
+fn lacks_engine(c: &AbiCandidate, all: &[AbiCandidate]) -> bool {
+    let has = |c: &AbiCandidate, engine: &str| c.libs.iter().any(|l| l == engine);
+    ENGINES.iter().any(|e| !has(c, e) && all.iter().any(|o| o.complete && o.translation_available && has(o, e)))
 }
 
 /// A translator backend description (Phase 1: registry is empty; backends arrive in Phase 4).
@@ -610,6 +625,20 @@ mod pkg_tests {
         let entries = [activity("app.Other"), activity("app.Home"), alias];
         assert_eq!(resolve_launcher(entries.iter()).unwrap().name, "app.Home");
         assert!(resolve_launcher(entries[2..].iter()).is_none());
+    }
+
+    #[test]
+    fn an_abi_without_the_engine_is_passed_over() {
+        let abi = |libs: &[&str], usable| AbiCandidate {
+            abi: String::new(), libs: libs.iter().map(|l| l.to_string()).collect(), complete: true, host_native: false,
+            route: String::new(), translation_available: usable,
+        };
+        let (plugin, app) = (abi(&["libopus.so"], true), abi(&["libopus.so", "libflutter.so"], true));
+        assert!(lacks_engine(&plugin, &[plugin.clone(), app.clone()]));
+        assert!(!lacks_engine(&app, &[plugin.clone(), app.clone()]));
+        // Without a translator there is nothing better.
+        assert!(!lacks_engine(&plugin, &[plugin.clone(), abi(&["libflutter.so"], false)]));
+        assert!(!lacks_engine(&plugin, &[plugin.clone(), abi(&["libextra.so"], true)]));
     }
 
     #[test]

@@ -6,7 +6,6 @@
 #pragma once
 #include "texture_decode.h"
 
-#define FAMILIES 16
 typedef struct { uint32_t from,to,row,slice,columns,rows,slices,bw,bh,kind; } GpuPush;
 static struct {
     VkDevice device; // the one the rest belongs to
@@ -24,9 +23,8 @@ static uint8_t families[LIMIT]; // by command pool token: queue family + 1, if i
 
 static int gpu_memory(VkDevice dev,VkBuffer b,VkMemoryPropertyFlags want,VkMemoryPropertyFlags like,VkDeviceMemory *out) {
     VkMemoryRequirements req;
-    VkPhysicalDeviceMemoryProperties mem;
     vkGetBufferMemoryRequirements(dev,b,&req);
-    vkGetPhysicalDeviceMemoryProperties(astc_gpu.phys,&mem);
+    const VkPhysicalDeviceMemoryProperties mem=astc_gpu.memory;
     int pick=-1;
     for (unsigned i=0;i<mem.memoryTypeCount;i++) {
         VkMemoryPropertyFlags f=mem.memoryTypes[i].propertyFlags;
@@ -102,21 +100,11 @@ static int gpu_ready(VkDevice dev) {
     return !shader.broken;
 }
 static void gpu_pool(uint64_t pool,uint32_t family) { // the app made a command pool
-    VkQueueFamilyProperties p[FAMILIES];
-    uint32_t n=FAMILIES;
     if (pool>=LIMIT) fail();
     families[pool]=0;
     if (!astc_gpu.emulate || family>=FAMILIES) return;
-    vkGetPhysicalDeviceQueueFamilyProperties(astc_gpu.phys,&n,p);
-    if (family<n && p[family].queueFlags&VK_QUEUE_COMPUTE_BIT) families[pool]=family+1;
+    if (family<astc_gpu.families && astc_gpu.queues[family]&VK_QUEUE_COMPUTE_BIT) families[pool]=family+1;
 }
 static size_t gpu_limit(void) { // of one buffer the shader can use
-    static VkPhysicalDevice of;
-    static size_t limit;
-    if (of!=astc_gpu.phys) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(of=astc_gpu.phys,&p);
-        limit=p.limits.maxStorageBufferRange;
-    }
-    return limit;
+    return astc_gpu.max_storage;
 }

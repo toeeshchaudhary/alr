@@ -146,7 +146,7 @@ int main(void) {
     if (vkCreateInstance(&ci,NULL,&inst)!=VK_SUCCESS || vkEnumeratePhysicalDevices(inst,&n,&phys)<0 || !n) { puts("SKIP: no Vulkan"); return 0; }
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(phys,&p);
-    astc_gpu.phys=phys;
+    astc_emulated(phys);
     astc_gpu.emulate=EMULATE_ASTC|EMULATE_ETC2; // also where the driver knows them
     float one=1;
     VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=0,.queueCount=1,.pQueuePriorities=&one};
