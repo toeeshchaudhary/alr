@@ -25,6 +25,11 @@ thread_local! {
     static RUNNING: std::cell::Cell<*const Cpu> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
+pub(crate) fn prepare_thread() {
+    THREAD_STACK.with(|_| ());
+    RUNNING.with(|_| ());
+}
+
 fn thread_stack() -> (u64, u64) {
     THREAD_STACK.with(|s| {
         let s = s.get_or_init(|| vec![0u8; STACK_BYTES].into_boxed_slice());
@@ -169,6 +174,10 @@ impl Machine {
                 if pc < 0x10000 {
                     report_null_call(prev_pc, &cpu);
                 }
+                if let Some(j) = self.jit.as_mut() {
+                    j.note_host(pc);
+                }
+                crate::jit::fold_mxcsr(&mut cpu);
                 host_call_at(&mut cpu);
                 prev_pc = pc;
                 continue;
@@ -184,6 +193,7 @@ impl Machine {
             }
             self.steps += 1;
         }
+        crate::jit::fold_mxcsr(&mut cpu);
         // Thread exit (exit / exit_group): perform CHILD_CLEARTID for this thread.
         if cpu.exit.is_some() || self.proc.exited() {
             threads::clear_child_tid(cpu.clear_child_tid);
@@ -285,18 +295,18 @@ pub fn set_host_call_hook(hook: HostCallHook) {
 /// Guest stack words offered to a host function: with x0-x7, 70 integer arguments.
 const STACK_WORDS: usize = 62;
 
-/// Copy the words at `sp` that are there to be read; returns how many.
+/// Whether the `words` words at `sp` are sure to be there: within the page sp points into, or
+/// within this thread's guest stack.
 #[inline]
+fn stack_there(sp: u64, words: usize) -> bool {
+    let bytes = words as u64 * 8;
+    sp & 0xFFF <= 0x1000 - bytes || guest_stack_range().is_some_and(|(lo, hi)| sp >= lo && sp + bytes <= hi)
+}
+
+/// Copy the words at `sp` that are there to be read, not all of which need be; returns how many.
+#[cold]
 fn stack_words(sp: u64, out: &mut [std::mem::MaybeUninit<u64>]) -> usize {
     let bytes = out.len() as u64 * 8;
-    let inside = |(lo, hi): (u64, u64)| sp >= lo && sp + bytes <= hi;
-    if sp & 0xFFF <= 0x1000 - bytes || guest_stack_range().is_some_and(inside) {
-        // SAFETY: within the page sp points into, or within this thread's guest stack.
-        for (i, w) in out.iter_mut().enumerate() {
-            w.write(unsafe { std::ptr::read((sp + 8 * i as u64) as *const u64) });
-        }
-        return out.len();
-    }
     // Near the end of a stack the guest made itself (a coroutine), what follows may be unmapped.
     #[repr(C)]
     struct IoVec(u64, usize);
@@ -331,22 +341,28 @@ pub(crate) fn host_call_at(cpu: &mut Cpu) {
         }
     }
     let f = cpu.pc;
+    // Outgoing arguments lie below the frame record x29 points to: the caller's, or an outer
+    // function's when the caller keeps none. An x29 elsewhere is no frame pointer. How many the
+    // callee takes is unknown: a variadic one (sscanf over /proc/self/stat) can take dozens.
+    let most = match cpu.x[29].checked_sub(cpu.sp) {
+        Some(b) => (b / 8).next_multiple_of(2).min(STACK_WORDS as u64) as usize,
+        None => STACK_WORDS,
+    };
+    if stack_there(cpu.sp, most) {
+        // SAFETY: the words are there, and `most` is even.
+        unsafe { crate::hostcall::tachyon_guest_call(cpu.x.as_mut_ptr(), cpu.v.as_mut_ptr(), f, cpu.sp as *const u64, most as u64) };
+        cpu.pc = cpu.x[30];
+        return;
+    }
     let gp = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]];
     let mut xmm = [[0u64; 2]; 8];
     for i in 0..8 {
         xmm[i] = [cpu.v[i] as u64, (cpu.v[i] >> 64) as u64];
     }
-    // x6, x7, then guest stack words. How many the callee takes is unknown: a variadic one
-    // (sscanf over /proc/self/stat) can take dozens.
+    // x6, x7, then guest stack words.
     let mut stack = [std::mem::MaybeUninit::<u64>::uninit(); 2 + STACK_WORDS];
     stack[0].write(cpu.x[6]);
     stack[1].write(cpu.x[7]);
-    // Outgoing arguments lie below the frame record x29 points to: the caller's, or an outer
-    // function's when the caller keeps none. An x29 elsewhere is no frame pointer.
-    let most = match cpu.x[29].checked_sub(cpu.sp) {
-        Some(b) => (b / 8).next_multiple_of(2).min(STACK_WORDS as u64) as usize,
-        None => STACK_WORDS,
-    };
     let n = 2 + stack_words(cpu.sp, &mut stack[2..2 + most]);
     // SAFETY: stack_words wrote the words it counted.
     let stack = unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const u64, n) };
@@ -389,6 +405,7 @@ impl LiveGuard {
         }
         let key = cpu as *const Cpu as usize;
         let tid = crate::threads::host_gettid() as i32;
+        let _hold = crate::hold::Hold::new();
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((tid, key));
         LiveGuard(Some(key))
     }
@@ -397,6 +414,7 @@ impl LiveGuard {
 impl Drop for LiveGuard {
     fn drop(&mut self) {
         if let Some(key) = self.0 {
+            let _hold = crate::hold::Hold::new();
             let mut v = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = v.iter().rposition(|&(_, k)| k == key) {
                 v.remove(i);
@@ -408,6 +426,7 @@ impl Drop for LiveGuard {
 /// Snapshot of (host tid, pc, lr, fp, sp) of every live guest call. Reads another thread's state
 /// without synchronisation: diagnostics only.
 pub fn try_live_cpus() -> Option<Vec<(i32, u64, u64, u64, u64)>> {
+    let _hold = crate::hold::Hold::new();
     let v = match LIVE.try_lock() {
         Ok(v) => v,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

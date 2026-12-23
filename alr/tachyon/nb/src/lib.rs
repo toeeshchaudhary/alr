@@ -27,6 +27,7 @@ mod diag;
 mod jni_va;
 mod va_format;
 mod overrides;
+mod heap;
 mod overrides_abi;
 pub mod overrides_cb;
 pub mod overrides_ndk;
@@ -57,7 +58,7 @@ impl Interp {
         // code stays translated and the guest's TLS block is stable. Re-entrant calls (a guest
         // callback invoked while another guest call is on this thread's stack) take another one
         // from the pool and share the thread's TLS.
-        crash::ensure_altstack();
+        prepare_thread();
         diag::start_stall_dumper();
         let mut m = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| {
             let mut m = Machine::new(bridge::is_bridge_function_pointer);
@@ -98,6 +99,20 @@ thread_local! {
 /// This thread's guest TLS block address, or 0 before its first guest call.
 pub(crate) fn thread_tls() -> u64 {
     THREAD_TLS.with(|t| t.get())
+}
+
+/// Once per thread, before its first guest code: a game's garbage collector cannot know the thread
+/// yet, so nothing here can wait for a thread it has stopped.
+fn prepare_thread() {
+    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if DONE.with(|d| d.replace(true)) {
+        return;
+    }
+    tachyon_core::prepare_thread();
+    diag::prepare_thread();
+    overrides_abi::prepare_thread();
+    overrides_cb::prepare_thread();
+    crash::ensure_altstack();
 }
 
 impl Interp {
@@ -317,13 +332,9 @@ mod crash {
         fn sigaltstack(ss: *const StackT, old: *mut StackT) -> i32;
     }
 
-    /// Give the calling thread an alternate signal stack (once) so the crash reporter can run
+    /// Give the calling thread an alternate signal stack so the crash reporter can run
     /// even after a stack overflow.
     pub fn ensure_altstack() {
-        thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-        if DONE.with(|d| d.replace(true)) {
-            return;
-        }
         unsafe {
             let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
             if sigaltstack(std::ptr::null(), &mut old) == 0 && old.flags & 2 == 0 && !old.sp.is_null() {
@@ -399,6 +410,10 @@ extern "C" fn install() {
         trace("crash reporter installed");
     }
     bridge::set_executor(Interp);
+    // Translated code calls host functions directly: it must notice when a guest library takes the place of one.
+    bridge::on_code_mapped(|start, end| {
+        tachyon_core::jit::invalidate_code_range(start, end - start);
+    });
     bridge::set_symbol_override(overrides::lookup);
     trace("installed interpreter executor");
 }

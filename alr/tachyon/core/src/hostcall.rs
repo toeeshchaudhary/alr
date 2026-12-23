@@ -60,7 +60,77 @@ global_asm!(
     ".size tachyon_host_call, .-tachyon_host_call",
 );
 
+// The same straight from and to guest state. Words are copied the size they were most likely
+// stored in: a wider load that spans recent stores has to wait until they reach the cache.
+global_asm!(
+    ".text",
+    ".globl tachyon_guest_call",
+    ".type tachyon_guest_call,@function",
+    "tachyon_guest_call:",
+    // rdi=x[31]  rsi=v[32]  rdx=f  rcx=guest stack words  r8=count, even
+    "push rbp",
+    "mov rbp, rsp",
+    "push r12",
+    "push r13",
+    "mov r12, rdi",
+    "mov r13, rsi",
+    "mov r10, rdx",
+    "lea rax, [r8*8 + 16]",
+    "sub rsp, rax",
+    "mov rax, [rdi + 48]",
+    "mov r9, [rdi + 56]",
+    "mov [rsp], rax",
+    "mov [rsp + 8], r9",
+    "xor eax, eax",
+    "2:",
+    "cmp rax, r8",
+    "jae 4f",
+    "mov r9, [rcx + rax*8]",
+    "mov r11, [rcx + rax*8 + 8]",
+    "mov [rsp + rax*8 + 16], r9",
+    "mov [rsp + rax*8 + 24], r11",
+    "add rax, 2",
+    "cmp rax, 8",
+    "jb 2b",
+    // Further away than most arguments, and most stores that are still under way.
+    "3:",
+    "cmp rax, r8",
+    "jae 4f",
+    "movups xmm0, [rcx + rax*8]",
+    "movaps [rsp + rax*8 + 16], xmm0",
+    "add rax, 2",
+    "jmp 3b",
+    "4:",
+    "movaps xmm0, [r13]",
+    "movaps xmm1, [r13 + 16]",
+    "movaps xmm2, [r13 + 32]",
+    "movaps xmm3, [r13 + 48]",
+    "movaps xmm4, [r13 + 64]",
+    "movaps xmm5, [r13 + 80]",
+    "movaps xmm6, [r13 + 96]",
+    "movaps xmm7, [r13 + 112]",
+    "mov rdi, [r12]",
+    "mov rsi, [r12 + 8]",
+    "mov rdx, [r12 + 16]",
+    "mov rcx, [r12 + 24]",
+    "mov r8,  [r12 + 32]",
+    "mov r9,  [r12 + 40]",
+    "mov eax, 8",
+    "call r10",
+    "mov [r12], rax",
+    "movaps [r13], xmm0",
+    "lea rsp, [rbp - 16]",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "ret",
+    ".size tachyon_guest_call, .-tachyon_guest_call",
+);
+
 extern "C" {
+    /// Call the host function `f` with the arguments in the guest registers `x` and `v` and `n`
+    /// (even) words of guest stack at `stack`, and put what it returns in x0 and v0.
+    pub(crate) fn tachyon_guest_call(x: *mut u64, v: *mut u128, f: u64, stack: *const u64, n: u64);
     fn tachyon_host_call(f: u64, gp: *const u64, xmm: *const [u64; 2], stack: *const u64, n: u64, out: *mut u64);
 }
 

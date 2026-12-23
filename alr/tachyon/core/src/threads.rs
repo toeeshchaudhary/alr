@@ -142,7 +142,8 @@ pub struct Process {
     /// `exit_group` code, or `NO_EXIT` while running.
     exit_code: AtomicI32,
     /// If true (default), `exit_group` really calls the host `exit_group`, terminating the
-    /// host process. Tests disable it to observe the exit code instead.
+    /// host process. Tests disable it to observe the exit code instead; other guest threads then
+    /// stop at their next system call (a loop without one keeps running).
     host_exit_group: AtomicBool,
     /// Guest threads currently alive (spawned children; decremented when they finish).
     live_threads: AtomicU64,
@@ -358,6 +359,10 @@ fn run_guest_thread(cpu: &mut Cpu, proc: &Arc<Process>) {
         }
         let pc = cpu.pc;
         if !proc.is_guest(pc) {
+            if let Some(j) = jit.as_mut() {
+                j.note_host(pc);
+            }
+            crate::jit::fold_mxcsr(cpu);
             crate::machine::host_call_at(cpu);
             continue;
         }

@@ -84,6 +84,10 @@ fn cstr(p: *const std::ffi::c_char) -> String {
     }
 }
 
+pub(crate) fn prepare_thread() {
+    GUEST_DLERROR.with(|_| ());
+}
+
 thread_local! {
     static GUEST_DLERROR: std::cell::RefCell<Option<std::ffi::CString>> = const { std::cell::RefCell::new(None) };
 }
@@ -222,7 +226,7 @@ pub fn start_stall_dumper() {
                     continue;
                 };
                 crate::trace(&format!("[stall] {} thread(s) in guest code", live.len()));
-                for (n, w) in tachyon_core::jit::fallback_report(30) {
+                for (n, w) in tachyon_core::jit::fallback_report(80) {
                     crate::trace(&format!("[stall-stats] {n:>10}  {w:08x}")); // with TACHYON_STATS=1
                 }
                 let Some(mem) = SafeRead::new() else { continue };

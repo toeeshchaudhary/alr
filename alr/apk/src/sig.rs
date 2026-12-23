@@ -573,6 +573,69 @@ fn rsa_pkcs1_verify(spki: &[u8], alg: u32, msg: &[u8], sig: &[u8]) -> bool {
     padded == expected
 }
 
+/// The entry `name` of a JAR, if the certificate with this SHA-256 (lower-case hex) signed it.
+/// Only what F-Droid's repositories use: one RSA signer, SHA-256 throughout.
+pub fn read_signed_jar_entry(zip: &Zip, name: &str, cert_sha256: &str) -> Result<Vec<u8>, String> {
+    let bad = |what: &str| format!("{name}: {what}");
+    let block = zip.names().into_iter()
+        .find(|n| n.strip_prefix("META-INF/").is_some_and(|f| f.ends_with(".RSA") && !f.contains('/')))
+        .ok_or_else(|| bad("the JAR is not signed"))?;
+    let sf = zip.read(&format!("{}.SF", &block[..block.len() - 4]))?;
+    let block = zip.read(block)?;
+    // ContentInfo { oid, [0] SignedData { version, digests, content, [0] certificates, [1] crls?, signers } }
+    let part = |t: &Tlv, i: usize| -> Result<Vec<u8>, String> {
+        children(t.content)?.get(i).map(|c| c.raw.to_vec()).ok_or_else(|| bad("incomplete signature"))
+    };
+    let info = parse_tlv(&block)?.0;
+    let wrapped = part(&info, 1)?;
+    let data = part(&parse_tlv(&wrapped)?.0, 0)?;
+    let data = children(parse_tlv(&data)?.0.content)?;
+    let certs = data.iter().find(|t| t.tag == 0xa0).ok_or_else(|| bad("no certificate"))?;
+    let cert = children(certs.content)?.into_iter().map(|c| c.raw)
+        .find(|c| hex(&Sha256::digest(c)) == cert_sha256)
+        .ok_or_else(|| bad("signed with an unexpected key"))?;
+    let signers = data.last().filter(|t| t.tag == 0x31).ok_or_else(|| bad("no signer"))?;
+    let signers = children(signers.content)?;
+    let [signer] = &signers[..] else { return Err(bad("expected one signer")) };
+    // SignerInfo { version, issuer and serial, digest algorithm, signature algorithm, signature }.
+    // With signed attributes ([0], fourth) the signature would cover those and not the file.
+    let signer = children(signer.content)?;
+    let sha256 = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    if signer.len() < 5 || !signer[2].content.starts_with(&sha256) || signer[4].tag != 0x04 {
+        return Err(bad("unsupported kind of signature"));
+    }
+    let key = spki_from_cert(cert).ok_or_else(|| bad("bad certificate"))?;
+    if !rsa_pkcs1_verify(key, ALG_RSA_PKCS1_SHA256, &sf, signer[4].content) {
+        return Err(bad("the signature is wrong"));
+    }
+    // The signature file vouches for the manifest, and that for the entry.
+    let manifest = zip.read("META-INF/MANIFEST.MF")?;
+    let content = zip.read(name)?;
+    let has = |text: &[u8], section: Option<&str>, key: &str, of: &[u8]| {
+        let text = String::from_utf8_lossy(text).replace("\r\n", "\n");
+        let want = format!("{key}: {}", base64(&Sha256::digest(of)));
+        text.split("\n\n").enumerate().any(|(i, s)| {
+            let mine = match section { None => i == 0, Some(n) => i > 0 && s.lines().next() == Some(&format!("Name: {n}")) };
+            mine && s.lines().any(|l| l == want)
+        })
+    };
+    if !has(&sf, None, "SHA-256-Digest-Manifest", &manifest) { return Err(bad("the manifest was changed")); }
+    if !has(&manifest, Some(name), "SHA-256-Digest", &content) { return Err(bad("the content was changed")); }
+    Ok(content)
+}
+
+fn base64(data: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { SET[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // RSA-PSS and ECDSA verification
 // ---------------------------------------------------------------------------

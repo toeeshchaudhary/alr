@@ -6,15 +6,19 @@ use std::sync::Arc;
 /// Architectural register state of one guest thread.
 ///
 /// `nzcv` uses PSTATE bit positions: N = bit 31, Z = bit 30, C = bit 29, V = bit 28.
+///
+/// Translated code reaches the first 256 bytes, which are x0-x30 and sp, with a one-byte
+/// displacement: three bytes less in almost every instruction it is made of.
 #[derive(Clone)]
+#[repr(C)]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
+    pub v: [u128; 32],
     pub pc: u64,
     pub nzcv: u32,
     pub fpcr: u64,
     pub fpsr: u64,
-    pub v: [u128; 32],
     pub tpidr_el0: u64,
     /// Exclusive monitor, flat so JIT code can reach it: armed address (0 = disarmed), size in
     /// bytes, and the value (low/high halves) observed by the load-exclusive.

@@ -50,6 +50,8 @@ fn mark(start: u64, end: u64) {
         let (byte, mask) = bit(slot.load(Ordering::Acquire), addr);
         byte.fetch_or(mask, Ordering::AcqRel);
     }
+    // A host library may have been here: translated code calls those directly.
+    crate::jit::invalidate_code_range(start, end - start);
 }
 
 fn clear(start: u64, end: u64) {

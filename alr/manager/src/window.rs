@@ -1433,14 +1433,19 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut last_commit = Instant::now();
     let mut frames = 0u32;
     // ALR_FPS_LOG=1: print the presented frame rate once a second (stderr, "alr-fps: N").
-    let fps_log = std::env::var("ALR_FPS_LOG").as_deref() == Ok("1");
+    // From a thread of its own: stderr may be a file, and a write to one can wait for the disk.
+    let fps_log = (std::env::var("ALR_FPS_LOG").as_deref() == Ok("1")).then(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<f32>();
+        std::thread::spawn(move || rx.iter().for_each(|fps| eprintln!("alr-fps: {fps:.1}")));
+        tx
+    });
     let (mut fps_t, mut fps_f) = (Instant::now(), 0u32);
     let mut teardown_error: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
     while Instant::now() < deadline && !state.close_requested {
-        if fps_log && fps_t.elapsed() >= Duration::from_secs(1) {
+        if let Some(log) = fps_log.as_ref().filter(|_| fps_t.elapsed() >= Duration::from_secs(1)) {
             let dt = fps_t.elapsed().as_secs_f32();
-            eprintln!("alr-fps: {:.1}", (frames - fps_f) as f32 / dt);
+            let _ = log.send((frames - fps_f) as f32 / dt);
             fps_t = Instant::now();
             fps_f = frames;
         }

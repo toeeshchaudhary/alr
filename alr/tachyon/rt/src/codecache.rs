@@ -47,6 +47,8 @@ pub struct CodeCache {
     fd: i32,
     dual: bool,
     cursor: AtomicUsize,
+    /// What [`CodeCache::alloc_high`] has not handed out ends here.
+    high: AtomicUsize,
     allocations: AtomicUsize,
 }
 
@@ -136,6 +138,7 @@ impl CodeCache {
             fd,
             dual,
             cursor: AtomicUsize::new(0),
+            high: AtomicUsize::new(capacity),
             allocations: AtomicUsize::new(0),
         })
     }
@@ -150,7 +153,7 @@ impl CodeCache {
     }
     #[inline]
     pub fn remaining(&self) -> usize {
-        self.capacity.saturating_sub(self.cursor())
+        self.high.load(Ordering::Acquire).saturating_sub(self.cursor())
     }
     /// True if the cache uses separate RW/RX aliases of a memfd (W^X).
     #[inline]
@@ -183,7 +186,7 @@ impl CodeCache {
             let cur = self.cursor.load(Ordering::Acquire);
             let start = align_up_checked(cur, align)?;
             let end = start.checked_add(size)?;
-            if end > self.capacity {
+            if end > self.high.load(Ordering::Acquire) {
                 return None;
             }
             match self.cursor.compare_exchange_weak(
@@ -206,6 +209,18 @@ impl CodeCache {
                 Err(_) => continue,
             }
         }
+    }
+
+    /// Allocate `size` bytes from the other end, for code that seldom runs: it would only take up
+    /// room in the instruction cache between code that does. For a single writer.
+    pub fn alloc_high(&self, size: usize) -> Option<CodeAlloc> {
+        let start = self.high.load(Ordering::Acquire).checked_sub(size)?;
+        if start < self.cursor() {
+            return None;
+        }
+        self.high.store(start, Ordering::Release);
+        self.allocations.fetch_add(1, Ordering::Relaxed);
+        Some(CodeAlloc { offset: start, len: size, rw: unsafe { self.base_rw.add(start) }, rx: unsafe { self.base_rx.add(start) } })
     }
 
     /// Copy `bytes` into the cache at `offset` through the RW alias.
@@ -279,11 +294,12 @@ impl CodeCache {
         self.reset_to(0);
     }
 
-    /// Rewind the bump pointer to `offset` (e.g. keep a reserved prologue
+    /// Free everything from `alloc_high`, and rewind the bump pointer to `offset` (e.g. keep a reserved prologue
     /// area such as the trampoline stubs while freeing everything after it).
     pub fn reset_to(&self, offset: usize) {
         let offset = offset.min(self.capacity);
         self.cursor.store(offset, Ordering::Release);
+        self.high.store(self.capacity, Ordering::Release);
         self.allocations.store(0, Ordering::Relaxed);
         self.flush();
     }

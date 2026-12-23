@@ -136,6 +136,19 @@ pub fn clear_loader() {
     *g = None;
 }
 
+static ON_CODE_MAPPED: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+
+/// Have `f(start, end)` called for every guest segment, once addresses in it count as guest code.
+pub fn on_code_mapped(f: fn(u64, u64)) {
+    let _ = ON_CODE_MAPPED.set(f);
+}
+
+pub(crate) fn code_mapped(start: u64, end: u64) {
+    if let Some(f) = ON_CODE_MAPPED.get() {
+        f(start, end);
+    }
+}
+
 /// Install the translator executor used by subsequently created trampolines.
 pub fn set_executor<E: Executor + 'static>(executor: E) {
     set_executor_arc(Arc::new(executor));

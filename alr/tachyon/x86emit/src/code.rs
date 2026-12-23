@@ -160,6 +160,12 @@ impl Code {
         self.labels[l as usize] = Some(off);
     }
 
+    /// Whether some label is bound to the current offset: code here has other ways in.
+    pub fn bound_here(&self) -> bool {
+        let here = Some(self.buf.len() as u32);
+        self.labels.iter().any(|&l| l == here)
+    }
+
     /// Bind a label to an explicit code offset (e.g. after moving code).
     #[inline]
     pub fn bind_label_at(&mut self, l: Label, offset: usize) {
@@ -199,6 +205,22 @@ impl Code {
             }
         }
         n
+    }
+
+    /// As [`Code::link`], for code whose bytes from `split` on will lie `gap` bytes further away.
+    pub fn link_split(&mut self, split: usize, gap: i64) {
+        for f in core::mem::take(&mut self.fixups) {
+            let (at, kind) = (f.disp_offset as usize, f.kind);
+            let Some(to) = f.label.and_then(|l| self.labels[l as usize]) else { continue };
+            let to = to as usize;
+            if (at >= split) == (to >= split) {
+                self.write_rel(kind, at, to);
+                continue;
+            }
+            let rel = to as i64 - (at as i64 + 4) + if to >= split { gap } else { -gap };
+            assert!(kind == FixupKind::Rel32 && rel == rel as i32 as i64, "jump between the parts out of range");
+            self.buf[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
     }
 
     /// Alias for [`Code::link`].

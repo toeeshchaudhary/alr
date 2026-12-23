@@ -176,3 +176,25 @@ fn exclusive_pairs_are_atomic_under_contention() {
         }
     }
 }
+
+#[test]
+fn pairs_and_compare_and_swap_match_qemu() {
+    let seqs: &[&[&str]] = &[
+        &["stp x2, x3, [x9]", "ldxp x4, x5, [x9]", "stxp w6, x7, x8, [x9]", "ldp x10, x11, [x9]"],
+        &["stp x2, x3, [x9]", "ldaxp x4, x5, [x9]", "stlxp w6, x7, xzr, [x9]", "ldp x10, x11, [x9]", "stxp w12, x7, x8, [x9]"],
+        &["stp x2, x3, [x9]", "ldxp w4, w5, [x9]", "stxp w6, w7, w8, [x9]", "ldp x10, x11, [x9]"],
+        &["stp x2, x3, [x9]", "ldxp x4, x5, [x9]", "str x7, [x9, #8]", "stxp w6, x7, x8, [x9]", "ldp x10, x11, [x9]"],
+        &["str x2, [x9]", "mov x4, x2", "casal x4, x5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "casal x4, x5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "mov x4, x2", "cas w4, w5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "cas w4, w5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "ldclral x4, x5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "swpab w4, w5, [x9]", "swpalh w4, w6, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "ldaddb w4, w5, [x9]", "ldaddalh w4, w6, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "casalb w4, w5, [x9]", "mov x4, x2", "casb w4, w5, [x9]", "ldr x3, [x9]", "mov x4, x3", "cash w4, w5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "ldclr w4, w5, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "ldeor x4, x5, [x9]", "ldeor w4, w6, [x9]", "ldr x3, [x9]"],
+        &["str x2, [x9]", "ldset x4, xzr, [x9]", "ldset w5, w5, [x9]", "ldr x3, [x9]"],
+    ];
+    check(seqs, 40, 33);
+}

@@ -1559,6 +1559,7 @@ impl ElfLoader {
             let handle = (&*lib as *const ElfLibrary) as usize;
             for s in &lib.snap.segments {
                 self.ranges.add(s.start, s.end)?;
+                crate::code_mapped(s.start, s.end);
             }
             inner.libs.insert(handle, lib);
             inner.by_path.insert(key.clone(), handle);

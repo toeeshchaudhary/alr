@@ -110,6 +110,10 @@ fn host_errno_fn() -> Option<ErrnoFn> {
     }
 }
 
+pub(crate) fn prepare_thread() {
+    FALLBACK_ERRNO.with(|_| ());
+}
+
 thread_local! {
     static FALLBACK_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }

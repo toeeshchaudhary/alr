@@ -844,8 +844,10 @@ int main(int argc,char **argv){
     if(pthread_create(&acceptor,NULL,accept_lanes,(void*)(long)more))close(more);
     arena=malloc(CAP);
     if(!arena)fail();
-    unsigned submits=0;
+    int submits=0;
     int profile=getenv("ALR_VK_PROFILE")!=NULL;
+    const char *slow_ms=getenv("ALR_VK_SLOW"); // report calls that take this many milliseconds
+    uint64_t slow=slow_ms?strtoull(slow_ms,NULL,10)*1000000:0;
     coalesce=getenv("ALR_VK_COALESCE")!=NULL;
     int batch_releases=coalesce || getenv("ALR_VK_BATCH_RELEASES")!=NULL;
     batch_io=batch_releases || getenv("ALR_VK_BATCH_IO");
@@ -861,9 +863,11 @@ int main(int argc,char **argv){
         int waiting=profile && !strcmp(current,"vkWaitForFences");
         uint64_t cpu=waiting?thread_ns():0;
         uint64_t before=profile?now_ns():0;
+        uint64_t began=slow?now_ns():0;
         pthread_mutex_lock(&table);
         entries[header.command].run();
         pthread_mutex_unlock(&table);
+        if(slow && now_ns()-began>=slow)fprintf(stderr,"alr-vk: %s took %lu ms\n",current,(now_ns()-began)/1000000);
         if(dump_out)dump(current);
         if(profile) {
             calls[header.command]++;
@@ -890,8 +894,11 @@ int main(int argc,char **argv){
         }
         if(batch_releases)header.internal_submit|=CAP_RELEASE_BATCH;
         if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld\n",current,header.result);
-        if(!strcmp(current,"vkQueueSubmit")&&!header.result&&++submits%100==1)
-            fprintf(stderr,"alr-vk: %u queue submissions\n",submits);
+        // Once only: stderr may be a file, and a write to one can wait for the disk for seconds.
+        if(!submits&&!strcmp(current,"vkQueueSubmit")&&!header.result){
+            submits=1;
+            fprintf(stderr,"alr-vk: first queue submission\n");
+        }
         blocking[header.command]++;
         reply();
         if(map_fd>=0)send_map_fd();

@@ -1,0 +1,323 @@
+#version 450
+// Decodes ASTC LDR (or, with -DETC, ETC2 and EAC) blocks from one part of a buffer into another.
+// One invocation for each block. The same steps as astc.h and etc.h, which explain them.
+// Compiled into texture_decode.h; after a change here: sh texture_decode.sh
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) buffer Data { uint data[]; };
+#ifndef ETC
+layout(set=0,binding=1,std430) readonly buffer Tables { // bytes, see astc_tables()
+    uint trits[256],quints[128],color_at[21*64],weight_at[12*8];
+};
+#endif
+layout(push_constant) uniform Job {
+    uint from,to;        // in words: the first block, the first texel
+    uint row,slice;      // words per block row and per slice
+    uint columns,rows,slices;
+    uint bw,bh,kind;     // ASTC: 1 for sRGB. Otherwise the kind of etc.h
+} job;
+#define BAD 0xffff00ffu
+
+#ifdef ETC
+// Two words, the first bit of the block is bit 63.
+uint swap(uint v) { v=(v&0x00ff00ffu)<<8|(v>>8&0x00ff00ffu); return v<<16|v>>16; }
+int field(uvec2 b,int at,int n) { // b.x: bits 32 to 63
+    uint v=at>=32?b.x>>(at-32):at>0?b.y>>at|b.x<<(32-at):b.y;
+    return int(v&((1u<<n)-1u));
+}
+#define F(at,n) field(b,at,n)
+uint pack(ivec3 c,int add) { uvec3 v=uvec3(clamp(c+add,0,255)); return v.x|v.y<<8|v.z<<16|0xff000000u; }
+const ivec2 table[8]=ivec2[8](ivec2(2,8),ivec2(5,17),ivec2(9,29),ivec2(13,42),ivec2(18,60),ivec2(24,80),ivec2(33,106),ivec2(47,183));
+const int dist[8]=int[8](3,6,11,16,23,32,41,64);
+void rgb(uvec2 b,bool punch,out uint px[16]) {
+    bool differential=punch || F(33,1)!=0,holes=punch && F(33,1)==0;
+    ivec3 c0,c1;
+    int mode=0;
+    for (int k=0;k<3;k++) {
+        int at=59-8*k;
+        if (!differential) { c0[k]=17*F(at+1,4); c1[k]=17*F(at-3,4); continue; }
+        int one=F(at,5),two=one+(F(at-3,3)^4)-4;
+        if ((two<0 || two>31) && mode==0) mode=k+1;
+        c0[k]=one<<3|one>>2;
+        c1[k]=(two&31)<<3|(two&31)>>2;
+    }
+    if (mode==3) {
+        ivec3 o=ivec3(F(57,6),F(56,1)<<6|F(49,6),F(48,1)<<5|F(43,2)<<3|F(39,3));
+        ivec3 h=ivec3(F(34,5)<<1|F(32,1),F(25,7),F(19,6)),v=ivec3(F(13,6),F(6,7),F(0,6));
+        const ivec3 up=ivec3(2,1,2),down=ivec3(4,6,4);
+        o=o<<up|o>>down; h=h<<up|h>>down; v=v<<up|v>>down;
+        for (int i=0;i<16;i++) px[i]=pack(((i&3)*(h-o)+(i>>2)*(v-o)+4*o+2)>>2,0);
+        return;
+    }
+    uint paint[8];
+    if (mode!=0) {
+        ivec3 a,d;
+        int s;
+        if (mode==1) {
+            a=ivec3(F(59,2)<<2|F(56,2),F(52,4),F(48,4));
+            d=ivec3(F(44,4),F(40,4),F(36,4));
+            s=dist[F(34,2)<<1|F(32,1)];
+        } else {
+            a=ivec3(F(59,4),F(56,3)<<1|F(52,1),F(51,1)<<3|F(47,3));
+            d=ivec3(F(43,4),F(39,4),F(35,4));
+            s=dist[F(34,1)<<2|F(32,1)<<1|int((a.x<<8|a.y<<4|a.z)>=(d.x<<8|d.y<<4|d.z))];
+        }
+        a*=17; d*=17;
+        paint[0]=pack(a,mode==1?0:s);
+        paint[1]=pack(mode==1?d:a,mode==1?s:-s);
+        paint[2]=pack(d,mode==1?0:s);
+        paint[3]=pack(d,-s);
+        for (int i=0;i<4;i++) paint[4+i]=paint[i];
+    } else for (int i=0;i<2;i++) {
+        ivec2 t=table[i==0?F(37,3):F(34,3)];
+        ivec3 c=i==0?c0:c1;
+        paint[4*i]=pack(c,holes?0:t.x);
+        paint[4*i+1]=pack(c,t.y);
+        paint[4*i+2]=pack(c,-t.x);
+        paint[4*i+3]=pack(c,-t.y);
+    }
+    if (holes) paint[2]=paint[6]=0u;
+    bool flip=F(32,1)!=0;
+    for (int x=0;x<4;x++) for (int y=0;y<4;y++) {
+        int i=4*x+y;
+        px[4*y+x]=paint[4*(flip?y>>1:x>>1)+(F(i+16,1)<<1|F(i,1))];
+    }
+}
+// The magnitudes, a nibble each. The other half of a table: positive, one less.
+const uint eac[16]=uint[16](0xf963u,0xda73u,0xd852u,0xd642u,0xc863u,0xb973u,0xb874u,0xb853u,
+                            0xa862u,0xa852u,0xa842u,0xa752u,0xa743u,0xa321u,0x9864u,0x9753u);
+int modifier(uvec2 b,int x,int y) {
+    int i=F(45-3*(4*x+y),3),m=int(eac[F(48,4)]>>(4*(i&3))&15u);
+    return i<4?-m:m-1;
+}
+uint alpha(uvec2 b,int x,int y) { return uint(clamp(F(56,8)+modifier(b,x,y)*F(52,4),0,255))<<24; }
+uint channel(uvec2 b,bool is_signed,int x,int y) {
+    int base=F(56,8),mul=F(52,4);
+    int m=modifier(b,x,y)*(mul!=0?8*mul:1);
+    if (is_signed) {
+        base=base<128?base:base==128?-127:base-256;
+        int s=clamp(base*8+m,-1023,1023),a=abs(s);
+        a=a<<5|a>>5;
+        return uint(s<0?-a:a)&0xffffu;
+    }
+    int u=clamp(base*8+4+m,0,2047);
+    return uint(u<<5|u>>6);
+}
+void decode(uint at,uint to,uint pitch) {
+    bool wide=job.kind==3u || job.kind>=6u;
+    uvec2 b=uvec2(swap(data[at]),swap(data[at+1])),c=wide?uvec2(swap(data[at+2]),swap(data[at+3])):uvec2(0);
+    if (job.kind<=3u) {
+        uint px[16];
+        rgb(wide?c:b,job.kind==2u,px);
+        for (int i=0;i<16;i++) data[to+uint(i>>2)*pitch+uint(i&3)]=wide?px[i]&0xffffffu|alpha(b,i&3,i>>2):px[i];
+    } else if (job.kind<=5u) { // 16 bits for each texel
+        for (int y=0;y<4;y++) for (int x=0;x<4;x+=2)
+            data[to+uint(y)*pitch+uint(x>>1)]=channel(b,job.kind==5u,x,y)|channel(b,job.kind==5u,x+1,y)<<16;
+    } else for (int i=0;i<16;i++)
+        data[to+uint(i>>2)*pitch+uint(i&3)]=channel(b,job.kind==7u,i&3,i>>2)|channel(c,job.kind==7u,i&3,i>>2)<<16;
+}
+#else
+uvec4 b;
+uint get(uvec4 v,uint at,uint n) {
+    if (n==0u || at>=128u) return 0u;
+    uint i=at>>5,s=at&31u,r=v[i]>>s;
+    if (s+n>32u && i<3u) r|=v[i+1u]<<(32u-s);
+    return r&((1u<<n)-1u);
+}
+// Ranges: bits, and in bit 4 trits, in bit 5 quints.
+const uint quant[21]=uint[21](1,16,2,32,17,3,33,18,4,34,19,5,35,20,6,36,21,7,37,22,8);
+uint ise_bits(uint n,uint q) {
+    uint k=quant[q];
+    return n*(k&15u)+((k&16u)!=0u?(8u*n+4u)/5u:(k&32u)!=0u?(7u*n+2u)/3u:0u);
+}
+uint weights[80];
+int colors[18];
+uint color_value(uint q,uint v) { return color_at[q*64u+(v>>2)]>>(8u*(v&3u))&255u; }
+uint weight_value(uint q,uint v) { return weight_at[q*8u+(v>>2)]>>(8u*(v&3u))&255u; }
+void put(bool color,uint q,uint planes,uint i,uint v) {
+    if (color) colors[i]=int(color_value(q,v));
+    else weights[planes==1u?i:(i&1u)*40u+(i>>1)]=weight_value(q,v);
+}
+uint end;
+uint next(uvec4 v,inout uint at,uint n) {
+    uint r=at>=end?0u:get(v,at,min(end-at,n));
+    at+=n;
+    return r;
+}
+void ise(uvec4 v,uint at,uint n,uint q,bool color,uint planes) {
+    uint bits=quant[q]&15u;
+    end=at+ise_bits(n,q);
+    if ((quant[q]&48u)==0u) {
+        for (uint i=0u;i<n;i++) put(color,q,planes,i,next(v,at,bits));
+        return;
+    }
+    bool three=(quant[q]&16u)!=0u;
+    uint per=three?5u:3u,digit=three?2u:3u;
+    uint widths=three?0x12122u:0x223u; // from the lowest nibble: 2,2,1,2,1 and 3,2,2
+    for (uint i=0u;i<n;i+=per) {
+        uint T=0u,shift=0u,m[5];
+        for (uint j=0u;j<per;j++) {
+            uint w=widths>>(4u*j)&15u;
+            m[j]=next(v,at,bits);
+            T|=next(v,at,w)<<shift;
+            shift+=w;
+        }
+        T=three?trits[T]:quints[T];
+        for (uint j=0u;j<per && i+j<n;j++) put(color,q,planes,i+j,(T>>(digit*j)&((1u<<digit)-1u))<<bits|m[j]);
+    }
+}
+ivec4 contract(ivec4 c) { return ivec4((c.r+c.b)>>1,(c.g+c.b)>>1,c.b,c.a); }
+void transfer(inout int a,inout int c) {
+    c=c>>1|(a&0x80);
+    a=a>>1&0x3f;
+    if ((a&0x20)!=0) a-=0x40;
+}
+void endpoints(uint mode,uint at,out ivec4 lo,out ivec4 hi) {
+    int v[8];
+    for (uint i=0u;i<8u;i++) v[i]=i<(mode/4u+1u)*2u?colors[at+i]:0;
+    int a0=255,a1=255;
+    if (mode==0u) { lo=ivec4(v[0],v[0],v[0],255); hi=ivec4(v[1],v[1],v[1],255); }
+    else if (mode==1u) {
+        int l=v[0]>>2|(v[1]&0xc0),h=l+(v[1]&0x3f);
+        lo=ivec4(l,l,l,255); hi=ivec4(h,h,h,255);
+    } else if (mode==4u) { lo=ivec4(v[0],v[0],v[0],v[2]); hi=ivec4(v[1],v[1],v[1],v[3]); }
+    else if (mode==5u) {
+        transfer(v[1],v[0]); transfer(v[3],v[2]);
+        lo=ivec4(v[0],v[0],v[0],v[2]); hi=lo+ivec4(v[1],v[1],v[1],v[3]);
+    } else if (mode==6u || mode==10u) {
+        if (mode==10u) { a0=v[4]; a1=v[5]; }
+        lo=ivec4(v[0]*v[3]>>8,v[1]*v[3]>>8,v[2]*v[3]>>8,a0); hi=ivec4(v[0],v[1],v[2],a1);
+    } else if (mode==8u || mode==12u) {
+        if (mode==12u) { a0=v[6]; a1=v[7]; }
+        lo=ivec4(v[0],v[2],v[4],a0); hi=ivec4(v[1],v[3],v[5],a1);
+        if (v[1]+v[3]+v[5]<v[0]+v[2]+v[4]) { ivec4 t=contract(hi); hi=contract(lo); lo=t; }
+    } else if (mode==9u || mode==13u) {
+        if (mode==13u) { transfer(v[7],v[6]); a0=v[6]; a1=v[6]+v[7]; }
+        transfer(v[1],v[0]); transfer(v[3],v[2]); transfer(v[5],v[4]);
+        lo=ivec4(v[0],v[2],v[4],a0); hi=ivec4(v[0]+v[1],v[2]+v[3],v[4]+v[5],a1);
+        if (v[1]+v[3]+v[5]<0) { ivec4 t=contract(hi); hi=contract(lo); lo=t; }
+    } else lo=hi=ivec4(255,0,255,255); // HDR
+    lo=clamp(lo,0,255); hi=clamp(hi,0,255);
+}
+uint pack(uvec4 c) { return c.r|c.g<<8|c.b<<16|c.a<<24; }
+
+bool attempt(uint to,uint pitch) {
+    bool srgb=job.kind!=0u;
+    uint bw=job.bw,bh=job.bh,mode=b.x&0x7ffu;
+    if ((mode&0x1ffu)==0x1fcu) {
+        uint s0=get(b,12,13),s1=get(b,25,13),t0=get(b,38,13),t1=get(b,51,13);
+        if ((mode&0x200u)!=0u) return false;
+        if ((s0&s1&t0&t1)!=0x1fffu && (s0>=s1 || t0>=t1)) return false;
+        uvec4 c=uvec4(b.z&0xffffu,b.z>>16,b.w&0xffffu,b.w>>16);
+        uint px=pack(srgb?c>>8:(c*255u+32767u)/65535u);
+        for (uint y=0u;y<bh;y++) for (uint x=0u;x<bw;x++) data[to+y*pitch+x]=px;
+        return true;
+    }
+    uint R=mode>>4&1u,A=mode>>5&3u,H=mode>>9&1u,dual=mode>>10&1u,N,M;
+    if ((mode&3u)!=0u) {
+        uint B=mode>>7&3u,k=mode>>2&3u;
+        R|=(mode&3u)<<1;
+        if (k==0u) { N=B+4u; M=A+2u; }
+        else if (k==1u) { N=B+8u; M=A+2u; }
+        else if (k==2u) { N=A+2u; M=B+8u; }
+        else if ((mode&0x100u)!=0u) { N=(B&1u)+2u; M=A+2u; }
+        else { N=A+2u; M=(B&1u)+6u; }
+    } else {
+        R|=(mode>>2&3u)<<1;
+        if ((mode>>2&3u)==0u) return false;
+        uint k=mode>>7&3u;
+        if (k==0u) { N=12u; M=A+2u; }
+        else if (k==1u) { N=A+2u; M=12u; }
+        else if (k==2u) { N=A+6u; M=(mode>>9&3u)+6u; dual=H=0u; }
+        else if (A==0u) { N=6u; M=10u; }
+        else if (A==1u) { N=10u; M=6u; }
+        else return false;
+    }
+    uint planes=dual+1u,count=N*M*planes;
+    if (R<2u || count>64u || N>bw || M>bh) return false;
+    uint wq=R-2u+6u*H,wbits=ise_bits(count,wq);
+    if (wbits<24u || wbits>96u) return false;
+
+    uint parts=(b.x>>11&3u)+1u,cem[4],at,extra=0u;
+    if (parts==4u && dual!=0u) return false;
+    if (parts==1u) { cem[0]=b.x>>13&15u; at=17u; }
+    else {
+        uint t=get(b,23,6);
+        at=29u;
+        if ((t&3u)==0u) for (uint i=0u;i<parts;i++) cem[i]=t>>2;
+        else {
+            extra=3u*parts-4u;
+            t|=get(b,128u-wbits-extra,extra)<<6;
+            for (uint i=0u;i<parts;i++) cem[i]=((t>>(2u+i)&1u)+(t&3u)-1u)<<2|(t>>(2u+parts+2u*i)&3u);
+        }
+    }
+    uint values=0u;
+    for (uint i=0u;i<parts;i++) values+=(cem[i]/4u+1u)*2u;
+    if (values>18u) return false;
+    int room=128-int(at+wbits+extra+(dual!=0u?2u:0u)),cq=20;
+    while (cq>=4 && int(ise_bits(values,uint(cq)))>room) cq--;
+    if (cq<4) return false;
+    ise(b,at,values,uint(cq),true,1u);
+    ivec4 base[4],delta[4];
+    for (uint i=0u,v=0u;i<parts;i++) {
+        ivec4 lo,hi;
+        endpoints(cem[i],v,lo,hi);
+        v+=(cem[i]/4u+1u)*2u;
+        lo=srgb?lo<<8|0x80:lo*257;
+        hi=srgb?hi<<8|0x80:hi*257;
+        base[i]=lo*64+32;
+        delta[i]=hi-lo;
+    }
+    for (uint i=0u;i<80u;i++) weights[i]=0u;
+    ise(bitfieldReverse(b.wzyx),0u,count,wq,false,planes);
+    bvec4 other=equal(uvec4(dual!=0u?get(b,128u-wbits-extra-2u,2):4u),uvec4(0,1,2,3));
+
+    uint seed=get(b,13,10),p=seed+(parts-1u)*1024u;
+    p^=p>>15; p-=p<<17; p+=p<<7; p+=p<<4; p^=p>>5; p+=p<<16; p^=p>>7; p^=p>>3; p^=p<<6; p^=p>>17;
+    uvec4 sx=uvec4(p,p>>8,p>>16,p>>24)&15u,sy=uvec4(p>>4,p>>12,p>>20,p>>28)&15u,add=uvec4(p>>14,p>>10,p>>6,p>>2);
+    uint two=(seed&2u)!=0u?4u:5u,three=parts==3u?6u:5u;
+    sx=sx*sx>>((seed&1u)!=0u?two:three);
+    sy=sy*sy>>((seed&1u)!=0u?three:two);
+    uint scale=bw*bh<31u?2u:1u;
+
+    uint ds=(1024u+bw/2u)/(bw-1u),dt=(1024u+bh/2u)/(bh-1u);
+    for (uint y=0u;y<bh;y++) {
+        uint gt=(dt*y*(M-1u)+32u)>>6,jt=gt>>4,ft=gt&15u;
+        for (uint x=0u;x<bw;x++) {
+            uint gs=(ds*x*(N-1u)+32u)>>6,v=(gs>>4)+jt*N,fs=gs&15u;
+            uint w11=(fs*ft+8u)>>4,w10=ft-w11,w01=fs-w11,w00=16u-fs-ft+w11;
+            ivec4 w=ivec4((weights[v]*w00+weights[v+1u]*w01+weights[v+N]*w10+weights[v+N+1u]*w11+8u)>>4);
+            if (dual!=0u) {
+                v+=40u;
+                w=mix(w,ivec4((weights[v]*w00+weights[v+1u]*w01+weights[v+N]*w10+weights[v+N+1u]*w11+8u)>>4),other);
+            }
+            uint k=0u;
+            if (parts>1u) {
+                uvec4 s=(sx*x*scale+sy*y*scale+add)&63u;
+                if (parts<3u) s.z=0u;
+                if (parts<4u) s.w=0u;
+                k=s.x>=s.y && s.x>=s.z && s.x>=s.w?0u:s.y>=s.z && s.y>=s.w?1u:s.z>=s.w?2u:3u;
+            }
+            uvec4 c=uvec4(base[k]+delta[k]*w)>>6;
+            data[to+y*pitch+x]=pack(srgb?c>>8:(c*255u+32767u)/65535u);
+        }
+    }
+    return true;
+}
+void decode(uint at,uint to,uint pitch) {
+    b=uvec4(data[at],data[at+1u],data[at+2u],data[at+3u]);
+    if (attempt(to,pitch)) return;
+    for (uint y=0u;y<job.bh;y++) for (uint x=0u;x<job.bw;x++) data[to+y*pitch+x]=BAD;
+}
+#endif
+
+void main() {
+    uvec2 g=gl_GlobalInvocationID.xy;
+    if (g.x>=job.columns || g.y>=job.rows*job.slices) return;
+#ifdef ETC
+    uint size=job.kind==3u || job.kind>=6u?4u:2u,wide=job.kind==4u || job.kind==5u?2u:4u;
+#else
+    uint size=4u,wide=job.bw;
+#endif
+    uint pitch=job.columns*wide;
+    decode(job.from+g.y/job.rows*job.slice+g.y%job.rows*job.row+g.x*size,job.to+g.y*job.bh*pitch+g.x*wide,pitch);
+}

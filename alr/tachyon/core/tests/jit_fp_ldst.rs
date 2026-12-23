@@ -45,3 +45,43 @@ fn fp_loads_and_stores_match_qemu() {
         21,
     );
 }
+
+/// LD1-4/ST1-4 in every form: compared with qemu, and none may reach the interpreter.
+#[test]
+fn structure_loads_and_stores_match_qemu_and_are_native() {
+    let arr = ["8b", "16b", "4h", "8h", "2s", "4s", "1d", "2d"];
+    let list = |n: usize, a: &str| format!("{{ {} }}", (0..n).map(|i| format!("v{}.{a}", (30 + i) % 32)).collect::<Vec<_>>().join(", "));
+    // Something to load: 64 random bytes, twice.
+    let fill = ["st1 { v1.16b, v2.16b, v3.16b, v4.16b }, [x9]", "add x11, x9, #64", "st1 { v5.16b, v6.16b, v7.16b, v8.16b }, [x11]", "mov x12, #24"];
+    let mut seqs: Vec<Vec<String>> = Vec::new();
+    let mut add = |ops: Vec<String>| seqs.push(fill.iter().map(|s| s.to_string()).chain(ops).collect());
+    for a in arr {
+        let bytes = if matches!(a, "16b" | "8h" | "4s" | "2d") { 16 } else { 8 };
+        for n in 1..=4 {
+            let ops: &[&str] = if n == 1 { &["1"] } else if a == "1d" { &["1"] } else { &["1", "n"] };
+            for k in ops {
+                let k = if *k == "n" { n.to_string() } else { k.to_string() };
+                add(vec![format!("ld{k} {}, [x9]", list(n, a)), format!("ld{k} {}, [x9], #{}", list(n, a), n * bytes), format!("st{k} {}, [x9], x12", list(n, a))]);
+                add(vec![format!("st{k} {}, [x9], #{}", list(n, a), n * bytes), format!("ld{k} {}, [x9], x12", list(n, a))]);
+            }
+            let step = n * match &a[a.len() - 1..] { "b" => 1, "h" => 2, "s" => 4, _ => 8 };
+            add(vec![format!("ld{n}r {}, [x9], #{step}", list(n, a)), format!("ld{n}r {}, [x9], x12", list(n, a))]);
+        }
+    }
+    for (e, size) in [("b", 1), ("h", 2), ("s", 4), ("d", 8)] {
+        for i in [0, 16 / size - 1, 8 / size] {
+            for n in 1..=4 {
+                add(vec![format!("ld{n} {}[{i}], [x9], #{}", list(n, e), n * size), format!("st{n} {}[{i}], [x9], x12", list(n, e)), format!("st{n} {}[{i}], [x9]", list(n, e))]);
+            }
+        }
+    }
+    let refs: Vec<Vec<&str>> = seqs.iter().map(|s| s.iter().map(|l| l.as_str()).collect()).collect();
+    let refs: Vec<&[&str]> = refs.iter().map(|s| s.as_slice()).collect();
+    tachyon_core::jit::set_fallback_stats(true);
+    check(&refs, 3, 22);
+    tachyon_core::jit::set_fallback_stats(false);
+    // As words in the 0x0c/0x0d (0x4c/0x4d) opcode space.
+    let slow: Vec<String> = tachyon_core::jit::fallback_report(usize::MAX).iter().filter(|e| e.1 >> 25 & 0x1f == 6)
+        .map(|e| format!("{:08x}", e.1)).collect();
+    assert!(slow.is_empty(), "interpreted: {slow:?}");
+}

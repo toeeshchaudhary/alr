@@ -16,6 +16,7 @@ type Raw = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
 /// the NDK libraries themselves when the global scope does not have it.
 fn resolve(name: &'static str) -> usize {
     static FOUND: Mutex<Option<HashMap<&'static str, usize>>> = Mutex::new(None);
+    let _hold = tachyon_core::hold::Hold::new();
     let mut g = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     let found = g.get_or_insert_with(HashMap::new);
     if let Some(&p) = found.get(name) {

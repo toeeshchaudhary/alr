@@ -13,6 +13,7 @@ mod gpu_present;
 mod microg;
 mod packages;
 mod dns;
+mod fdroid;
 mod sys;
 mod controls;
 mod window;
@@ -582,8 +583,9 @@ fn desktop_entry(record: &AppRecord) -> String {
 
 fn cmd_install(paths: &[String], json: bool) -> Result<(), String> {
     if paths.is_empty() {
-        return Err("usage: alr install <apk> [split.apk ...] [--json]".into());
+        return Err("usage: alr install <name of an app on F-Droid | file.apk [split.apk ...]> [--json]".into());
     }
+    if !paths.iter().any(|p| fdroid::is_file(p)) { return fdroid::install(paths, json); }
     let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let record = install_set(&path_bufs, None)?;
     if json {
@@ -4226,7 +4228,11 @@ fn usage() -> &'static str {
      commands:\n\
        doctor [--json]                    host capability and backend diagnostics\n\
        inspect <apk>... [--json]          parse APKs, verify signature, resolve ABI\n\
-       install [--splits] <apk>... [--json]  verify and install a package\n\
+       search <words> [--json]            find apps on F-Droid\n\
+       show <app> [--json]                what F-Droid says about an app\n\
+       install <app>...                   download an app from F-Droid and install it\n\
+       install [--splits] <apk>... [--json]  verify and install a package file\n\
+       update [<package>]...              update installed apps from F-Droid\n\
        list [--json]                      list installed packages\n\
        run <package> [--size WxH] [--host-network] [--audio] [--no-window] [--seconds N] [--activity CLASS]
                                           start the app on Android 16's framework, in a window
@@ -4451,12 +4457,23 @@ fn main() {
     // In the framework an app starts without its runtime permissions and is refused what needs them,
     // as on a phone. The other engines have nobody to refuse it later.
     let enforce_perms = enforce_perms.unwrap_or(engine != "framework");
+    if matches!(command, "search" | "show" | "list" | "config" | "permissions" | "logs") {
+        // `alr search notes | head` ends quietly, as other commands do.
+        // SAFETY: before any other thread is started.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+    }
     let result = match command {
         "config" => config::command(&positional),
         "doctor" => cmd_doctor(json),
         "inspect" => cmd_inspect(&positional, json),
         "install" => cmd_install(&positional, json),
         "list" => cmd_list(json),
+        "search" => fdroid::search(&positional, json),
+        "show" => match positional.first() {
+            Some(p) => fdroid::show(p, json),
+            None => Err("usage: alr show <app> [--json]".into()),
+        },
+        "update" => fdroid::update(&positional),
         "run" | "__worker" => match positional.first() {
             Some(p) if command == "run" && engine == "framework" =>
                 run_installed_framework(p, &framework_options, json, enforce_perms).and_then(|_| match packages::next_app() {

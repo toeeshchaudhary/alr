@@ -41,7 +41,11 @@ fn prog(src: &[&str]) -> Vec<u32> {
         })
         .collect();
     let refs: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
-    common::assemble(&refs)
+    let code = common::assemble(&refs);
+    // As a loader does: this memory may have held an earlier test's code, and translations outlive
+    // their thread.
+    tachyon_core::jit::invalidate_code_range(code.as_ptr() as u64, 4 * code.len() as u64);
+    code
 }
 
 /// A guest stack (host heap, identity-mapped) with a 16-aligned top.
@@ -331,12 +335,10 @@ fn exit_group_ends_the_process_and_other_threads() {
         "mov x8, #220",
         "svc #0",
         "cbz x0, @child",
-        "movz x9, #200",
-        "p_loop:",
-        "mov x3, #1",
-        "ldadd x3, x4, [x19]",
-        "subs x9, x9, #1",
-        "b.ne @p_loop",
+        "p_loop:", // until the child is well into its loop
+        "ldr x4, [x19]",
+        "cmp x4, #1000",
+        "b.lo @p_loop",
         "mov x0, #42",
         "mov x8, #94", // exit_group(42)
         "svc #0",
@@ -346,6 +348,8 @@ fn exit_group_ends_the_process_and_other_threads() {
         "child_loop:",
         "mov x3, #1",
         "ldadd x3, x4, [x19]",
+        "mov x8, #124", // sched_yield: a loop without system calls never leaves translated code
+        "svc #0",
         "b @child_loop",
     ]);
     let state = vec![0u64; 8].into_boxed_slice();

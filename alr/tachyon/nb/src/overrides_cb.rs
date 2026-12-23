@@ -27,6 +27,7 @@ pub(crate) fn thunk_for(guest: u64, what: &'static str) -> u64 {
     }
     static CACHE: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let _hold = tachyon_core::hold::Hold::new();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&p) = guard.get(&guest) {
         return p;
@@ -116,6 +117,7 @@ extern "C" {
 pub(crate) fn host_sym(name: &'static str) -> usize {
     static SYMS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
     let map = SYMS.get_or_init(|| Mutex::new(HashMap::new()));
+    let _hold = tachyon_core::hold::Hold::new();
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&p) = g.get(name) {
         return p;
@@ -390,6 +392,10 @@ extern "C" fn cb_register_atfork(
 // in Bionic's TLS block.  We cannot touch the guest's TPIDR_EL0 from host
 // code, so keep an equivalent stack in host TLS.  Normal push/pop pairs work;
 // cancellation/unwind through guest pthread_exit is not wired to this stack.
+pub(crate) fn prepare_thread() {
+    CLEANUP_STACK.with(|_| ());
+}
+
 std::thread_local! {
     static CLEANUP_STACK: std::cell::RefCell<Vec<(u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -490,6 +496,9 @@ extern "C" fn deliver_signal(sig: c_int, info: *mut c_void, uc: *const u64) {
     if handler <= SIG_IGN {
         return; // reset by another thread while this signal was on its way
     }
+    if unsafe { tachyon_core::hold::postpone(sig, info as *const u64) } {
+        return;
+    }
     let errno_at = errno_ptr();
     let errno = if errno_at.is_null() { 0 } else { unsafe { *errno_at } };
     // x86-64 ucontext: uc_sigmask follows flags, link, stack, 23 gregs, fpregs, 8 reserved words.
@@ -522,6 +531,7 @@ fn set_action(sig: c_int, act: Option<BionicSigaction>) -> Option<BionicSigactio
         return None;
     }
     errno_ptr(); // resolve it now: the lookup allocates, and deliver_signal needs it
+    let hold = tachyon_core::hold::Hold::new();
     let mut g = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let old = g[sig as usize];
     if let Some(a) = act {
@@ -533,7 +543,11 @@ fn set_action(sig: c_int, act: Option<BionicSigaction>) -> Option<BionicSigactio
                 host_sigaction(deliver_signal as *const () as usize as u64, a.sa_mask, a.sa_flags | SA_SIGINFO)
             };
             if unsafe { sigaction(sig, &host, std::ptr::null_mut()) } != 0 {
+                let why = unsafe { *errno_ptr() };
                 HANDLERS[sig as usize].store(prev, Ordering::Release);
+                drop(g);
+                drop(hold); // which puts back the errno from before
+                set_errno(why);
                 return None;
             }
         }

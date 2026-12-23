@@ -114,7 +114,9 @@ impl Zip {
             0 => raw.to_vec(),
             8 => {
                 let mut out = Vec::with_capacity(e.uncomp_size as usize);
+                // No further than announced: what is read may not be verified yet.
                 DeflateDecoder::new(raw)
+                    .take(e.uncomp_size as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|err| format!("zip: inflate failed for {name}: {err}"))?;
                 out

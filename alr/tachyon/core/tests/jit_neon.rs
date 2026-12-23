@@ -70,6 +70,51 @@ fn lines() -> Vec<String> {
         if a != "2d" { for op in ["scvtf", "ucvtf", "fcvtzs", "fcvtzu"] { add(format!("{op} v3.{a}, v4.{a}")); } }
     }
     for op in ["fmadd", "fmsub", "fnmadd", "fnmsub"] { for r in ["s", "d"] { add(format!("{op} {r}3, {r}4, {r}5, {r}6")); } }
+    for a in ["8b", "16b", "4h", "8h", "2s", "4s"] {
+        let (b, h) = (a.ends_with('b'), a.ends_with('h'));
+        let (w, t, bits) = (wide(a), two(a), if b { 8 } else if h { 16 } else { 32 });
+        for sh in [1, 2, bits / 2, bits - 1, bits] {
+            for op in ["sshr", "ushr", "ssra", "usra", "srshr", "urshr", "srsra", "ursra"] { add(format!("{op} v3.{a}, v4.{a}, #{sh}")); }
+        }
+        for sh in [0, 1, 5, 7] { add(format!("shl v3.{a}, v4.{a}, #{sh}")); }
+        if b || h { for op in ["sqxtn", "uqxtn", "sqxtun"] { add(format!("{op}{t} v3.{a}, v4.{w}")); } }
+        let pairs = match a { "8b" => "4h", "16b" => "8h", "4h" => "2s", "8h" => "4s", "2s" => "1d", _ => "2d" };
+        for op in ["uaddlp", "uadalp", "saddlp", "sadalp"] { add(format!("{op} v3.{pairs}, v4.{a}")); }
+        if h {
+            for op in ["sqdmulh", "sqrdmulh"] {
+                add(format!("{op} v3.{a}, v4.{a}, v5.{a}"));
+                for i in [0, 3, 4, 7] { add(format!("{op} v3.{a}, v4.{a}, v5.h[{i}]")); }
+            }
+        }
+    }
+    for a in ["2s", "4s", "2d"] { for op in ["ushl", "sshl"] { add(format!("{op} v3.{a}, v4.{a}, v5.{a}")); } }
+    for op in ["cmhi", "cmhs"] { add(format!("{op} v3.2d, v4.2d, v5.2d")); }
+    for op in ["fmax", "fmin", "fmaxnm", "fminnm"] { for r in ["s", "d"] { add(format!("{op} {r}3, {r}4, {r}5")); } }
+    for r in ["s", "d"] { for x in ["w", "x"] { for op in ["ucvtf", "scvtf"] { add(format!("{op} {r}3, {x}4")); } } }
+    for a in ["8b", "16b", "4h", "8h", "2s", "4s"] { for op in ["smaxp", "sminp", "umaxp", "uminp", "addp"] { add(format!("{op} v3.{a}, v4.{a}, v5.{a}")); } }
+    for a in ["2s", "4s", "2d"] {
+        for op in ["faddp", "fmaxp", "fminp", "fmaxnmp", "fminnmp", "fabd", "fdiv", "facge", "facgt"] { add(format!("{op} v3.{a}, v4.{a}, v5.{a}")); }
+        for op in ["fabs", "fneg", "frintn", "frintm", "frintp", "frintz"] { add(format!("{op} v3.{a}, v4.{a}")); }
+    }
+    for r in ["s", "d"] {
+        for op in ["frintn", "frintm", "frintp", "frintz", "scvtf", "ucvtf"] { add(format!("{op} {r}3, {r}4")); }
+        for op in ["fnmul", "fabd"] { add(format!("{op} {r}3, {r}4, {r}5")); }
+        for op in ["fmul", "fmla", "fmls"] { for i in 0..2 { add(format!("{op} {r}3, {r}4, v5.{r}[{i}]")); } }
+        for x in ["w", "x"] { for op in ["fcvtzs", "fcvtzu", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu"] { add(format!("{op} {x}3, {r}4")); } }
+        for c in ["eq", "gt", "mi", "ls", "vs"] { add(format!("fccmp {r}3, {r}4, #5, {c}")); add(format!("fccmpe {r}3, {r}4, #10, {c}")); }
+    }
+    for x in ["w", "x"] {
+        for op in ["adc", "adcs", "sbc", "sbcs"] { add(format!("{op} {x}3, {x}4, {x}5")); add(format!("{op} {x}3, {x}3, {x}zr")); }
+        add(format!("rev16 {x}3, {x}4"));
+    }
+    for a in ["8b", "16b"] { for n in 1..=4 { for op in ["tbl", "tbx"] {
+        let regs = (0..n).map(|i| format!("v{}.16b", 4 + i)).collect::<Vec<_>>().join(", ");
+        for idx in ["v9", "v3"] { add(format!("{op} v3.{a}, {{ {regs} }}, {idx}.{a}")); }
+    } } }
+    for op in ["aese", "aesd", "aesmc", "aesimc"] { add(format!("{op} v3.16b, v4.16b")); }
+    for sh in [1, 33, 64] { for op in ["ushr", "sshr", "usra", "ssra"] { add(format!("{op} d3, d4, #{sh}")); } }
+    for op in ["shl d3, d4, #7", "orr v3.4s, #255", "bic v3.8h, #3, lsl #8", "orr v3.2s, #1, lsl #8", "bic v3.4h, #255",
+               "mrs x3, NZCV", "msr NZCV, x4"] { add(op.into()); }
     // Destination overlapping sources.
     for s in ["mla v3.8h, v3.8h, v3.8h", "uabd v3.16b, v4.16b, v3.16b", "trn1 v3.8h, v4.8h, v3.8h", "ushll2 v3.8h, v3.16b, #1",
               "sqrshrun2 v3.16b, v3.8h, #7", "fmla v3.4s, v3.4s, v3.4s", "ext v3.16b, v3.16b, v3.16b, #4", "bit v3.16b, v4.16b, v3.16b"] { add(s.into()); }
@@ -95,7 +140,7 @@ fn native_neon_matches_qemu() {
     let shard = std::env::var("TACHYON_SHARD").unwrap_or_else(|_| "0/1".into());
     let (i, n) = shard.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
     for (l, w) in all.iter().zip(&words).skip(i).step_by(n) {
-        if l.starts_with("mrs") { continue } // qemu's thread pointer is its own
+        if l.starts_with("mrs x3, TPIDR") { continue } // qemu's thread pointer is its own
         for c in 0..12 {
             let mut st = random_state(&mut rng);
             if c % 3 != 0 {
@@ -131,11 +176,14 @@ fn neon_is_compiled_not_interpreted() {
     let words = assemble(&all.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     let mut st = random_state(&mut Rng::new(5));
     st.fpcr = 0;
+    st.x[4] = 12345;
     for (i, v) in st.v.iter_mut().enumerate() { *v = 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000 + ((i as u128) << 70); }
     tachyon_core::jit::set_fallback_stats(true);
     for w in &words { JitBackend.run(&st, &[*w]); }
     tachyon_core::jit::set_fallback_stats(false);
     let seen: Vec<u32> = tachyon_core::jit::fallback_report(usize::MAX).iter().map(|e| e.1).collect();
-    let slow: Vec<&String> = all.iter().zip(&words).filter(|(_, w)| seen.contains(w)).map(|(l, _)| l).collect();
+    // Left to the interpreter: 64-bit arithmetic shifts, which SSE does not have.
+    let rare = |l: &str| ["saddlp v3.1d", "sadalp v3.1d", "saddlp v3.2d", "sadalp v3.2d", "sshl v3.2d"].iter().any(|p| l.starts_with(p));
+    let slow: Vec<&String> = all.iter().zip(&words).filter(|(l, w)| seen.contains(w) && !rare(l)).map(|(l, _)| l).collect();
     assert!(slow.is_empty(), "interpreted: {slow:?}");
 }

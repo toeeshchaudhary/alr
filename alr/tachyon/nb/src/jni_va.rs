@@ -224,6 +224,7 @@ pub unsafe fn va_to_jvalues(sig: &str, va: *const VaList) -> Vec<u64> {
 }
 
 fn sig_of(mid: u64) -> Option<String> {
+    let _hold = tachyon_core::hold::Hold::new();
     SIGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&mid).cloned()
 }
 
@@ -244,6 +245,7 @@ fn hook(cpu: &mut Cpu) -> bool {
                 let sig = unsafe { CStr::from_ptr(cpu.x[3] as *const std::ffi::c_char) }
                     .to_string_lossy()
                     .into_owned();
+                let _hold = tachyon_core::hold::Hold::new();
                 SIGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(rax, sig);
             }
             cpu.x[0] = rax;

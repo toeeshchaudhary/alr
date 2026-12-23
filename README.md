@@ -20,7 +20,7 @@ Google services) is connected to the Linux desktop.
 |---|---|
 | **F-Droid** | The official client. Browse, search, download, install and open apps from it |
 | **YouTube** | Home, search, video with sound, rotation, full screen. Google ends playback after about 40 s, see [Limits](#limits) |
-| **Zenless Zone Zero** | ARM64-only Unity game: login, open world, about 24 fps at 1080p on a GTX 1060 |
+| **Zenless Zone Zero** | ARM64-only Unity game: login, open world, 30 fps (its own cap) at 1080p on a GTX 1060 |
 | **Torch Client** | ARM64-only native Vulkan game |
 | **Apps from F-Droid** | These start and work at a first look: Aegis, AntennaPod, Aurora Store, Breezy Weather, DAVx⁵, KeePassDX, KOReader, Markor, Organic Maps, Termux, Tusky, VLC |
 | **Games from F-Droid** | The same: Luanti, Mindustry, Shattered Pixel Dungeon, Unciv |
@@ -46,11 +46,14 @@ export PATH="$PWD/alr/target/release:$PATH"
 ## Use
 
 ```sh
-alr install app.apk                                # checks the signature, adds a menu entry
+alr search markdown notes                          # looks on F-Droid
+alr install markor                                 # downloads from F-Droid, adds a menu entry
+alr install app.apk                                # a file of your own
 alr install --splits base.apk config.arm64_v8a.apk # an app that comes in parts
-alr run org.example.app
+alr run net.gsantner.markor
+alr update                                         # everything that came from F-Droid
 alr list
-alr uninstall org.example.app                      # keeps its data; --purge removes that too
+alr uninstall net.gsantner.markor                  # keeps its data; --purge removes that too
 ```
 
 `alr run` picks what the app needs: the GPU, sound, the network if the app declares it, and Tachyon
@@ -58,9 +61,23 @@ if it only ships ARM64 code. One app runs at a time.
 
 ### Apps from F-Droid
 
+[F-Droid](https://f-droid.org) has about 5,000 free apps. Use it from the terminal, or through its own app.
+
+| | |
+|---|---|
+| `alr search <words>` | Apps that run here. `[installed]` marks those you have |
+| `alr show <app>` | Version, size, licence, description, and what F-Droid warns about |
+| `alr install <app>...` | By name (`markor`) or package (`net.gsantner.markor`) |
+| `alr update [<package>...]` | Installs newer versions. Data is kept |
+
+ALR takes the version made for your processor and leaves test versions out. The list of apps must be signed with
+F-Droid's key, and each APK must match it, before the usual check of the app's own signature. The list is fetched
+again after a day (25 MB) and kept in `~/.cache/alr/fdroid`.
+
+For the app instead:
+
 ```sh
-curl -LO https://f-droid.org/F-Droid.apk
-alr install F-Droid.apk
+alr install org.fdroid.fdroid
 alr run org.fdroid.fdroid
 ```
 
@@ -142,7 +159,7 @@ alr config microg=/path/to/com.google.android.gms.apk microg_sha256=$(sha256sum 
 
 | Part | |
 |---|---|
-| `alr/manager` | The `alr` command: registry, sandbox, settings, window, controls, sound, package desk |
+| `alr/manager` | The `alr` command: registry, sandbox, settings, window, controls, sound, F-Droid, package desk |
 | `alr/apk` | APK reader: ZIP, binary XML, resources, DEX, ELF, signatures |
 | `alr/platform` | Android's side: a system server made of small stand-ins, and native helpers |
 | `alr/tachyon` | ARM64 to x86-64 translator, loaded by ART as a native bridge |
