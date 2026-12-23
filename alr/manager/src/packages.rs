@@ -346,7 +346,7 @@ impl State {
             }
             ["install", session] => { self.may_install()?; self.install(session) }
             ["uninstall", package] => {
-                if !self.has("REQUEST_DELETE_PACKAGES") && !self.has("REQUEST_INSTALL_PACKAGES") {
+                if !["REQUEST_DELETE_PACKAGES", "DELETE_PACKAGES", "REQUEST_INSTALL_PACKAGES"].iter().any(|p| self.has(p)) {
                     return Err("the app does not declare REQUEST_DELETE_PACKAGES".into());
                 }
                 if package == self.app.package { return Err("an app cannot remove itself while it runs".into()); }
@@ -363,12 +363,19 @@ impl State {
                 let _ = File::create_new(&self.close);
                 Ok(Some(rec.package))
             }
+            // The Play Store wants its user to sign in: microG's screen for that, then the store again.
+            ["signin"] if self.app.package == crate::microg::STORE => {
+                *NEXT.lock().unwrap() = Some(crate::microg::PACKAGE.into());
+                let _ = File::create_new(&self.close);
+                Ok(Some(crate::microg::PACKAGE.into()))
+            }
             _ => Err("unknown request".into()),
         }
     }
 
     fn may_install(&self) -> Result<(), String> {
-        if self.has("REQUEST_INSTALL_PACKAGES") { Ok(()) } else { Err("the app does not declare REQUEST_INSTALL_PACKAGES".into()) }
+        // The second is what stores that come with a phone declare. Either way the user is asked.
+        if self.has("REQUEST_INSTALL_PACKAGES") || self.has("INSTALL_PACKAGES") { Ok(()) } else { Err("the app does not declare REQUEST_INSTALL_PACKAGES".into()) }
     }
 
     fn ask(&self, title: String, mut lines: Vec<String>, yes: &'static str) -> Result<bool, String> {

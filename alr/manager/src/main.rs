@@ -12,6 +12,7 @@ mod gpu_bridge;
 mod gpu_present;
 mod handoff;
 mod microg;
+mod play;
 mod packages;
 mod dns;
 mod fdroid;
@@ -1192,6 +1193,7 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
         fs::create_dir_all(data.join(name)).map_err(|e| format!("prepare app storage: {e}"))?;
     }
     std::env::set_var("ALR_REGISTRY_DATA", fs::canonicalize(data).map_err(|e| e.to_string())?);
+    microg::attach_accounts(&root, &rec)?;
     let internet = rec.permissions.iter().any(|p| p == "android.permission.INTERNET");
     if options.iter().any(|v| v == "--host-network") && !internet {
         return Err(format!("{package} does not declare android.permission.INTERNET"));
@@ -1205,6 +1207,10 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
         std::env::set_var("ALR_HOST_VULKAN", "0");
     }
     if translator_ready(&sysroot) { std::env::set_var("ALR_TRANSLATOR", "1"); }
+    let logs = app_dir(&root, package).join("logs");
+    fs::create_dir_all(&logs).map_err(|e| format!("create {}: {e}", logs.display()))?;
+    std::env::set_var("ALR_REGISTRY_LOG", logs.join("latest.log"));
+    let _pid = PidFile::create(&app_dir(&root, package), std::process::id())?;
     std::env::set_var("ALR_GRANTED", rec.granted_permissions.join(","));
     if let Some(i) = &rec.installer { std::env::set_var("ALR_INSTALLER_PACKAGE", i); }
     cmd_framework_activity(&sysroot, &args, json, Some(&rec))
@@ -2568,6 +2574,13 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             sys::mount_app_storage(&sysroot, Path::new(&data), &package)?;
             std::env::remove_var("ALR_REGISTRY_DATA");
             std::env::set_var("ALR_PRIVATE_DATA", "/data/alr-private");
+            if package == microg::PACKAGE {
+                std::env::set_var("ALR_ACCOUNTS", "/data/alr-private");
+            } else if let Some(accounts) = std::env::var_os("ALR_ACCOUNT_DATA") {
+                sys::bind_into(&sysroot, Path::new(&accounts), "data/alr-google")?;
+                std::env::set_var("ALR_ACCOUNTS", microg::ACCOUNT_DATA);
+            }
+            std::env::remove_var("ALR_ACCOUNT_DATA");
         }
     }
     if std::env::var("ALR_FRAMEWORK_BINDER").map(|v| v == "1").unwrap_or(false) {
@@ -3794,6 +3807,21 @@ fn cmd_framework_probe(sysroot: &Path, json: bool) -> Result<(), String> {
     framework_probe_locked(sysroot, json, false, false)
 }
 
+/// One message for Android's logd as text: time, priority, tag, message. The packet is the buffer's number, the
+/// thread and the time (11 bytes), then the priority and two strings.
+fn log_line(packet: &[u8]) -> String {
+    let text = |b: &[u8]| b.iter().map(|&b| if (32..127).contains(&b) { b as char } else { ' ' }).collect::<String>().trim().to_string();
+    let (Some(head), Some(&priority)) = (packet.get(..11), packet.get(11)) else { return text(packet) };
+    if head[0] == 2 || !(2..=8).contains(&priority) { return text(packet); } // binary events
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let seconds = word(3) as libc::time_t;
+    // SAFETY: both point to values that live here; an all-zero tm is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&seconds, &mut tm) };
+    format!("{:02}:{:02}:{:02}.{:03} {} {}", tm.tm_hour, tm.tm_min, tm.tm_sec, word(7) / 1_000_000,
+        b"VDIWEFS"[usize::from(priority) - 2] as char, text(&packet[12..]))
+}
+
 fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio: bool) -> Result<(), String> {
     if !sysroot.join("dev/__properties__/property_info").is_file()
         || !sysroot.join("data/classpath.env").is_file()
@@ -3849,19 +3877,17 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
     let stop_rx = stop.clone();
     // Written as lines arrive, so a run can be followed; rewritten whole at the end.
     let mut live_log = fs::File::create(sysroot.join("data/fw-logs.txt")).ok();
+    let mut app_log = std::env::var_os("ALR_REGISTRY_LOG").and_then(|p| fs::File::create(p).ok());
+    std::env::remove_var("ALR_REGISTRY_LOG");
     let reader = std::thread::spawn(move || -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut buf = [0u8; 8192];
         while !stop_rx.load(std::sync::atomic::Ordering::Relaxed) {
             match sock.recv(&mut buf) {
                 Ok(n) => {
-                    let txt: String = buf[..n]
-                        .iter()
-                        .map(|&b| if (32..127).contains(&b) { b as char } else { ' ' })
-                        .collect();
-                    let txt = txt.trim().to_string();
+                    let txt = log_line(&buf[..n]);
                     if !txt.is_empty() {
-                        if let Some(f) = live_log.as_mut() {
+                        for f in live_log.iter_mut().chain(app_log.as_mut()) {
                             let _ = f.write_all(format!("{txt}\n").as_bytes());
                         }
                         lines.push(txt);
@@ -4255,6 +4281,7 @@ fn usage() -> &'static str {
            [--engine framework|art|interpreter] [--sysroot DIR] [--enforce-permissions] [--isolate] [--json]
                                           interpreter is the default until `alr framework setup` has run;
                                           --isolate (interpreter) uses namespaces and seccomp
+       play [signin|signout]             Google's Play Store, with your Google account; see README.md
        config [<package>] [NAME=VALUE]...   show or change settings, for every app or for one
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
@@ -4422,7 +4449,7 @@ fn main() {
                 i += 1;
                 engine = args.get(i).cloned().unwrap_or_default();
             }
-            "--activity" | "--sysroot" if command == "run" => {
+            "--activity" | "--sysroot" if matches!(command, "run" | "play") => {
                 if i + 1 >= args.len() || args[i + 1].starts_with("--") {
                     eprintln!("alr: {} requires a value", args[i]);
                     std::process::exit(1);
@@ -4430,8 +4457,8 @@ fn main() {
                 framework_options.extend_from_slice(&args[i..=i + 1]);
                 i += 1;
             }
-            "--no-window" | "--host-network" | "--audio" if command == "run" => framework_options.push(args[i].clone()),
-            "--size" if command == "run" => {
+            "--no-window" | "--host-network" | "--audio" if matches!(command, "run" | "play") => framework_options.push(args[i].clone()),
+            "--size" if matches!(command, "run" | "play") => {
                 i += 1;
                 framework_options.extend(["--size".into(), args.get(i).cloned().unwrap_or_default()]);
             }
@@ -4478,7 +4505,10 @@ fn main() {
         // SAFETY: before any other thread is started.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
     }
+    let fresh = |c: &mut std::process::Command| std::env::vars_os().filter(|(k, _)|
+        k.to_string_lossy().starts_with("ALR_") && !launch_env.contains(k)).for_each(|(k, _)| { c.env_remove(k); });
     let result = match command {
+        "play" => play::command(&positional, &framework_options, fresh),
         "config" => config::command(&positional),
         "doctor" => cmd_doctor(json),
         "inspect" => cmd_inspect(&positional, json),
@@ -4496,11 +4526,10 @@ fn main() {
                     // An app opened another one: this window has closed, that one starts.
                     Some(next) => {
                         use std::os::unix::process::CommandExt;
-                        let env = |c: &mut std::process::Command| std::env::vars_os().filter(|(k, _)|
-                            k.to_string_lossy().starts_with("ALR_") && !launch_env.contains(k)).for_each(|(k, _)| { c.env_remove(k); });
                         let mut c = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-                        env(&mut c);
-                        Err(format!("start {next}: {}", c.args(["run", &next, "--engine", "framework"]).exec()))
+                        fresh(&mut c);
+                        if next == microg::PACKAGE { c.args(["play", "signin"]); } else { c.args(["run", &next, "--engine", "framework"]); }
+                        Err(format!("start {next}: {}", c.exec()))
                     }
                     None => Ok(()),
                 }),
@@ -4565,4 +4594,19 @@ fn qemu_cpu_defaults_to_a76_and_respects_overrides() {
     assert_eq!(qemu_args_with_cpu("-tb-size 512M", None), vec!["-cpu", "cortex-a76", "-tb-size", "512M"]);
     assert_eq!(qemu_args_with_cpu("-cpu cortex-a72", Some("max")), vec!["-cpu", "cortex-a72"]);
     assert_eq!(qemu_args_with_cpu("", Some("  ")), vec!["-cpu", "cortex-a76"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_packets_become_lines() {
+        let packet = |id: u8, priority: u8| [&[id, 1, 0, 0, 0, 0, 0, 0, 0x65, 0xcd, 0x1d][..], &[priority], b"Tag\0two\nwords\0"].concat();
+        let line = log_line(&packet(0, 5));
+        assert!(line.ends_with(".500 W Tag two words"), "{line}");
+        assert!(!log_line(&packet(2, 5)).contains(" W Tag"));
+        assert_eq!(log_line(b"\0x\0"), "x");
+        assert_eq!(log_line(b""), "");
+    }
 }

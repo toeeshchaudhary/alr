@@ -264,6 +264,12 @@ public class MiniRuntime {
     /** Manifest providers of every hosted package, keyed "package/class" (served to PackageManager.getProviderInfo). */
     private static final java.util.Map<String, ProviderInfo> hostedProviders =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** The app's providers that belong in its other processes. */
+    private static final java.util.List<ProviderInfo> sideProviders = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** The manifest's application entry: name and icon. */
+    private static volatile ApplicationInfo hostedLook;
+    /** The process the manifest names for the app as a whole. */
+    static volatile String hostedProcess;
     /** Manifest services / receivers of the hosted app by class name (PackageManager.getServiceInfo / getReceiverInfo).
      *  Firebase's ComponentDiscovery, WorkManager, FCM and friends read their own components' meta-data. */
     static final java.util.Map<String, android.content.pm.ServiceInfo> hostedServices =
@@ -275,7 +281,7 @@ public class MiniRuntime {
      *  reports for it (one kernel uid for the whole sandbox) in any other process. */
     static int hostedUid() {
         int me = android.os.Process.myUid();
-        return me == GMS_UID || Binder.getCallingPid() != android.os.Process.myPid() ? KERNEL_UID : me;
+        return me == GMS_UID || !ServiceBinding.appCaller() ? KERNEL_UID : me;
     }
 
     static ApplicationInfo makeAppInfo(String pkg, String apk) {
@@ -321,6 +327,15 @@ public class MiniRuntime {
             if (metadata != null) appInfo.metaData = new Bundle(metadata);
             appInfo.flags |= hostedManifestFlags;
             if (hostedNetworkConfig != 0) setField(appInfo, "networkSecurityConfigRes", hostedNetworkConfig);
+            ApplicationInfo look = hostedLook;
+            if (look != null) {
+                appInfo.labelRes = look.labelRes;
+                appInfo.nonLocalizedLabel = look.nonLocalizedLabel;
+                appInfo.icon = look.icon;
+                appInfo.logo = look.logo;
+                appInfo.banner = look.banner;
+                appInfo.descriptionRes = look.descriptionRes;
+            }
             applySplits(appInfo);
             appInfo.className = System.getenv("ALR_APPLICATION_CLASS");
             appInfo.appComponentFactory = System.getenv("ALR_COMPONENT_FACTORY");
@@ -432,6 +447,13 @@ public class MiniRuntime {
             if (h != null || android.os.SystemClock.elapsedRealtime() >= deadline) return h;
             try { Thread.sleep(100); } catch (InterruptedException e) { return null; }
         }
+    }
+
+    /** The app's provider for this authority when it belongs in a process other than the main one. */
+    private static ProviderInfo sideProvider(String authority) {
+        if (authority != null) for (ProviderInfo p : sideProviders)
+            if (java.util.Arrays.asList(p.authority.split(";")).contains(authority)) return p;
+        return null;
     }
 
     /** True if some staged package declares this authority (so a publisher is worth waiting for). */
@@ -1229,7 +1251,7 @@ public class MiniRuntime {
             new java.util.concurrent.CountDownLatch(1).await();
             return;
         }
-        if (args.length == 1 && ("--microg-service".equals(args[0]) || IsolatedServices.ARG.equals(args[0]))) {
+        if (args.length == 1 && ("--microg-service".equals(args[0]) || "--app-process".equals(args[0]) || IsolatedServices.ARG.equals(args[0]))) {
             if ("--microg-service".equals(args[0]) && !microgStaged()) throw new IllegalStateException("Missing GmsCore archive");
             Method check = Class.forName("android.os.ServiceManager").getMethod("checkService",String.class);
             long deadline = android.os.SystemClock.elapsedRealtime() + 30000;
@@ -1321,9 +1343,10 @@ public class MiniRuntime {
                     if (SystemStubs.dispatch("activity", SystemStubs.AM, code, data, reply, false,
                             SystemStubs::activityCall)) return true;
                     if (code == ATTACH) {
-                        final String provider = ServiceBinding.providerProcess();
+                        final String side = ServiceBinding.sideProcess();
+                        final boolean gms = ServiceBinding.providerCaller();
                         final IsolatedServices.Instance isolated = IsolatedServices.caller();
-                        if (provider == null && isolated == null && Binder.getCallingPid() != android.os.Process.myPid())
+                        if (side == null && isolated == null && Binder.getCallingPid() != android.os.Process.myPid())
                             throw new SecurityException("Unexpected application process");
                         data.enforceInterface("android.app.IActivityManager");
                         final IBinder appThread = data.readStrongBinder();
@@ -1337,10 +1360,10 @@ public class MiniRuntime {
                                     return;
                                 }
                                 Thread.sleep(200);
-                                if (provider != null) {
+                                if (side != null) {
                                     if (!HOST_BOUND.await(15,java.util.concurrent.TimeUnit.SECONDS))
                                         throw new IllegalStateException("Client application did not bind");
-                                    bindAndLaunch(appThread,GMS_PACKAGE,null,MICROG_APK,provider,null);
+                                    bindAndLaunch(appThread, gms ? GMS_PACKAGE : pkg, null, gms ? MICROG_APK : apk, side, null);
                                 } else {
                                     bindAndLaunch(appThread,pkg,act,apk,null,null);
                                 }
@@ -1369,9 +1392,11 @@ public class MiniRuntime {
                             if ("settings".equals(name)) {
                                 reply.writeTypedObject((android.os.Parcelable) settingsHolder, 0);
                             } else {
-                                // Another process (e.g. the microG host) may publish this authority.
+                                // Another process (microG's, or one of the app's own) may publish this authority.
+                                ProviderInfo own = sideProvider(name);
+                                if (own != null) ServiceBinding.start(own);
                                 Object published = publishedProviderHolder(name,
-                                        declaredProviderAuthority(name) ? 30000 : 0);
+                                        own != null || declaredProviderAuthority(name) ? 30000 : 0);
                                 if (published != null) {
                                     try { setField(published, "noReleaseNeeded", true); } catch (Throwable ignored) {}
                                 }
@@ -1592,6 +1617,12 @@ public class MiniRuntime {
                         "TRANSACTION_getWifiDisplayStatus");
             } catch (Throwable ignored) {}
             final int wifiDisplayCode = wifiDisplayTxn;
+            int stableSizeTxn = -1;
+            try {
+                stableSizeTxn = (Integer) getStatic(Class.forName("android.hardware.display.IDisplayManager$Stub"),
+                        "TRANSACTION_getStableDisplaySize");
+            } catch (Throwable ignored) {}
+            final int stableSizeCode = stableSizeTxn;
             Binder displaySvc = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
@@ -1611,6 +1642,15 @@ public class MiniRuntime {
                         data.readInt();
                         reply.writeNoException();
                         reply.writeIntArray(new int[] { 0 });
+                        return true;
+                    }
+                    if (code == stableSizeCode) {
+                        try {
+                            Object info = makeDisplayInfo();
+                            reply.writeNoException();
+                            reply.writeTypedObject(new android.graphics.Point(getIntField(info, "logicalWidth"),
+                                    getIntField(info, "logicalHeight")), 0);
+                        } catch (Exception e) { throw new IllegalStateException(e); }
                         return true;
                     }
                     if (code == wifiDisplayCode) { // getWifiDisplayStatus: feature unavailable
@@ -1886,7 +1926,7 @@ public class MiniRuntime {
         pc.setAccessible(true);
         Object proxy = pc.newInstance(appThread);
         // Before any app code can schedule a frame: run the shim on the main thread, ahead of bind.
-        if (isolated == null) new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(
+        if (isolated == null && provider == null) new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(
                 () -> {
                     installChoreographerShim();
                     installWindowSessionStub();
@@ -1913,7 +1953,11 @@ public class MiniRuntime {
                         parsedProviders.add(new ProviderInfo(p));
             Log.i(TAG, "microG providers to install: " + parsedProviders.size());
         }
-        if (isolated == null && pkg.equals(System.getenv("ALR_APP_PKG"))) {
+        boolean hosted = isolated == null && pkg.equals(System.getenv("ALR_APP_PKG"));
+        if (hosted && provider != null) {
+            for (ProviderInfo p : sideProviders)
+                if (ServiceBinding.processOf(p).equals(provider)) parsedProviders.add(new ProviderInfo(p));
+        } else if (hosted) {
             android.content.pm.PackageManager pm = packageManagerForArchive();
             if (pm != null) {
                 PackageInfo parsed = pm.getPackageArchiveInfo(apk,
@@ -1922,6 +1966,8 @@ public class MiniRuntime {
                                 | android.content.pm.PackageManager.GET_SERVICES
                                 | android.content.pm.PackageManager.GET_RECEIVERS
                                 | android.content.pm.PackageManager.GET_PROVIDERS);
+                if (parsed != null) hostedLook = parsed.applicationInfo;
+                if (parsed != null && parsed.applicationInfo != null) hostedProcess = parsed.applicationInfo.processName;
                 if (parsed != null && parsed.services != null)
                     for (android.content.pm.ServiceInfo si : parsed.services)
                         if (si != null && si.name != null) hostedServices.put(si.name, si);
@@ -1930,7 +1976,8 @@ public class MiniRuntime {
                         if (ri != null && ri.name != null) hostedReceivers.put(ri.name, ri);
                 if (parsed != null && parsed.providers != null) {
                     for (ProviderInfo p : parsed.providers) {
-                        if (p != null && p.authority != null && p.enabled) parsedProviders.add(new ProviderInfo(p));
+                        if (p == null || p.authority == null || !p.enabled) continue;
+                        (ServiceBinding.processOf(p).equals(pkg) ? parsedProviders : sideProviders).add(new ProviderInfo(p));
                     }
                 }
                 if (parsed != null && pkg.equals(parsed.packageName) && parsed.applicationInfo != null) {
@@ -1985,9 +2032,13 @@ public class MiniRuntime {
             providerApp = new ApplicationInfo(appInfo);
             providerApp.metaData = null;
         }
+        if (hosted && provider == null) for (ProviderInfo p : sideProviders) {
+            p.applicationInfo = providerApp;
+            hostedProviders.put(pkg + "/" + p.name, p);
+        }
         for (ProviderInfo p : parsedProviders) {
             p.applicationInfo = providerApp;
-            p.processName = appInfo.processName;
+            p.processName = provider != null ? provider : appInfo.processName;
             hostedProviders.put(pkg + "/" + p.name, p); // several packages (app + microG) share this map: class names collide
             if (System.getenv("ALR_DEBUG_PROVIDERS") != null && p.metaData != null
                     && p.metaData.containsKey("android.support.FILE_PROVIDER_PATHS")) {
@@ -2019,7 +2070,7 @@ public class MiniRuntime {
             if (m.getName().equals("bindApplication")) { bind = m; break; }
         }
         if (bind == null) throw new RuntimeException("bindApplication method not found");
-        RandomAccessFile shm = new RandomAccessFile(provider == null ? "/data/alr-framework/shmem.bin" : GMS_DIR + "/shmem-" + provider + ".bin", "rw");
+        RandomAccessFile shm = new RandomAccessFile("/data/alr-framework/shmem" + (provider == null ? "" : "-" + provider.replace('/', '_')) + ".bin", "rw");
         shm.setLength(16384);
         FileDescriptor appMemFd = shm.getFD();
         Object[] bargs = new Object[] {
@@ -2081,6 +2132,8 @@ public class MiniRuntime {
             }, "alr-start-activity").start();
         } else if (Packages.startActivity(target)) {
             Log.i(TAG, "startActivity outside the app: " + target.getAction());
+        } else if (Accounts.choice(target) != null) {
+            BackStack.answer(resultTo, who, request, android.app.Activity.RESULT_OK, Accounts.choice(target));
         } else if (Packages.settings(target, () -> BackStack.cancelled(resultTo, who, request))) {
             Log.i(TAG, "startActivity: a question about permissions instead of settings");
         } else if (Desktop.pick(target, (code, data) -> BackStack.answer(resultTo, who, request, code, data))) {

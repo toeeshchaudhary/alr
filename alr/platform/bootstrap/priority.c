@@ -34,6 +34,50 @@ unsigned geteuid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (u
 unsigned getgid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETGID); }
 unsigned getegid(void) { int u = process_uid(); return u >= 0 ? (unsigned)u : (unsigned)syscall(GETEGID); }
 
+/* IPCThreadState::getCallingUid(). All processes of the sandbox have one kernel uid, 0, and that is what binder
+ * reports. Between two processes of the app the caller is the app: its uid, or its own providers and services
+ * would turn it away. The app's processes are those started with our ALR_PROCESS_UID; microG has none and
+ * isolated services have one each. */
+extern void *dlsym(void *, const char *);
+static int same_app(int pid) {
+    static int known[16]; /* pid of an app process, or minus that of another one */
+    static unsigned next;
+    if (pid <= 0) return 0;
+    for (int i = 0; i < 16; i++) {
+        int k = __atomic_load_n(&known[i], __ATOMIC_RELAXED);
+        if (k == pid || k == -pid) return k > 0;
+    }
+    char path[32] = "/proc/", digits[12], want[32] = "ALR_PROCESS_UID=", buf[4096];
+    int n = 6, d = 0, w = 16;
+    for (int v = pid; v; v /= 10) digits[d++] = '0' + v % 10;
+    while (d) path[n++] = digits[--d];
+    for (const char *t = "/environ"; *t; t++) path[n++] = *t;
+    for (int v = process_uid(); v; v /= 10) digits[d++] = '0' + v % 10;
+    while (d) want[w++] = digits[--d];
+    int fd = (int)syscall(OPENAT, -100, path, 02000000 /* O_RDONLY | O_CLOEXEC */, 0);
+    if (fd < 0) return 0;
+    int found = 0, at = 0; /* `at` characters of the wanted variable matched; -1: inside another one */
+    for (long got; !found && (got = syscall(READ, fd, buf, sizeof buf)) > 0;)
+        for (long i = 0; i < got && !found; i++) {
+            if (!buf[i]) { found = at == w; at = 0; }
+            else at = at >= 0 && at < w && buf[i] == want[at] ? at + 1 : -1;
+        }
+    syscall(CLOSE_SYS, fd);
+    __atomic_store_n(&known[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 16], found ? pid : -pid, __ATOMIC_RELAXED);
+    return found;
+}
+unsigned _ZNK7android14IPCThreadState13getCallingUidEv(const void *self) {
+    static unsigned (*real_uid)(const void *);
+    static int (*real_pid)(const void *);
+    if (!real_uid) {
+        real_pid = (int (*)(const void *))dlsym((void *)-1L, "_ZNK7android14IPCThreadState13getCallingPidEv");
+        real_uid = (unsigned (*)(const void *))dlsym((void *)-1L, "_ZNK7android14IPCThreadState13getCallingUidEv");
+        if (!real_uid) return 0;
+    }
+    unsigned uid = real_uid(self);
+    return uid == 0 && process_uid() > 0 && real_pid && same_app(real_pid(self)) ? (unsigned)process_uid() : uid;
+}
+
 int setpriority(int which, int who, int priority) {
     int result = syscall(SETPRIORITY, which, who, priority);
     if (result == 0 || which != 0) return result;
@@ -95,7 +139,6 @@ int ashmem_get_size_region(int fd) {
 
 /* ALR_DEBUG_CLOSE=1: log (to /data/close-debug.log) the caller of any close() of the binder fd.
  * Used to find who tears down a process's /dev/binder descriptor. */
-extern void *dlsym(void *, const char *);
 extern char *getenv(const char *);
 static int close_debug = -1;
 static void dbg_hex(unsigned long v, char *out) {

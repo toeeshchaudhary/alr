@@ -6,7 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PACKAGE: &str = "com.google.android.gms";
+pub const PACKAGE: &str = "com.google.android.gms";
+/// Google's Play Store, and the certificate it has to be signed with.
+pub const STORE: &str = "com.android.vending";
+pub const STORE_SIGNER: &str = "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83";
+/// Where microG's data with the user's accounts is, for an app that may use them.
+pub const ACCOUNT_DATA: &str = "/data/alr-google";
 const SIGNER: &str = "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165";
 
 pub struct Stage(PathBuf);
@@ -23,6 +28,36 @@ impl Stage {
             "/data/alr-framework/{}",
             self.0.file_name().unwrap().to_string_lossy()
         )
+    }
+}
+
+/// The user's Google account is in the data of microG as an installed app. Only Google's own Play Store gets to
+/// it (ALR_ACCOUNT_DATA, mounted for that launch); all other apps have a microG that knows no account.
+pub fn attach_accounts(root: &Path, rec: &crate::AppRecord) -> Result<(), String> {
+    std::env::remove_var("ALR_ACCOUNT_DATA");
+    std::env::remove_var("ALR_ACCOUNTS");
+    let data = crate::app_dir(root, PACKAGE).join("data/internal");
+    match rec.package.as_str() {
+        PACKAGE => {
+            let apk = crate::app_dir(root, PACKAGE).join("apks").join(rec.apk_files.first().ok_or("microG has no APK")?);
+            let info = alr_apk::analyze_apk(&apk)?;
+            if !info.signature.verified || info.signature.signer_cert_sha256() != [SIGNER] {
+                return Err("this com.google.android.gms is not microG: it gets no access to the account".into());
+            }
+            enable(&data)
+        }
+        STORE => {
+            let apk = crate::app_dir(root, STORE).join("apks").join(rec.apk_files.first().ok_or("the Play Store has no APK")?);
+            let info = alr_apk::analyze_apk(&apk)?;
+            if !info.signature.verified || info.signature.signer_cert_sha256() != [STORE_SIGNER] {
+                return Err("this com.android.vending is not Google's Play Store: it gets no access to the account".into());
+            }
+            fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+            enable(&data)?;
+            std::env::set_var("ALR_ACCOUNT_DATA", fs::canonicalize(&data).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -99,9 +134,18 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     write(&stage.0.join("components.tsv"), component_table(&info).as_bytes())?;
     // The data outlives the launch: a check-in registers a device with Google, which must not happen
     // again every time an app starts. Runs that share a sysroot take turns, so nobody else uses it.
+    if std::env::var_os("ALR_ACCOUNT_DATA").is_some() {
+        std::os::unix::fs::symlink(ACCOUNT_DATA, stage.0.join("data")).map_err(|e| e.to_string())?;
+        return Ok(stage);
+    }
     let data = dir.join("microg-data");
     fs::DirBuilder::new().mode(0o700).recursive(true).create(&data).map_err(|e| e.to_string())?;
     std::os::unix::fs::symlink("../microg-data", stage.0.join("data")).map_err(|e| e.to_string())?;
+    enable(&data)?;
+    Ok(stage)
+}
+
+fn enable(data: &Path) -> Result<(), String> {
     // microG ships with device check-in and the GCM connection switched off until its setup flow
     // enables them; without them every GCM/FCM registration fails with "Checkin disabled" and apps
     // that block startup on push/instance-id registration never finish. Enable what the setup flow would.
@@ -110,15 +154,15 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
     fs::create_dir_all(&prefs).map_err(|e| e.to_string())?;
     let file = prefs.join("com.google.android.gms_preferences.xml");
     if !file.exists() {
-        write(
+        fs::write(
             &file,
             b"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    \
 <boolean name=\"checkin_enable_service\" value=\"true\" />\n    \
 <boolean name=\"gcm_enable_mcs_service\" value=\"true\" />\n    \
 <boolean name=\"droidguard_enabled\" value=\"true\" />\n</map>\n",
-        )?;
+        ).map_err(|e| e.to_string())?;
     }
-    Ok(stage)
+    Ok(())
 }
 
 /// Remove what runs that were killed left behind. Only stages whose data is elsewhere: there is

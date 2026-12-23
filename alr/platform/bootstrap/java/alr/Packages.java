@@ -293,11 +293,21 @@ final class Packages {
     // ------------------------------------------------------------------ activities of other packages
 
     /** startActivity for something outside the app. True if it is ours to handle. */
+    /** The user is to sign in to Google: this window closes, that one opens and the app starts again. */
+    static void signIn() { if (ON) async(() -> ask("signin")); }
+
     static boolean startActivity(Intent i) {
         if (!ON || i == null) return false;
         String action = i.getAction() == null ? "" : i.getAction();
         ComponentName c = i.getComponent();
-        if (c != null && !c.getPackageName().equals(SystemStubs.pkg) && entry(c.getPackageName()) != null) {
+        if (Accounts.here() && (action.equals("com.google.android.gms.auth.login.LOGIN")
+                || c != null && c.getClassName().equals("org.microg.gms.auth.login.LoginActivity"))) {
+            signIn();
+            return true;
+        }
+        // microG is not an app to switch to: what is asked of it belongs to the app that asks.
+        if (c != null && !c.getPackageName().equals(SystemStubs.pkg) && !c.getPackageName().equals(MiniRuntime.GMS_PACKAGE)
+                && entry(c.getPackageName()) != null) {
             async(() -> ask("launch", c.getPackageName()));
             return true;
         }

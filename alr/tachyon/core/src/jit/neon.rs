@@ -549,7 +549,7 @@ impl Gen {
                     self.ld_sp(RSI, rn);
                     let step = if q { 16 } else { 8 };
                     for r in 0..nregs {
-                        self.fp_xfer(if q { MemSize::Q } else { MemSize::X }, load, r as i32 * step, (rt + r) & 31);
+                        self.fp_xfer(if q { MemSize::Q } else { MemSize::X }, load, Mem::base_disp(R64(RSI), r as i32 * step), (rt + r) & 31);
                     }
                 } else if !self.structures(q, load, size, structures, rn, rt) {
                     return None;
@@ -1113,7 +1113,8 @@ impl Gen {
         if rm == 31 {
             self.c.add_ri(R64(RAX), bytes);
         } else {
-            self.c.add_rm(R64(RAX), cpu_mem(off_x(rm)));
+            let step = self.src(RCX, rm);
+            self.c.add_rr(R64(RAX), R64(step));
         }
         self.st_sp(RAX, rn);
     }

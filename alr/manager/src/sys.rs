@@ -747,6 +747,23 @@ pub fn mount_app_storage(sysroot: &Path, data: &Path, package: &str) -> Result<(
     Ok(())
 }
 
+/// Bind the directory `src` to `sysroot/target`, in this launch's mount namespace only.
+pub fn bind_into(sysroot: &Path, src: &Path, target: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let dst = sysroot.join(target);
+    std::fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for p in [src, &dst] {
+        if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) { return Err(format!("{} is not a directory", p.display())); }
+    }
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("bad path {}", p.display()));
+    let (from, to) = (c(src)?, c(&dst)?);
+    // SAFETY: valid C strings; the bind stays in our own mount namespace.
+    if unsafe { mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), 4096 /* MS_BIND */, std::ptr::null()) } != 0 {
+        return Err(format!("bind {}: {}", dst.display(), last_err()));
+    }
+    Ok(())
+}
+
 /// Advisory exclusive lock file (flock LOCK_EX) around shared-sysroot mutations (linker
 /// config per-run search paths, ART staging). Hold the returned File for the lock.
 pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
@@ -757,6 +774,13 @@ pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(path)
         .map_err(|e| format!("open lock {}: {e}", path.display()))?;
+    // Usually free or held for a moment. When it is an app that runs, say what this waits for.
+    for _ in 0..20 {
+        // SAFETY: a file of ours.
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(f); }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!("alr: another app is running; waiting until it closes (`alr stop <package>` closes it)");
     unsafe {
         if flock(f.as_raw_fd(), LOCK_EX) != 0 {
             return Err(format!("flock {}: {}", path.display(), last_err()));

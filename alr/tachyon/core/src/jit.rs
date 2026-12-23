@@ -1,7 +1,7 @@
 //! Block JIT: translates guest basic blocks to x86-64.
 //!
-//! Version 1 keeps every guest register in the [`Cpu`] struct (reachable through `rbx`) and
-//! computes with a handful of scratch registers. Any instruction the JIT does not compile is
+//! Guest registers live in the [`Cpu`] struct (reachable through `rbx`), except the five that make up
+//! most of all uses, which stay in host registers while translated code runs (see [`PINS`]). Any instruction the JIT does not compile is
 //! executed by the interpreter from inside the block, so coverage can grow without ever
 //! affecting correctness. Flags stay in the host flags while the next
 //! instruction can use them there, and reach `cpu.nzcv` only when something may read them.
@@ -22,6 +22,14 @@ mod neon;
 /// Runs translated code from the given address on, until it leaves for guest code not translated
 /// yet; returns the guest address of that.
 type Enter = unsafe extern "C" fn(*mut Cpu, u64) -> u64;
+
+/// (guest register, host register). Host code sees them in the `Cpu`: whatever leaves translated code
+/// or calls out of it writes them back first. All of these survive a call by the host's convention.
+const PINS: [(u8, u8); 5] = [(8, 12), (0, 13), (19, 14), (9, 15), (SP_KEY, 5)];
+
+fn pin(key: u8) -> Option<u8> {
+    PINS.iter().find(|p| p.0 == key).map(|p| p.1)
+}
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -278,6 +286,10 @@ pub struct Jit {
     second_stub: u64,
     /// `Gen::indirect_exit` for returns the return stack does not know.
     lookup_stub: u64,
+    /// Back to the dispatcher, which goes on at the guest address in RAX.
+    leave_stub: u64,
+    /// Interprets the instruction at the guest address in RAX (see `Gen::fallback`).
+    step_stub: u64,
     enter: Enter,
     /// Guest address just past the most recently translated block.
     last_end: u64,
@@ -286,10 +298,8 @@ pub struct Jit {
 struct Gen {
     /// Direct-branch exits.
     exits: Vec<Exit>,
-    /// Offsets of the displacements of jumps to `Jit::second_stub`.
-    seconds: Vec<usize>,
-    /// Offsets of the displacements of jumps to `Jit::lookup_stub`.
-    lookups: Vec<usize>,
+    /// Offsets of the displacements of jumps and calls to code shared by all blocks.
+    shared: Vec<(usize, Shared)>,
     /// Slow paths, emitted after the block's straight-line code.
     cold: Vec<Cold>,
     /// The block has checked that FPCR is 0 (compile-time state).
@@ -299,7 +309,6 @@ struct Gen {
     /// How many of the following instructions the last one covered.
     skip: u64,
     c: Code,
-    exit: Label,
     lzcnt: bool,
     /// Address of the indirect-branch lookup table.
     ibtc: u64,
@@ -313,6 +322,9 @@ struct Gen {
 }
 
 const SP_KEY: u8 = 32;
+
+#[derive(Clone, Copy)]
+enum Shared { Second, Lookup, Leave, Step }
 
 /// A direct branch out of the block.
 struct Exit {
@@ -467,8 +479,21 @@ impl Gen {
     }
     /// The host register known to hold guest register `key` at this very point.
     fn held(&self, key: u8) -> Option<u8> {
-        let (at, host, k) = self.fwd?;
-        (k == key && at == self.c.offset() && !self.c.bound_here()).then_some(host)
+        match self.fwd {
+            Some((at, host, k)) if k == key && at == self.c.offset() && !self.c.bound_here() => Some(host),
+            _ => pin(key),
+        }
+    }
+    /// A host register with the value of guest register `r` (31 = zero), `scratch` if it has to be loaded.
+    fn src(&mut self, scratch: u8, r: u8) -> u8 {
+        match if r == 31 { None } else { pin(r) } {
+            Some(h) => h,
+            None => { self.ld(scratch, r); scratch }
+        }
+    }
+    /// Where to compute the new value of `r`: its own host register, or `scratch`. `st` follows.
+    fn dst(&self, scratch: u8, r: u8) -> u8 {
+        pin(r).unwrap_or(scratch)
     }
     fn ld_key(&mut self, dst: u8, key: u8) {
         match self.held(key) {
@@ -479,34 +504,45 @@ impl Gen {
         self.fwd = Some((self.c.offset(), dst, key));
     }
     fn st_key(&mut self, src: u8, key: u8) {
-        self.c.mov_mr(Self::key_mem(key), R64(src));
+        match pin(key) {
+            Some(h) if h != src => self.c.mov_rr(R64(h), R64(src)),
+            Some(_) => {}
+            None => self.c.mov_mr(Self::key_mem(key), R64(src)),
+        }
+        if key == SP_KEY {
+            // Kept in memory as well: a signal handler starts guest code below it.
+            self.c.mov_mr(Self::key_mem(key), R64(src));
+        }
         self.fwd = Some((self.c.offset(), src, key));
     }
-    /// RAX = xn op xm.
-    fn alu(&mut self, sf: bool, op: Alu, rn: u8, rm: u8) {
-        // Start from the operand that is in a register already.
-        let swap = op != Alu::Sub && rm != 31 && self.held(rm).is_some();
+    /// xd = xn op xm. Leaves the flags of the operation.
+    fn alu(&mut self, sf: bool, op: Alu, rn: u8, rm: u8, rd: u8) {
+        // Start from the operand that is in a register already, the destination's own if possible.
+        let swap = op != Alu::Sub && rm != 31 && rn != rd && self.held(rm).is_some();
         let (rn, rm) = if swap { (rm, rn) } else { (rn, rm) };
-        self.ld(RAX, rn);
+        // The other operand must survive the first step.
+        let d = if rm == rd && rn != rd { RAX } else { self.dst(RAX, rd) };
+        self.ld(d, rn);
         if rm == 31 || self.held(rm).is_some() {
             let h = if rm == 31 { self.ld(RCX, 31); RCX } else { self.held(rm).unwrap() };
             match op {
-                Alu::Add => w2!(self, sf, add_rr, RAX, h),
-                Alu::Sub => w2!(self, sf, sub_rr, RAX, h),
-                Alu::And => w2!(self, sf, and_rr, RAX, h),
-                Alu::Or => w2!(self, sf, or_rr, RAX, h),
-                Alu::Xor => w2!(self, sf, xor_rr, RAX, h),
+                Alu::Add => w2!(self, sf, add_rr, d, h),
+                Alu::Sub => w2!(self, sf, sub_rr, d, h),
+                Alu::And => w2!(self, sf, and_rr, d, h),
+                Alu::Or => w2!(self, sf, or_rr, d, h),
+                Alu::Xor => w2!(self, sf, xor_rr, d, h),
             }
-            return;
+        } else {
+            let m = Self::key_mem(rm);
+            match op {
+                Alu::Add => wi!(self, sf, add_rm, d, m),
+                Alu::Sub => wi!(self, sf, sub_rm, d, m),
+                Alu::And => wi!(self, sf, and_rm, d, m),
+                Alu::Or => wi!(self, sf, or_rm, d, m),
+                Alu::Xor => wi!(self, sf, xor_rm, d, m),
+            }
         }
-        let m = Self::key_mem(rm);
-        match op {
-            Alu::Add => wi!(self, sf, add_rm, RAX, m),
-            Alu::Sub => wi!(self, sf, sub_rm, RAX, m),
-            Alu::And => wi!(self, sf, and_rm, RAX, m),
-            Alu::Or => wi!(self, sf, or_rm, RAX, m),
-            Alu::Xor => wi!(self, sf, xor_rm, RAX, m),
-        }
+        self.st(d, rd);
     }
     fn imm64(&mut self, dst: u8, v: u64) {
         if v <= u32::MAX as u64 {
@@ -636,8 +672,21 @@ impl Gen {
     }
 
     fn epilogue_with_rax(&mut self) {
-        self.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
-        self.c.pop_r64(R64::RBX);
+        self.c.raw(&[0xE9, 0, 0, 0, 0]);
+        self.shared.push((self.c.offset() - 4, Shared::Leave));
+    }
+    fn write_pins(&mut self) {
+        for (key, h) in PINS {
+            if key != SP_KEY { self.c.mov_mr(Self::key_mem(key), R64(h)); }
+        }
+    }
+    fn read_pins(&mut self) {
+        for (key, h) in PINS { self.c.mov_rm(R64(h), Self::key_mem(key)); }
+    }
+    /// Undo what `Jit::enter` did and return RAX to its caller.
+    fn leave(&mut self) {
+        self.c.add_ri(R64(4), 8);
+        for r in [15, 14, 13, 12, 5, 3] { self.c.pop_r64(R64(r)); }
         self.c.ret();
     }
     /// Jump to the guest address in RAX: hit the lookup table and jump straight into the target
@@ -650,7 +699,7 @@ impl Gen {
         self.c.lea_r64(R64(RDX), Mem::base_index(R64(RDX), R64(RCX), 8));
         self.c.cmp_rm(R64(RAX), Mem::base(R64(RDX)));
         self.c.jcc_placeholder(X::NE);
-        self.seconds.push(self.c.offset() - 4);
+        self.shared.push((self.c.offset() - 4, Shared::Second));
         self.c.jmp_m64(Mem::base_disp(R64(RDX), 8));
     }
 
@@ -663,7 +712,7 @@ impl Gen {
         self.c.mov_mr(cpu_mem(off_returns()), R64(RCX));
         self.c.cmp_rr(R64(RAX), R64(RDX));
         self.c.jcc_placeholder(X::NE);
-        self.lookups.push(self.c.offset() - 4);
+        self.shared.push((self.c.offset() - 4, Shared::Lookup));
         self.c.jmp_r64(R64::RSI);
     }
 
@@ -720,17 +769,12 @@ impl Gen {
         }
     }
 
-    /// Fallback: run one instruction on the interpreter. Returns after the helper; if the helper
-    /// reports an exit/fault the block returns immediately with pc as the interpreter left it.
+    /// Fallback: run one instruction on the interpreter. If that
+    /// reports an exit or fault, the block is left with pc as the interpreter left it.
     fn fallback(&mut self, pc: u64) {
         self.imm64(RAX, pc);
-        self.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
-        self.c.lea_r64(R64::RDI, cpu_mem(0));
-        self.c.movabs_r64(R64::RAX, jit_step as *const () as usize as i64);
-        self.c.call_r64(R64::RAX);
-        self.c.test_rr(R32(RAX), R32(RAX));
-        let l = self.exit;
-        self.c.jcc_label(X::NE, l);
+        self.c.raw(&[0xE8, 0, 0, 0, 0]);
+        self.shared.push((self.c.offset() - 4, Shared::Step));
     }
 
     /// Emit the slow paths the block's code left for later, and the ways back to the dispatcher.
@@ -763,34 +807,56 @@ impl Gen {
         match *insn {
             Insn::AddSubImm { sf, sub, set_flags, shift12, imm, rn, rd } => {
                 let v = ((imm as i32) << if shift12 { 12 } else { 0 }) as i64;
-                self.ld_sp(RAX, rn);
-                if v != 0 || set_flags || !sf {
-                    if sub { wi!(self, sf, sub_ri, RAX, v) } else { wi!(self, sf, add_ri, RAX, v) }
-                }
+                let (from, to) = (if rn == 31 { SP_KEY } else { rn }, if rd == 31 && !set_flags { SP_KEY } else { rd });
                 if set_flags {
                     self.pending = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
-                    self.st(RAX, rd);
-                } else {
-                    self.st_sp(RAX, rd);
+                    if sub && rd == 31 {
+                        let h = match pin(from) { Some(h) => h, None => { self.ld_key(RAX, from); RAX } };
+                        wi!(self, sf, cmp_ri, h, v);
+                        return Some(false);
+                    }
                 }
+                let d = self.dst(RAX, to);
+                match self.held(from) {
+                    // A new value in one step; keeps no flags.
+                    Some(h) if h != d && v != 0 && !set_flags => {
+                        let m = Mem::base_disp(R64(h), if sub { -v } else { v } as i32);
+                        if sf { self.c.lea_r64(R64(d), m) } else { self.c.lea_r32(R32(d), m) }
+                    }
+                    _ => {
+                        self.ld_key(d, from);
+                        if v != 0 || set_flags || !sf {
+                            if sub { wi!(self, sf, sub_ri, d, v) } else { wi!(self, sf, add_ri, d, v) }
+                        }
+                    }
+                }
+                if to != 31 { self.st_key(d, to); }
                 Some(false)
             }
             Insn::AddSubShifted { sf, sub, set_flags, shift, amount, rm, rn, rd } => {
                 if shift == ShiftKind::Ror {
                     return None;
                 }
-                if amount == 0 {
-                    self.alu(sf, if sub { Alu::Sub } else { Alu::Add }, rn, rm);
-                } else {
-                    self.ld(RCX, rm);
-                    self.shift_reg(sf, RCX, shift, amount as u32);
-                    self.ld(RAX, rn);
-                    if sub { w2!(self, sf, sub_rr, RAX, RCX) } else { w2!(self, sf, add_rr, RAX, RCX) }
-                }
                 if set_flags {
                     self.pending = Some(if sub { HostFlags::Sub } else { HostFlags::Add });
                 }
-                self.st(RAX, rd);
+                if amount == 0 && sub && set_flags && rd == 31 && rn != 31 && pin(rn).is_some() {
+                    let h = pin(rn).unwrap();
+                    match self.held(rm) {
+                        _ if rm == 31 => wi!(self, sf, cmp_ri, h, 0),
+                        Some(m) => w2!(self, sf, cmp_rr, h, m),
+                        None => wi!(self, sf, cmp_rm, h, Self::key_mem(rm)),
+                    }
+                } else if amount == 0 {
+                    self.alu(sf, if sub { Alu::Sub } else { Alu::Add }, rn, rm, rd);
+                } else {
+                    self.ld(RCX, rm);
+                    self.shift_reg(sf, RCX, shift, amount as u32);
+                    let d = self.dst(RAX, rd);
+                    self.ld(d, rn);
+                    if sub { w2!(self, sf, sub_rr, d, RCX) } else { w2!(self, sf, add_rr, d, RCX) }
+                    self.st(d, rd);
+                }
                 Some(false)
             }
             Insn::LogicalImm { sf, opc, imm, rn, rd, .. } => {
@@ -823,34 +889,49 @@ impl Gen {
                     LogicalOp::Orr => Alu::Or,
                     LogicalOp::Eor => Alu::Xor,
                 };
+                if opc == LogicalOp::Ands {
+                    self.pending = Some(HostFlags::Add);
+                }
                 if rn == 31 && op == Alu::Or {
                     // mov, mvn, and shifts of them
-                    self.ld(RAX, rm);
-                    self.shift_reg(sf, RAX, shift, amount as u32);
-                    if invert {
-                        w1!(self, sf, not_r, RAX);
-                    } else if !sf && amount == 0 {
-                        self.c.mov_rr(R32(RAX), R32(RAX));
+                    if amount == 0 && !invert {
+                        match self.held(rm) {
+                            Some(h) if rm != 31 && sf => { self.st(h, rd); return Some(false); }
+                            Some(h) if rm != 31 => {
+                                let d = self.dst(RAX, rd);
+                                self.c.mov_rr(R32(d), R32(h));
+                                self.st(d, rd);
+                                return Some(false);
+                            }
+                            _ => {}
+                        }
                     }
+                    let d = self.dst(RAX, rd);
+                    self.ld(d, rm);
+                    self.shift_reg(sf, d, shift, amount as u32);
+                    if invert {
+                        w1!(self, sf, not_r, d);
+                    } else if !sf && amount == 0 {
+                        self.c.mov_rr(R32(d), R32(d));
+                    }
+                    self.st(d, rd);
                 } else if amount == 0 && !invert {
-                    self.alu(sf, op, rn, rm);
+                    self.alu(sf, op, rn, rm, rd);
                 } else {
                     self.ld(RCX, rm);
                     self.shift_reg(sf, RCX, shift, amount as u32);
                     if invert {
                         w1!(self, sf, not_r, RCX);
                     }
-                    self.ld(RAX, rn);
+                    let d = self.dst(RAX, rd);
+                    self.ld(d, rn);
                     match op {
-                        Alu::And => w2!(self, sf, and_rr, RAX, RCX),
-                        Alu::Or => w2!(self, sf, or_rr, RAX, RCX),
-                        _ => w2!(self, sf, xor_rr, RAX, RCX),
+                        Alu::And => w2!(self, sf, and_rr, d, RCX),
+                        Alu::Or => w2!(self, sf, or_rr, d, RCX),
+                        _ => w2!(self, sf, xor_rr, d, RCX),
                     }
+                    self.st(d, rd);
                 }
-                if opc == LogicalOp::Ands {
-                    self.pending = Some(HostFlags::Add);
-                }
-                self.st(RAX, rd);
                 Some(false)
             }
             Insn::MoveWide { sf, opc, hw, imm16, rd } => {
@@ -875,7 +956,10 @@ impl Gen {
                                 _ => break,
                             }
                         }
-                        self.imm64(RAX, value);
+                        let d = self.dst(RAX, rd);
+                        self.imm64(d, value);
+                        self.st(d, rd);
+                        return Some(false);
                     }
                     MoveWideOp::Movk => {
                         self.ld(RAX, rd);
@@ -893,8 +977,9 @@ impl Gen {
             }
             Insn::Adr { page, imm, rd } => {
                 let base = if page { pc & !0xFFF } else { pc };
-                self.imm64(RAX, base.wrapping_add(imm as u64));
-                self.st(RAX, rd);
+                let d = self.dst(RAX, rd);
+                self.imm64(d, base.wrapping_add(imm as u64));
+                self.st(d, rd);
                 Some(false)
             }
             Insn::CondSelect { sf, op, cond, rm, rn, rd } if self.pending.is_some() => {
@@ -932,33 +1017,34 @@ impl Gen {
             Insn::Bitfield { sf, opc, n, immr, imms, rn, rd } => {
                 let (wmask, tmask) = bitfield_masks(sf, n, imms as u32, immr as u32);
                 let dm = if sf { u64::MAX } else { 0xFFFF_FFFF };
-                self.ld(RAX, rn);
+                let d = if opc == BitfieldOp::Bfm { RAX } else { self.dst(RAX, rd) };
+                self.ld(d, rn);
                 let top = if sf { 63 } else { 31 };
                 match opc {
                     // lsr, lsl
-                    BitfieldOp::Ubfm if imms == top => wi!(self, sf, shr_ri, RAX, immr),
-                    BitfieldOp::Ubfm if imms + 1 == immr => wi!(self, sf, shl_ri, RAX, top + 1 - immr),
+                    BitfieldOp::Ubfm if imms == top => wi!(self, sf, shr_ri, d, immr),
+                    BitfieldOp::Ubfm if imms + 1 == immr => wi!(self, sf, shl_ri, d, top + 1 - immr),
                     // uxtb, uxth
-                    BitfieldOp::Ubfm if immr == 0 && imms == 7 => self.c.movzx_r32_r8(R32(RAX), R8(RAX)),
-                    BitfieldOp::Ubfm if immr == 0 && imms == 15 => self.c.movzx_r32_r16(R32(RAX), R16(RAX)),
-                    BitfieldOp::Ubfm if immr == 0 && imms == 31 => self.c.mov_rr(R32(RAX), R32(RAX)),
+                    BitfieldOp::Ubfm if immr == 0 && imms == 7 => self.c.movzx_r32_r8(R32(d), R8(d)),
+                    BitfieldOp::Ubfm if immr == 0 && imms == 15 => self.c.movzx_r32_r16(R32(d), R16(d)),
+                    BitfieldOp::Ubfm if immr == 0 && imms == 31 => self.c.mov_rr(R32(d), R32(d)),
                     // asr, sxtw
-                    BitfieldOp::Sbfm if imms == top => wi!(self, sf, sar_ri, RAX, immr),
-                    BitfieldOp::Sbfm if sf && immr == 0 && imms == 31 => self.c.movsxd_r64_r32(R64(RAX), R32(RAX)),
+                    BitfieldOp::Sbfm if imms == top => wi!(self, sf, sar_ri, d, immr),
+                    BitfieldOp::Sbfm if sf && immr == 0 && imms == 31 => self.c.movsxd_r64_r32(R64(d), R32(d)),
                     // sbfx, sbfiz
                     BitfieldOp::Sbfm if imms >= immr => {
-                        wi!(self, sf, shl_ri, RAX, top - imms);
-                        wi!(self, sf, sar_ri, RAX, top - imms + immr);
+                        wi!(self, sf, shl_ri, d, top - imms);
+                        wi!(self, sf, sar_ri, d, top - imms + immr);
                     }
                     BitfieldOp::Sbfm => {
-                        wi!(self, sf, shl_ri, RAX, top - imms);
-                        wi!(self, sf, sar_ri, RAX, immr - 1 - imms);
+                        wi!(self, sf, shl_ri, d, top - imms);
+                        wi!(self, sf, sar_ri, d, immr - 1 - imms);
                     }
                     BitfieldOp::Ubfm => {
                         if immr != 0 {
-                            wi!(self, sf, ror_ri, RAX, immr);
+                            wi!(self, sf, ror_ri, d, immr);
                         }
-                        self.and_imm(sf, RAX, wmask & tmask);
+                        self.and_imm(sf, d, wmask & tmask);
                     }
                     BitfieldOp::Bfm => {
                         // bot = (dst & !wmask) | (ror(src) & wmask); res = (dst & !tmask) | (bot & tmask)
@@ -975,7 +1061,7 @@ impl Gen {
                         w2!(self, sf, or_rr, RAX, RCX);
                     }
                 }
-                self.st(RAX, rd);
+                self.st(d, rd);
                 Some(false)
             }
             Insn::Extract { sf, rm, lsb, rn, rd } => {
@@ -1228,9 +1314,9 @@ impl Gen {
                 if !matches!(kind, MemKind::Load | MemKind::Store) {
                     return None;
                 }
-                let disp = self.address(mode, offset, rn);
-                self.fp_xfer(size, kind == MemKind::Load, disp, rt);
-                self.write_back(mode, offset, rn);
+                let (b, disp) = self.address(mode, offset, rn);
+                self.fp_xfer(size, kind == MemKind::Load, Mem::base_disp(R64(b), disp), rt);
+                self.write_back(mode, offset, rn, b);
                 Some(false)
             }
             Insn::LoadStorePair { fp: true, size, load, signed: false, mode, offset, rt, rt2, rn } => {
@@ -1240,38 +1326,35 @@ impl Gen {
                     MemSize::Q => 16,
                     _ => return None,
                 };
-                let disp = self.address(mode, offset, rn);
-                self.fp_xfer(size, load, disp, rt);
-                self.fp_xfer(size, load, disp + sz, rt2);
-                self.write_back(mode, offset, rn);
+                let (b, disp) = self.address(mode, offset, rn);
+                self.fp_xfer(size, load, Mem::base_disp(R64(b), disp), rt);
+                self.fp_xfer(size, load, Mem::base_disp(R64(b), disp + sz), rt2);
+                self.write_back(mode, offset, rn, b);
                 Some(false)
             }
             Insn::LoadStoreLiteral { fp: true, size, kind: MemKind::Load, offset, rt } => {
                 self.imm64(RSI, pc.wrapping_add(offset as i64 as u64));
-                self.fp_xfer(size, true, 0, rt);
+                self.fp_xfer(size, true, Mem::base(R64(RSI)), rt);
                 Some(false)
             }
             Insn::LoadStoreImm { fp: false, size, kind, mode, offset, rn, rt } => {
                 if size == MemSize::Q || kind == MemKind::Prefetch {
                     return if kind == MemKind::Prefetch { Some(false) } else { None };
                 }
-                if kind == MemKind::Store {
-                    self.ld(RDX, rt);
-                }
-                let disp = self.address(mode, offset, rn);
-                self.mem_access(size, kind, Mem::base_disp(R64(RSI), disp), rt);
-                self.write_back(mode, offset, rn);
+                let v = if kind == MemKind::Store { self.src(RDX, rt) } else { RDX };
+                let (b, disp) = self.address(mode, offset, rn);
+                let m = Mem::base_disp(R64(b), disp);
+                if kind == MemKind::Store { self.store_from(size, m, v) } else { self.load(size, kind, m, rt) }
+                self.write_back(mode, offset, rn, b);
                 Some(false)
             }
             Insn::LoadStoreReg { fp: false, size, kind, rm, extend, shift, rn, rt } => {
                 if size == MemSize::Q || kind == MemKind::Prefetch {
                     return if kind == MemKind::Prefetch { Some(false) } else { None };
                 }
-                if kind == MemKind::Store {
-                    self.ld(RDX, rt);
-                }
+                let v = if kind == MemKind::Store { self.src(RDX, rt) } else { RDX };
                 let m = self.address_reg(rm, extend, shift, rn)?;
-                self.mem_access(size, kind, m, rt);
+                if kind == MemKind::Store { self.store_from(size, m, v) } else { self.load(size, kind, m, rt) }
                 Some(false)
             }
             Insn::LoadStoreLiteral { fp: false, size, kind, offset, rt } => {
@@ -1279,7 +1362,7 @@ impl Gen {
                     return if kind == MemKind::Prefetch { Some(false) } else { None };
                 }
                 self.imm64(RSI, pc.wrapping_add(offset as i64 as u64));
-                self.mem_access(size, kind, Mem::base(R64(RSI)), rt);
+                self.load(size, kind, Mem::base(R64(RSI)), rt);
                 Some(false)
             }
             Insn::LoadStorePair { fp: false, size, load, signed, mode, offset, rt, rt2, rn } => {
@@ -1287,40 +1370,30 @@ impl Gen {
                     return None;
                 }
                 let sz = if size == MemSize::X { 8 } else { 4 };
-                if !load {
-                    self.ld(RDX, rt);
-                    self.ld(RCX, rt2);
-                }
-                let disp = self.address(mode, offset, rn);
-                let (m0, m1) = (Mem::base_disp(R64(RSI), disp), Mem::base_disp(R64(RSI), disp + sz));
+                let (v, v2) = if load { (RDX, RCX) } else { (self.src(RDX, rt), self.src(RCX, rt2)) };
+                let (b, disp) = self.address(mode, offset, rn);
+                let (m0, m1) = (Mem::base_disp(R64(b), disp), Mem::base_disp(R64(b), disp + sz));
                 if load {
-                    if size == MemSize::X {
-                        self.c.mov_rm(R64(RDX), m0);
-                        self.c.mov_rm(R64(RCX), m1);
-                    } else if signed {
-                        self.c.movsxd_r64_m32(R64(RDX), m0);
-                        self.c.movsxd_r64_m32(R64(RCX), m1);
-                    } else {
-                        self.c.mov_rm(R32(RDX), m0);
-                        self.c.mov_rm(R32(RCX), m1);
-                    }
-                    self.st(RDX, rt);
-                    self.st(RCX, rt2);
-                } else if size == MemSize::X {
-                    self.c.mov_mr(m0, R64(RDX));
-                    self.c.mov_mr(m1, R64(RCX));
+                    let kind = if signed && size == MemSize::W { MemKind::LoadS64 } else { MemKind::Load };
+                    // The first load may be to the base itself.
+                    let d = if rt == rn { RDX } else { self.dst(RDX, rt) };
+                    let d2 = self.dst(RCX, rt2);
+                    self.load_to(size, kind, m0, d);
+                    self.load_to(size, kind, m1, d2);
+                    self.st(d, rt);
+                    self.st(d2, rt2);
                 } else {
-                    self.c.mov_mr(m0, R32(RDX));
-                    self.c.mov_mr(m1, R32(RCX));
+                    self.store_from(size, m0, v);
+                    self.store_from(size, m1, v2);
                 }
-                self.write_back(mode, offset, rn);
+                self.write_back(mode, offset, rn, b);
                 Some(false)
             }
             Insn::LoadStoreAcquireRelease { size, load, ordered: true, rt, rn } if size != MemSize::Q => {
                 self.ld_sp(RAX, rn);
                 if load {
                     // x86 loads already have acquire semantics.
-                    self.mem_access(size, MemKind::Load, Mem::base(R64(RAX)), rt);
+                    self.load(size, MemKind::Load, Mem::base(R64(RAX)), rt);
                 } else {
                     // Release store followed by acquire load must not reorder (RCsc): use xchg.
                     self.ld(RDX, rt);
@@ -1348,7 +1421,8 @@ impl Gen {
                 );
                 if load {
                     self.ld_sp(RAX, rn);
-                    self.mem_access(size, MemKind::Load, Mem::base(R64(RAX)), rt); // value stays in RDX
+                    self.load_to(size, MemKind::Load, Mem::base(R64(RAX)), RDX); // value stays in RDX
+                    self.st(RDX, rt);
                     self.c.mov_mr(xaddr, R64(RAX));
                     self.c.mov_mr(xlo, R64(RDX));
                     self.c.mov_mi(xsize, tachyon_x86emit::Width::Q, bytes);
@@ -1385,8 +1459,7 @@ impl Gen {
                     return None;
                 }
                 let m = self.address_reg(rm, extend, shift, rn)?;
-                self.c.lea_r64(R64(RSI), m);
-                self.fp_xfer(size, kind == MemKind::Load, 0, rt);
+                self.fp_xfer(size, kind == MemKind::Load, m, rt);
                 Some(false)
             }
             Insn::CondCompare { sf, sub, is_imm, imm5, rm, cond, nzcv, rn } => {
@@ -1640,18 +1713,18 @@ impl Gen {
                 Some(true)
             }
             Insn::CompareBranch { nz, sf, rt, offset } => {
-                self.ld(RAX, rt);
-                w2!(self, sf, test_rr, RAX, RAX);
+                let h = self.src(RAX, rt);
+                w2!(self, sf, test_rr, h, h);
                 self.branch(if nz { X::NE } else { X::E }, pc, offset);
                 Some(true)
             }
             Insn::TestBranch { nz, bit, rt, offset } => {
-                self.ld(RAX, rt);
+                let h = self.src(RAX, rt);
                 if bit < 31 {
-                    self.c.test_ri(R32(RAX), 1i64 << bit);
+                    self.c.test_ri(R32(h), 1i64 << bit);
                 } else {
                     self.imm64(RCX, 1u64 << bit);
-                    self.c.test_rr(R64(RAX), R64(RCX));
+                    self.c.test_rr(R64(h), R64(RCX));
                 }
                 self.branch(if nz { X::NE } else { X::E }, pc, offset);
                 Some(true)
@@ -2023,17 +2096,18 @@ impl Gen {
         if !matches!(extend, E::Uxtw | E::Sxtw | E::Uxtx | E::Sxtx) {
             return None;
         }
-        self.ld(RCX, rm);
-        match extend {
-            E::Uxtw => self.c.mov_rr(R32(RCX), R32(RCX)),
-            E::Sxtw => self.c.movsxd_r64_r32(R64(RCX), R32(RCX)),
-            _ => {}
-        }
+        let from = self.src(RCX, rm);
+        let index = match extend {
+            E::Uxtw => { self.c.mov_rr(R32(RCX), R32(from)); RCX }
+            E::Sxtw => { self.c.movsxd_r64_r32(R64(RCX), R32(from)); RCX }
+            _ if shift > 3 => { if from != RCX { self.c.mov_rr(R64(RCX), R64(from)); } RCX }
+            _ => from,
+        };
         if shift > 3 {
             self.c.shl_ri(R64(RCX), shift);
         }
-        self.ld_sp(RSI, rn);
-        Some(Mem::base_index(R64(RSI), R64(RCX), if shift > 3 { 1 } else { 1 << shift }))
+        let base = self.base(rn);
+        Some(Mem::base_index(R64(base), R64(index), if shift > 3 { 1 } else { 1 << shift }))
     }
 
     fn vlane(r: u8, index: u8, elem: ElemSize) -> Mem {
@@ -2066,10 +2140,9 @@ impl Gen {
         }
     }
 
-    /// Move an FP/SIMD register to/from memory at `[RSI + disp]`. Narrow loads zero the rest of the
+    /// Move an FP/SIMD register to/from memory at `m`. Narrow loads zero the rest of the
     /// 128-bit register. Clobbers RDX, xmm0.
-    fn fp_xfer(&mut self, size: MemSize, load: bool, disp: i32, rt: u8) {
-        let m = Mem::base_disp(R64(RSI), disp);
+    fn fp_xfer(&mut self, size: MemSize, load: bool, m: Mem, rt: u8) {
         let x = Xmm(0);
         // Whole registers at once: a register written in two halves cannot be forwarded to the
         // 128-bit load of the next vector instruction.
@@ -2093,64 +2166,61 @@ impl Gen {
         }
     }
 
-    /// RSI = base for immediate-offset forms; returns the displacement of the access from it.
-    fn address(&mut self, mode: AddrMode, offset: i32, rn: u8) -> i32 {
-        self.ld_sp(RSI, rn);
+    /// A host register with xn or sp as an address, RSI if it has to be loaded.
+    fn base(&mut self, rn: u8) -> u8 {
+        match pin(if rn == 31 { SP_KEY } else { rn }) {
+            Some(h) => h,
+            None => { self.ld_sp(RSI, rn); RSI }
+        }
+    }
+    /// For immediate-offset forms: the base register and the displacement of the access from it.
+    fn address(&mut self, mode: AddrMode, offset: i32, rn: u8) -> (u8, i32) {
+        let b = self.base(rn);
         match mode {
             AddrMode::PreIndex => {
-                self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RSI), offset));
-                0
+                self.c.lea_r64(R64(b), Mem::base_disp(R64(b), offset));
+                (b, 0)
             }
-            AddrMode::PostIndex => 0,
-            _ => offset,
+            AddrMode::PostIndex => (b, 0),
+            _ => (b, offset),
         }
     }
     /// After the access: store the updated base, if the form has one.
-    fn write_back(&mut self, mode: AddrMode, offset: i32, rn: u8) {
+    fn write_back(&mut self, mode: AddrMode, offset: i32, rn: u8, b: u8) {
         match mode {
-            AddrMode::PreIndex => self.st_sp(RSI, rn),
+            AddrMode::PreIndex => self.st_sp(b, rn),
             AddrMode::PostIndex => {
-                self.c.lea_r64(R64(RSI), Mem::base_disp(R64(RSI), offset));
-                self.st_sp(RSI, rn);
+                self.c.lea_r64(R64(b), Mem::base_disp(R64(b), offset));
+                self.st_sp(b, rn);
             }
             _ => {}
         }
     }
-
-    /// Load/store through `m` (address already in RSI). Stores take their value from RDX.
-    fn mem_access(&mut self, size: MemSize, kind: MemKind, m: Mem, rt: u8) {
-        match kind {
-            MemKind::Store => match size {
-                MemSize::B => self.c.mov_mr(m, R8(RDX)),
-                MemSize::H => self.c.mov_mr(m, R16(RDX)),
-                MemSize::W => self.c.mov_mr(m, R32(RDX)),
-                _ => self.c.mov_mr(m, R64(RDX)),
-            },
-            MemKind::Load => {
-                match size {
-                    MemSize::B => self.c.movzx_r32_m8(R32(RDX), m),
-                    MemSize::H => self.c.movzx_r32_m16(R32(RDX), m),
-                    MemSize::W => self.c.mov_rm(R32(RDX), m),
-                    _ => self.c.mov_rm(R64(RDX), m),
-                }
-                self.st(RDX, rt);
-            }
-            MemKind::LoadS32 => {
-                match size {
-                    MemSize::B => self.c.movsx_r32_m8(R32(RDX), m),
-                    _ => self.c.movsx_r32_m16(R32(RDX), m),
-                }
-                self.st(RDX, rt);
-            }
-            MemKind::LoadS64 => {
-                match size {
-                    MemSize::B => self.c.movsx_r64_m8(R64(RDX), m),
-                    MemSize::H => self.c.movsx_r64_m16(R64(RDX), m),
-                    _ => self.c.movsxd_r64_m32(R64(RDX), m),
-                }
-                self.st(RDX, rt);
-            }
-            MemKind::Prefetch => {}
+    /// Load xt or wt through `m` straight into its host register if it has one.
+    fn load(&mut self, size: MemSize, kind: MemKind, m: Mem, rt: u8) {
+        let d = self.dst(RDX, rt);
+        self.load_to(size, kind, m, d);
+        self.st(d, rt);
+    }
+    fn store_from(&mut self, size: MemSize, m: Mem, v: u8) {
+        match size {
+            MemSize::B => self.c.mov_mr(m, R8(v)),
+            MemSize::H => self.c.mov_mr(m, R16(v)),
+            MemSize::W => self.c.mov_mr(m, R32(v)),
+            _ => self.c.mov_mr(m, R64(v)),
+        }
+    }
+    fn load_to(&mut self, size: MemSize, kind: MemKind, m: Mem, d: u8) {
+        match (kind, size) {
+            (MemKind::Load, MemSize::B) => self.c.movzx_r32_m8(R32(d), m),
+            (MemKind::Load, MemSize::H) => self.c.movzx_r32_m16(R32(d), m),
+            (MemKind::Load, MemSize::W) => self.c.mov_rm(R32(d), m),
+            (MemKind::Load, _) => self.c.mov_rm(R64(d), m),
+            (MemKind::LoadS32, MemSize::B) => self.c.movsx_r32_m8(R32(d), m),
+            (MemKind::LoadS32, _) => self.c.movsx_r32_m16(R32(d), m),
+            (_, MemSize::B) => self.c.movsx_r64_m8(R64(d), m),
+            (_, MemSize::H) => self.c.movsx_r64_m16(R64(d), m),
+            _ => self.c.movsxd_r64_m32(R64(d), m),
         }
     }
 }
@@ -2227,6 +2297,8 @@ impl Jit {
             host_stub: 0,
             second_stub: 0,
             lookup_stub: 0,
+            leave_stub: 0,
+            step_stub: 0,
             enter: not_yet,
             last_end: 0,
         };
@@ -2235,18 +2307,14 @@ impl Jit {
     }
 
     fn gen(&self, stop: Option<u64>) -> Gen {
-        let mut c = Code::new();
-        let exit = c.new_label();
         Gen {
             exits: Vec::new(),
-            seconds: Vec::new(),
-            lookups: Vec::new(),
+            shared: Vec::new(),
             cold: Vec::new(),
             fpcr_ok: false,
             fwd: None,
             skip: 0,
-            c,
-            exit,
+            c: Code::new(),
             lzcnt: self.lzcnt,
             ibtc: self.ibtc.as_ptr() as u64,
             sse41: self.sse41,
@@ -2259,12 +2327,20 @@ impl Jit {
 
     fn emit_stubs(&mut self) {
         let mut g = self.gen(None);
-        g.c.push_r64(R64::RBX);
+        for r in [3, 5, 12, 13, 14, 15] { g.c.push_r64(R64(r)); }
+        g.c.sub_ri(R64(4), 8); // aligned for calls
         g.c.lea_r64(R64::RBX, Mem::base_disp(R64::RDI, BIAS));
+        g.read_pins();
         g.c.jmp_r64(R64::RSI);
         let enter = self.install(g, None).1;
         // SAFETY: the code just written takes and returns what `Enter` says.
         self.enter = unsafe { std::mem::transmute::<*mut u8, Enter>(enter) };
+        let mut g = self.gen(None);
+        g.write_pins();
+        g.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
+        g.leave();
+        self.leave_stub = self.install(g, None).1 as u64;
+        self.emit_step_stub();
         let mut g = self.gen(None);
         let miss = g.c.new_label();
         g.c.cmp_rm(R64(RAX), Mem::base_disp(R64(RDX), 16));
@@ -2279,23 +2355,45 @@ impl Jit {
         self.emit_host_stub();
     }
 
+    fn emit_step_stub(&mut self) {
+        let mut g = self.gen(None);
+        let exit = g.c.new_label();
+        g.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
+        g.write_pins();
+        g.c.lea_r64(R64::RDI, cpu_mem(0));
+        g.c.movabs_r64(R64::RAX, jit_step as *const () as usize as i64);
+        g.c.sub_ri(R64(4), 8);
+        g.c.call_r64(R64::RAX);
+        g.c.add_ri(R64(4), 8);
+        g.c.test_rr(R32(RAX), R32(RAX));
+        g.c.jcc_label(X::NE, exit);
+        g.read_pins();
+        g.c.ret();
+        g.c.bind_label(exit);
+        g.c.add_ri(R64(4), 8); // the block that called
+        g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
+        g.leave();
+        self.step_stub = self.install(g, None).1 as u64;
+    }
+
     /// Code that calls the host function whose address is in RAX and goes on in the guest where it
     /// returns to, without passing through the dispatcher.
     fn emit_host_stub(&mut self) {
         let mut g = self.gen(None);
         g.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
+        g.write_pins();
         g.c.lea_r64(R64::RDI, cpu_mem(0));
         g.c.movabs_r64(R64::RSI, &*self.epoch as *const u64 as i64);
         g.c.movabs_r64(R64::RAX, jit_host_call as *const () as usize as i64);
         g.c.call_r64(R64::RAX);
         g.c.test_rr(R32(RAX), R32(RAX));
         g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
-        let exit = g.exit;
+        let exit = g.c.new_label();
         g.c.jcc_label(X::NE, exit);
+        g.read_pins();
         g.return_exit();
         g.c.bind_label(exit);
-        g.c.pop_r64(R64::RBX);
-        g.c.ret();
+        g.leave();
         self.host_stub = self.install(g, None).1 as u64;
     }
 
@@ -2310,9 +2408,13 @@ impl Jit {
         unsafe {
             std::ptr::copy_nonoverlapping(near.as_ptr(), a.rw, near.len());
             std::ptr::copy_nonoverlapping(rest.as_ptr(), far.rw, rest.len());
-            let stubs = g.seconds.iter().map(|&at| (at, self.second_stub))
-                .chain(g.lookups.iter().map(|&at| (at, self.lookup_stub)));
-            for (at, stub) in stubs {
+            for &(at, to) in &g.shared {
+                let stub = match to {
+                    Shared::Second => self.second_stub,
+                    Shared::Lookup => self.lookup_stub,
+                    Shared::Leave => self.leave_stub,
+                    Shared::Step => self.step_stub,
+                };
                 assert!(at + 4 <= split || at >= split);
                 let (rw, rx) = if at < split { (a.rw.add(at), a.rx.add(at)) } else { (far.rw.add(at - split), far.rx.add(at - split)) };
                 Self::patch(Site { rw, rx }, stub);
@@ -2445,8 +2547,7 @@ impl Jit {
                     // An instruction that may redirect control ends the block after running.
                     if matches!(insn, Insn::Eret | Insn::Undefined(_)) {
                         g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
-                        g.c.pop_r64(R64::RBX);
-                        g.c.ret();
+                        g.epilogue_with_rax();
                         ended = true;
                         break;
                     }
@@ -2461,12 +2562,6 @@ impl Jit {
         self.last_end = pc + 4;
         let split = g.c.len();
         g.emit_cold();
-        // Shared early-exit path: the interpreter left cpu.pc as it should be.
-        let exit = g.exit;
-        g.c.bind_label(exit);
-        g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
-        g.c.pop_r64(R64::RBX);
-        g.c.ret();
         let exits = std::mem::take(&mut g.exits);
         let (rw, rx) = self.install(g, Some(split));
         self.translated += 1;

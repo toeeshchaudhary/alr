@@ -17,7 +17,7 @@ import java.util.Map;
  * The activity task manager's back stack: which activity is on screen, and what happens when one
  * finishes. A finished activity is destroyed, its result goes to the activity that asked for it, and
  * the one below is on screen again. The last activity stays: there is no launcher to return to, and
- * a splash activity may finish before the next one has been started.
+ * a splash activity may finish before the next one has been started. ALR_CLOSE_WHEN_DONE ends the app instead.
  */
 final class BackStack {
     private static final String TAG = "ALRMini";
@@ -139,6 +139,8 @@ final class BackStack {
         e.finished = true;
         if (e.resultTo != null && e.request >= 0) MiniRuntime.mainHandler().post(() -> deliver(e, code, data));
         if (topEntry() != e) destroyLater(e);
+        else if (System.getenv("ALR_CLOSE_WHEN_DONE") != null) // started for this one screen
+            MiniRuntime.mainHandler().postDelayed(() -> { if (top() == token) System.exit(0); }, 1500);
         return true;
     }
 

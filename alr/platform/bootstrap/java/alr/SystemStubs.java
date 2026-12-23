@@ -386,6 +386,25 @@ final class SystemStubs {
                 reply.writeInt(permission(perm, owner));
                 return true;
             }
+            case "getComponentEnabledSetting": { // (component, userId)
+                int state = ServiceBinding.enabledSetting(data.readTypedObject(ComponentName.CREATOR));
+                reply.writeNoException();
+                reply.writeInt(state);
+                return true;
+            }
+            case "setComponentEnabledSetting": { // (component, newState, flags, userId, callingPackage)
+                ServiceBinding.setEnabled(data.readTypedObject(ComponentName.CREATOR), data.readInt());
+                reply.writeNoException();
+                return true;
+            }
+            case "setComponentEnabledSettings": { // (List<ComponentEnabledSetting>, userId, callingPackage)
+                Class<?> type = Class.forName("android.content.pm.PackageManager$ComponentEnabledSetting");
+                List<?> all = data.createTypedArrayList((android.os.Parcelable.Creator<?>) type.getField("CREATOR").get(null));
+                for (Object s : all) if (type.getMethod("getComponentName").invoke(s) instanceof ComponentName c)
+                    ServiceBinding.setEnabled(c, (Integer) type.getMethod("getEnabledState").invoke(s));
+                reply.writeNoException();
+                return true;
+            }
             case "checkUidPermission": { // (permName, uid)
                 String perm = data.readString();
                 int uid = data.readInt();
@@ -570,11 +589,12 @@ final class SystemStubs {
             case "getRunningAppProcesses": {
                 List<android.app.ActivityManager.RunningAppProcessInfo> all = new ArrayList<>();
                 all.add(process(pkg, android.os.Process.myPid()));
-                if (ServiceBinding.providerCaller()) ServiceBinding.providerProcesses().forEach((pid, name) -> {
-                    android.app.ActivityManager.RunningAppProcessInfo gms = process(MiniRuntime.GMS_PACKAGE, pid);
-                    gms.processName = name;
-                    all.add(gms);
-                });
+                for (String owner : ServiceBinding.providerCaller() ? List.of(pkg, MiniRuntime.GMS_PACKAGE) : List.of(pkg))
+                    ServiceBinding.sideProcesses(owner).forEach((pid, name) -> {
+                        android.app.ActivityManager.RunningAppProcessInfo side = process(owner, pid);
+                        side.processName = name;
+                        all.add(side);
+                    });
                 reply.writeNoException();
                 reply.writeTypedList(all, 1);
                 return true;
@@ -583,6 +603,7 @@ final class SystemStubs {
                 boolean gms = ServiceBinding.providerCaller();
                 android.app.ActivityManager.RunningAppProcessInfo info = process(
                         gms ? MiniRuntime.GMS_PACKAGE : pkg, Binder.getCallingPid());
+                if (ServiceBinding.sideProcess() != null) info.processName = ServiceBinding.sideProcess();
                 info.lastTrimLevel = 0;
                 reply.writeNoException();
                 reply.writeTypedObject(info, 1);
@@ -928,7 +949,6 @@ final class SystemStubs {
         {"netstats", "android.net.INetworkStatsService"},
         {"overlay", "android.content.om.IOverlayManager"},
         {"graphicsstats", "android.view.IGraphicsStats"},
-        {"wifi", "android.net.wifi.IWifiManager"},
         {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
         {"phone", "com.android.internal.telephony.ITelephony"},
         {"location", "android.location.ILocationManager"},
@@ -936,7 +956,6 @@ final class SystemStubs {
         {"usagestats", "android.app.usage.IUsageStatsManager"},
         {"accessibility", "android.view.accessibility.IAccessibilityManager"},
         {"vibrator_manager", "android.os.IVibratorManagerService"},
-        {"account", "android.accounts.IAccountManager"},
         {"trust", "android.app.trust.ITrustManager"},
         {"media_router", "android.media.IMediaRouterService"},
         {"media.camera", "android.hardware.ICameraService"},
@@ -1071,6 +1090,32 @@ final class SystemStubs {
         add.invoke(null, "restrictions", restrictions());
         add.invoke(null, "auth", auth());
         add.invoke(null, "batteryproperties", battery());
+        // Apps are told that they are on Wi-Fi, so there has to be a connection, if one without a name or address.
+        add.invoke(null, "wifi", service("wifi", "android.net.wifi.IWifiManager", (m, data, reply) -> {
+            switch (m) {
+                case "getConnectionInfo":
+                    reply.writeNoException();
+                    reply.writeTypedObject(new android.net.wifi.WifiInfo.Builder().build(), 1);
+                    return true;
+                case "getDhcpInfo":
+                    reply.writeNoException();
+                    reply.writeTypedObject(new android.net.DhcpInfo(), 1);
+                    return true;
+                case "getWifiEnabledState":
+                    reply.writeNoException();
+                    reply.writeInt(android.net.wifi.WifiManager.WIFI_STATE_ENABLED);
+                    return true;
+                default: return false;
+            }
+        }));
+        // Undoing updates: there is never anything to undo.
+        add.invoke(null, "rollback", service("rollback", "android.content.rollback.IRollbackManager", (m, data, reply) -> {
+            if (!m.equals("getAvailableRollbacks") && !m.equals("getRecentlyCommittedRollbacks")) return false;
+            reply.writeNoException();
+            writeSlice(reply, List.of());
+            return true;
+        }));
+        add.invoke(null, "account", service("account", "android.accounts.IAccountManager", Accounts.SELF));
         add.invoke(null, "storagestats", storageStats());
         add.invoke(null, "servicediscovery", discovery());
         add.invoke(null, "uimode", uiMode());

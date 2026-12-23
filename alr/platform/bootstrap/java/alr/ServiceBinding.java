@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ComponentInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.os.Binder;
@@ -26,8 +27,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Services and manifest receivers of the packages that run here: the hosted app and, when staged, microG in
- * processes of its own. A package reaches all of its own components; another package's only when they are exported
+ * Services and manifest receivers of the packages that run here: the hosted app, in the processes its manifest asks
+ * for, and, when staged, microG in processes of its own. A package reaches all of its own components; another package's only when they are exported
  * and the caller holds the permission they ask for. Isolated services are IsolatedServices' business.
  */
 final class ServiceBinding {
@@ -96,6 +97,7 @@ final class ServiceBinding {
     private static final Map<String, Record> RECORDS = new LinkedHashMap<>(); // also the lock for all state
 
     static void init(String app) {
+        loadEnabled();
         PROCS.put(app, new Proc(app, new File("/data/alr-framework/components.tsv")));
         if (!MiniRuntime.microgStaged()) return;
         Proc gms = new Proc(MiniRuntime.GMS_PACKAGE, new File(MiniRuntime.GMS_DIR, "components.tsv"));
@@ -103,26 +105,46 @@ final class ServiceBinding {
         PROCS.put(gms.name, gms);
     }
 
-    /** The microG process that is calling, or null. */
-    static String providerProcess() {
+    private static Proc callerProc() {
         int pid = Binder.getCallingPid();
-        for (Proc p : PROCS.values()) if (p.pid == pid) return p.name;
+        for (Proc p : PROCS.values()) if (p.pid == pid) return p;
         return null;
     }
 
-    static boolean providerCaller() { return providerProcess() != null; }
+    /** The calling process, unless it is the app's main one: a process of microG or another one of the app. */
+    static String sideProcess() {
+        Proc p = callerProc();
+        return p == null ? null : p.name;
+    }
 
-    /** microG's processes by pid. */
-    static Map<Integer, String> providerProcesses() {
+    /** Is microG calling? */
+    static boolean providerCaller() {
+        Proc p = callerProc();
+        return p != null && p.pkg.equals(MiniRuntime.GMS_PACKAGE);
+    }
+
+    /** Is the app calling, from whichever of its processes? */
+    static boolean appCaller() {
+        Proc p = callerProc();
+        return p == null ? Binder.getCallingPid() == android.os.Process.myPid() : p.pkg.equals(SystemStubs.pkg);
+    }
+
+    /** The processes of `pkg` by pid, without the app's main one. */
+    static Map<Integer, String> sideProcesses(String pkg) {
         Map<Integer, String> all = new HashMap<>();
-        for (Proc p : PROCS.values()) if (p.pid != 0) all.put(p.pid, p.name);
+        for (Proc p : PROCS.values()) if (p.pid != 0 && p.pkg.equals(pkg)) all.put(p.pid, p.name);
         return all;
     }
 
-    /** Which of microG's processes hosts a component. DroidGuard's ("unstable") has to be a separate one: its
-     *  main thread waits for replies that come in on the main process's. The others live in the main process,
-     *  as all of the app's do. */
+    /** Which process hosts a component. The app's are where its manifest puts them (activities aside: there is one
+     *  window, in the main process). Of microG's, DroidGuard's ("unstable") has to be a separate one: its main thread
+     *  waits for replies that come in on the main process's. The others live in microG's main process. */
     static String processOf(ComponentInfo info) {
+        if (info.packageName.equals(SystemStubs.pkg)) {
+            String name = info.processName;
+            if (name == null || name.equals(info.packageName) || name.equals(MiniRuntime.hostedProcess)) return info.packageName;
+            return name.startsWith(info.packageName + ":") ? name : info.packageName + ":" + name;
+        }
         return info.packageName.equals(MiniRuntime.GMS_PACKAGE) && info.processName != null
                 && info.processName.endsWith(".unstable") ? info.processName : info.packageName;
     }
@@ -131,8 +153,9 @@ final class ServiceBinding {
     private static Proc proc(ComponentInfo info) {
         return PROCS.computeIfAbsent(processOf(info), name -> {
             Proc p = new Proc(PROCS.get(info.packageName), name);
-            ProcessBuilder pb = IsolatedServices.sibling("--microg-service");
-            pb.environment().keySet().removeAll(List.of("ALR_PROCESS_UID", "ALR_PRIVATE_DATA", "ALR_SPLIT_NAMES"));
+            boolean gms = p.pkg.equals(MiniRuntime.GMS_PACKAGE);
+            ProcessBuilder pb = IsolatedServices.sibling(gms ? "--microg-service" : "--app-process");
+            if (gms) pb.environment().keySet().removeAll(List.of("ALR_PROCESS_UID", "ALR_PRIVATE_DATA", "ALR_SPLIT_NAMES"));
             try {
                 Process process = pb.start();
                 p.pid = IsolatedServices.pid(process);
@@ -140,7 +163,7 @@ final class ServiceBinding {
                 Thread reaper = new Thread(() -> {
                     try { Log.i(TAG, name + " ended with " + process.waitFor()); } catch (InterruptedException ignored) {}
                     died(p);
-                }, "alr-microg-" + p.pid);
+                }, "alr-process-" + p.pid);
                 reaper.setDaemon(true);
                 reaper.start();
             } catch (Exception e) {
@@ -150,6 +173,9 @@ final class ServiceBinding {
             return p;
         });
     }
+
+    /** Have the process of a component running, for what it publishes. */
+    static void start(ComponentInfo info) { proc(info); }
 
     static String callerPackage() { return providerCaller() ? MiniRuntime.GMS_PACKAGE : SystemStubs.pkg; }
 
@@ -206,6 +232,45 @@ final class ServiceBinding {
         return null;
     }
 
+    /** What packages switched on or off of their own components; the app's choices last. */
+    private static final Map<String, Integer> ENABLED = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static File enabledFile() {
+        String dir = System.getenv("ALR_PRIVATE_DATA");
+        return dir == null ? null : new File(dir, ".alr-components");
+    }
+
+    private static void loadEnabled() {
+        File file = enabledFile();
+        if (file == null || !file.isFile()) return;
+        try {
+            for (String line : java.nio.file.Files.readAllLines(file.toPath())) {
+                int at = line.lastIndexOf(' ');
+                if (at > 0) ENABLED.put(line.substring(0, at), Integer.parseInt(line.substring(at + 1)));
+            }
+        } catch (Exception e) { Log.w(TAG, "cannot read which components are on: " + e); }
+    }
+
+    static int enabledSetting(ComponentName c) {
+        return c == null ? 0 : ENABLED.getOrDefault(c.flattenToString(), 0);
+    }
+
+    static synchronized void setEnabled(ComponentName c, int state) {
+        if (c == null || !c.getPackageName().equals(callerPackage())) throw new SecurityException("not the caller's: " + c);
+        Integer old = state == 0 ? ENABLED.remove(c.flattenToString()) : ENABLED.put(c.flattenToString(), state);
+        File file = enabledFile();
+        if (file == null || (old == null ? 0 : old) == state || !c.getPackageName().equals(SystemStubs.pkg)) return;
+        StringBuilder all = new StringBuilder();
+        ENABLED.forEach((name, on) -> {
+            if (name.startsWith(SystemStubs.pkg + "/")) all.append(name).append(' ').append(on).append('\n');
+        });
+        try {
+            java.nio.file.Path draft = new File(file + ".new").toPath();
+            java.nio.file.Files.write(draft, all.toString().getBytes());
+            java.nio.file.Files.move(draft, file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception e) { Log.w(TAG, "cannot keep which components are on: " + e); }
+    }
+
     /** The components an intent names or, within the package it names, matches by action. */
     private static List<ComponentInfo> find(String kind, Intent intent, String caller) {
         List<ComponentInfo> found = new ArrayList<>();
@@ -218,7 +283,9 @@ final class ServiceBinding {
                 : p.actions.getOrDefault(kind + " " + intent.getAction(), List.of());
         for (String cls : classes) {
             ComponentInfo info = component(kind, pkg, cls);
-            if (info == null || !info.enabled || !info.applicationInfo.enabled) continue;
+            if (info == null || !info.applicationInfo.enabled) continue;
+            int setting = enabledSetting(new ComponentName(pkg, cls));
+            if (setting == 0 ? !info.enabled : setting != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) continue;
             boolean service = info instanceof ServiceInfo;
             if (service && (((ServiceInfo) info).flags & ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) continue;
             String permission = service ? ((ServiceInfo) info).permission : ((ActivityInfo) info).permission;
@@ -348,6 +415,11 @@ final class ServiceBinding {
     /** Bind to a service of the hosted app, for ALR itself. */
     static boolean bindOwn(Intent intent, IBinder connection) {
         return bind(intent, connection, BIND_AUTO_CREATE, null, SystemStubs.pkg);
+    }
+
+    /** Bind to a service of microG, for ALR itself. */
+    static boolean bindGoogle(Intent intent, IBinder connection) {
+        return PROCS.containsKey(MiniRuntime.GMS_PACKAGE) && bind(intent, connection, BIND_AUTO_CREATE, null, MiniRuntime.GMS_PACKAGE);
     }
 
     /** The hosted app's own activity for an intent that names only an action, or null. Not for what other

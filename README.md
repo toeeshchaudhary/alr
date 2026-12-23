@@ -1,47 +1,61 @@
 # ALR
 
-**Android apps on Linux.** No phone, no emulator, no virtual machine.
+[![ALR: Android apps on Linux. App screens fly out of an empty phone.](assets/hero.webp)](https://github.com/toeeshchaudhary/alr)
 
-ALR runs unmodified APKs as ordinary Linux processes. The app gets Android 16's own ART, Bionic and
-framework code. Everything a phone would add around them (window, GPU, sound, input, network,
-Google services) is connected to the Linux desktop.
+ALR runs unmodified APKs as ordinary Linux processes, on Android 16's own runtime and framework code. What a phone
+would add around them (screen, GPU, sound, touch, network, Google services) comes from your desktop. Apps made only
+for ARM phones run too, through ALR's own translator.
 
-```text
- APK ───●──────────●──────────────●─────────────●──────────────●─── window
-     verify     install     Android 16      Vulkan, sound,   Wayland
-     signature  registry    ART + framework input, network
-                                 │
-                                 └── Tachyon: ARM64 code on x86-64
+```sh
+alr install markor              # from F-Droid
+alr run net.gsantner.markor     # opens in a window
 ```
+
+[What runs](#what-runs) · [Set up](#set-up) · [Use](#use) · [Google Play](#google-play) · [Settings](#settings) ·
+[When something breaks](#when-something-breaks) · [How it works](#how-it-works) · [Limits](#limits)
+
+> **Version 0.1, under development.** Built and tested on one computer: Arch Linux, Hyprland, Ryzen 3 3300X, GTX 1060.
+> Other GPUs and distributions should work but have not been tried. Reports are welcome.
 
 ## What runs
 
+![Frames from 26 Android apps running in ALR](assets/apps.webp)
+
 | | |
 |---|---|
-| **F-Droid** | The official client. Browse, search, download, install and open apps from it |
-| **YouTube** | Home, search, video with sound, rotation, full screen. Google ends playback after about 40 s, see [Limits](#limits) |
-| **Zenless Zone Zero** | ARM64-only Unity game: login, open world, 30 fps (its own cap) at 1080p on a GTX 1060 |
-| **Torch Client** | ARM64-only native Vulkan game |
-| **Apps from F-Droid** | These start and work at a first look: Aegis, AntennaPod, Aurora Store, Breezy Weather, DAVx⁵, KeePassDX, KOReader, Markor, Organic Maps, Termux, Tusky, VLC |
-| **Games from F-Droid** | The same: Luanti, Mindustry, Shattered Pixel Dungeon, Unciv |
+| **Everyday apps** | Aegis, AntennaPod, AnkiDroid, Breezy Weather, DAVx⁵, DuckDuckGo, KeePassDX, KOReader, LibreTorrent, Librera, Markor, Organic Maps, OsmAnd, Pachli, Termux, Tusky, VLC |
+| **Open-source games** | Luanti, Mindustry, Shattered Pixel Dungeon, Unciv |
+| **Zenless Zone Zero** | ARM-only Unity game. Login and open world at 1080p, about 45 fps on highest settings |
+| **Torch Client** | ARM-only game drawn with Vulkan |
+| **YouTube** | Home, search, video with sound, full screen. Google ends playback after about 40 seconds |
+| **App stores** | F-Droid and Aurora Store. F-Droid installs and opens apps from inside its own app |
+| **Google Play** | New: Google's own store starts and reaches its sign-in screen. Installing from it is untested |
+| **Not yet** | Firefox crashes while starting |
+
+![Zenless Zone Zero in ALR, open world at 1080p](site/img/zzz.webp)
+
+The everyday apps and games start, draw and stay up in repeated tests. Not every feature of each has been tried.
 
 ## Set up
 
-An x86-64 Linux desktop with Wayland and a Vulkan driver. You need Rust with `rust-src`, GCC, a JDK,
-Python 3, `curl`, `e2fsprogs` and the Vulkan headers and loader. On Arch:
+**You need** an x86-64 Linux desktop with Wayland, a Vulkan driver and about 10 GB of free space. On Arch:
 
 ```sh
 sudo pacman -S --needed rust rust-src gcc jdk-openjdk python curl e2fsprogs vulkan-headers vulkan-icd-loader
 ```
 
-Then one script. It downloads Google's public Android 16 system image and builds ALR against it. It
-does not need root, and everything it makes is in `~/.cache/alr` and `alr/target`.
+On other distributions: Rust with `rust-src`, GCC, a JDK, Python 3, `curl`, `e2fsprogs`, and the Vulkan headers and loader.
+
+**Then one script.** It downloads Google's public Android 16 image (0.8 GB) and builds ALR against it. It does not need
+root, and what it makes stays in `~/.cache/alr` and `alr/target`.
 
 ```sh
 git clone https://github.com/toeeshchaudhary/alr.git && cd alr
 scripts/setup.sh
 export PATH="$PWD/alr/target/release:$PATH"
 ```
+
+`alr doctor` tells you whether your computer has what ALR needs.
 
 ## Use
 
@@ -59,7 +73,7 @@ alr uninstall net.gsantner.markor                  # keeps its data; --purge rem
 `alr run` picks what the app needs: the GPU, sound, the network if the app declares it, and Tachyon
 if it only ships ARM64 code. One app runs at a time.
 
-### Apps from F-Droid
+### F-Droid
 
 [F-Droid](https://f-droid.org) has about 5,000 free apps. Use it from the terminal, or through its own app.
 
@@ -95,6 +109,33 @@ desktop's menu. Pressing Open closes the store and starts the app.
 | `F1` | edit on-screen controls: bind keys, mouse and gamepad to places on the screen |
 | `F2` | controls on or off |
 | `Right Shift` + `F12` | frame rate overlay (after `scripts/fetch-mangohud.sh`) |
+
+### Google services
+
+ALR contains no Google code. Apps that need Google Play services can use
+[microG](https://microg.org), which runs unmodified in processes of its own:
+
+```sh
+alr config microg=/path/to/com.google.android.gms.apk microg_sha256=$(sha256sum /path/to/com.google.android.gms.apk | cut -d' ' -f1)
+```
+
+### Google Play
+
+Once microG is set as above, `alr play` opens Google's own Play Store. The first time it fetches the store from the Android 16
+emulator image that Google offers for download (1.8 GB, needs `erofs-utils` 1.9), checks Google's signature and asks you
+to sign in on Google's page.
+
+```sh
+alr play            # open the store; signs in first when needed
+alr play signin     # another go at signing in
+alr play signout    # forget the account and the store's data
+```
+
+- **Your account stays with the store.** It is kept in a folder that is only there for microG's sign-in screen and a
+  Play Store signed by Google. Every other app gets a microG without an account. This rests on the sandbox, see
+  [Isolation](#isolation); a second Google account for this is the careful choice.
+- **Google sees an uncertified device.** It may ask you to register it at
+  [google.com/android/uncertified](https://www.google.com/android/uncertified), and hides apps that insist on a certified one.
 
 ## Settings
 
@@ -162,16 +203,22 @@ Apps reach the rest of your desktop only through you:
 The app forgets picked files when it closes. An app's own clipboard is separate from the desktop's.
 This uses `zenity` or `kdialog`, `xdg-utils`, `wl-clipboard` and `libnotify`. Without one of them, only that part is missing.
 
-### Google services
+## When something breaks
 
-ALR contains no Google code. Apps that need Google Play services can use
-[microG](https://microg.org), which runs unmodified in processes of its own:
+| | |
+|---|---|
+| Nothing starts | `alr doctor` checks user namespaces, Wayland, the GPU and the Android image |
+| An app closes or stays blank | `alr logs <app> -n 200` shows the end of its last run, in Android's own log |
+| Pictures are wrong or missing | `alr config <app> gpu=false` draws without the GPU. Slow, but it shows where the fault is |
+| A big game is killed | `alr config <app> memory=8192` |
+| It waits for another app | One runs at a time. Close the other window, or `alr stop <app>` |
 
-```sh
-alr config microg=/path/to/com.google.android.gms.apk microg_sha256=$(sha256sum /path/to/com.google.android.gms.apk | cut -d' ' -f1)
-```
+Lines with `unhandled` name system calls ALR does not answer yet. They are the best thing to put in a bug report.
+Remove account names and tokens first.
 
 ## How it works
+
+![Five layers: your app, Android 16, ART and Bionic, ALR, Linux](assets/layers.webp)
 
 | Part | |
 |---|---|
@@ -204,6 +251,7 @@ calls to your GPU driver as your user. Only run apps you would also run on your 
 - **No 32-bit code.** Apps that only ship `armeabi-v7a` or `x86` cannot be installed.
 - **No camera, microphone, Bluetooth, sensors or location.**
 - **No background life.** Alarms, jobs and notifications work while the app is open, and end with it.
+- **Firefox** and possibly other browsers with their own engine crash while starting.
 - **Media:** no recording, subtitles or protected (DRM) video.
 - **YouTube** stops after about 40 seconds. microG gets a playback token, but Google's servers do not accept it.
 - **Play Integrity and anti-cheat.** ALR does not pretend to be a certified phone. Apps that insist on one refuse to run,
@@ -218,17 +266,19 @@ scripts/build-java-helpers.sh                      # after changing alr/platform
 scripts/build-tachyon.sh                           # after changing alr/tachyon
 ```
 
+### The site
+
+`site/` is a plain web page without a build step. To look at it: `python3 -m http.server -d site`.
+
 ### Checking apps
 
 `scripts/fetch-apks.sh` downloads a fixed set of open-source apps. `scripts/corpus.py` starts each one and checks
 that it launches, draws and stays alive, then compares with the last run.
 
-After a run, Android's log is in `~/.cache/alr/android16/sysroot/data/fw-logs.txt`. Lines with `unhandled` name the system
-calls an app made that ALR does not answer yet, which is the first place to look when an app misbehaves.
-
 Notes on performance work, reviews and open gaps are in [`plan/`](plan).
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE). Android, F-Droid, YouTube and Zenless Zone Zero belong to their owners.
+Apache-2.0, see [LICENSE](LICENSE). Android, Google Play, YouTube, F-Droid, Zenless Zone Zero and the apps
+pictured belong to their owners.
 ALR is not affiliated with any of them.
