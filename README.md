@@ -29,12 +29,14 @@ alr run net.gsantner.markor     # opens in a window
 | **Torch Client** | ARM-only game drawn with Vulkan |
 | **YouTube** | Home, search, video with sound, full screen. Google ends playback after about 40 seconds |
 | **App stores** | F-Droid and Aurora Store. F-Droid installs and opens apps from inside its own app |
-| **Google Play** | New: Google's own store starts and reaches its sign-in screen. Installing from it is untested |
+| **Google Play** | New: Google's own store signs in, searches, downloads and installs. Tried with one free app so far (VLC); buying is untested |
 | **Not yet** | Firefox crashes while starting |
 
 ![Zenless Zone Zero in ALR, open world at 1080p](site/img/zzz.webp)
 
-The everyday apps and games start, draw and stay up in repeated tests. Not every feature of each has been tried.
+On 23 December 2026, 267 of 276 apps from F-Droid's categories started, drew and stayed up through some seconds of
+swipes and taps. The nine others need a camera, a flash, sound (off in the test) or another app, have no screen of their
+own, or lack a class they use. Not every feature of each app has been tried.
 
 ## Set up
 
@@ -130,6 +132,9 @@ alr play            # open the store; signs in first when needed
 alr play signin     # another go at signing in
 alr play signout    # forget the account and the store's data
 ```
+
+Install in the store works as on a phone, except that ALR asks you before anything goes in. Open starts the new app and
+closes the store.
 
 - **Your account stays with the store.** It is kept in a folder that is only there for microG's sign-in screen and a
   Play Store signed by Google. Every other app gets a microG without an account. This rests on the sandbox, see
