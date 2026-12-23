@@ -56,6 +56,10 @@ final class BackStack {
         return null;
     }
 
+    static synchronized Activity activityOf(IBinder token) throws Exception {
+        return token == null || find(token) == null ? null : activity(record(token));
+    }
+
     private static synchronized Entry find(Activity a) throws Exception {
         for (Entry e : stack) if (activity(record(e.token)) == a) return e;
         return null;
@@ -102,7 +106,7 @@ final class BackStack {
     }
 
     /**
-     * Activity.requestPermissions(). There is no permission dialog: the answer is what `alr grant` allowed. The
+     * Activity.requestPermissions(). ALR asks the user about what it can give (see Packages.permit). The
      * activity is paused meanwhile as behind the real dialog, since many go on in the onResume that follows.
      */
     static void permissions(Activity a, int request, String[] names) {
@@ -112,9 +116,10 @@ final class BackStack {
                 e.asking = true;
                 pause(e);
             }
-            MiniRuntime.mainHandler().postDelayed(() -> {
+            Packages.permit(names, () -> MiniRuntime.mainHandler().postDelayed(() -> {
                 try {
                     if (e != null) e.asking = false; // show() resumes it
+                    Log.i(TAG, "permission answer for " + a.getClass().getName() + (a.isDestroyed() ? ", which is gone" : ""));
                     if (a.isDestroyed()) return;
                     int[] results = new int[names.length];
                     for (int n = 0; n < names.length; n++) results[n] = SystemStubs.permission(names[n], SystemStubs.pkg);
@@ -123,7 +128,7 @@ final class BackStack {
                     result.putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
                     perform(a, "dispatchRequestPermissionsResult", new Class<?>[] {int.class, Intent.class}, request, result);
                 } catch (Throwable t) { Log.e(TAG, "permission result failed", t); }
-            }, 200);
+            }, 200));
         } catch (Throwable t) { Log.e(TAG, "permission request failed", t); }
     }
 
@@ -141,6 +146,12 @@ final class BackStack {
     static void cancelled(IBinder resultTo, String who, int request) {
         if (resultTo == null || request < 0) return;
         MiniRuntime.mainHandler().post(() -> deliver(new Entry(null, resultTo, who, request), Activity.RESULT_CANCELED, null));
+    }
+
+    /** The result of something outside the app, for the activity that asked. */
+    static void answer(IBinder resultTo, String who, int request, int code, Intent data) {
+        if (resultTo == null || request < 0) return;
+        MiniRuntime.mainHandler().post(() -> deliver(new Entry(null, resultTo, who, request), code, data));
     }
 
     /** Activity.finishAffinity(): the activity and everything below it. */

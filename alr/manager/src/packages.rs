@@ -1,5 +1,7 @@
 //! The package desk: what a running app may ask of the package registry (java/alr/Packages.java).
 //!
+//! It also takes what an app hands to the desktop (handoff.rs).
+//!
 //! App stores install through Android's PackageInstaller. The app only delivers files and requests
 //! into a directory it can write; everything that counts happens on this side: the signature check
 //! and install of `alr install`, and the question to the user, drawn over the window where the app
@@ -9,12 +11,13 @@
 //! entries are opened relative to it, links are never followed, and APKs are copied before they are
 //! looked at.
 
-use crate::{alr_root, cmd_uninstall, install_set, load_record, AppRecord};
+use crate::{alr_root, handoff, save_record, cmd_uninstall, install_set, load_record, AppRecord};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,10 +38,12 @@ pub fn asked() -> Option<(u64, Arc<Prompt>)> { ASKED.lock().unwrap().clone() }
 pub fn answer(id: u64, yes: bool) { *ANSWER.lock().unwrap() = Some((id, yes)); }
 pub fn next_app() -> Option<String> { NEXT.lock().unwrap().take() }
 
+/// For unattended runs. Only the person starting ALR can set this.
+fn confirmed() -> bool { std::env::var("ALR_INSTALL_CONFIRM").as_deref() == Ok("yes") }
+
 fn ask(prompt: Prompt, stop: &AtomicBool) -> Result<bool, String> {
     static COUNT: Mutex<u64> = Mutex::new(0);
-    // For unattended runs. Only the person starting ALR can set this.
-    if std::env::var("ALR_INSTALL_CONFIRM").as_deref() == Ok("yes") { return Ok(true); }
+    if confirmed() { return Ok(true); }
     if !WINDOW.load(SeqCst) { return Err("no window to ask the user in".into()); }
     let id = { let mut n = COUNT.lock().unwrap(); *n += 1; *n };
     *ASKED.lock().unwrap() = Some((id, Arc::new(prompt)));
@@ -109,6 +114,27 @@ struct State {
     stop: Arc<AtomicBool>,
     /// Sessions whose install the user already agreed to, with the package they agreed to.
     agreed: Vec<(String, String)>,
+    notifications: handoff::Notifications,
+    picked: handoff::Picked,
+    /// What the user said no to.
+    refused: Vec<&'static str>,
+}
+
+/// What ALR can allow: what it is called, what that means, and Android's permissions for it.
+const PERMITS: [(&str, &str, &[&str]); 2] = [
+    ("notifications", "It can show messages on your desktop.", &["POST_NOTIFICATIONS"]),
+    ("media and files", "In its own folder. It never sees your files.", &["READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE",
+        "MANAGE_EXTERNAL_STORAGE", "READ_MEDIA_AUDIO", "READ_MEDIA_VIDEO", "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VISUAL_USER_SELECTED", "ACCESS_MEDIA_LOCATION"]),
+];
+
+/// What became of a request.
+enum Outcome {
+    /// It was done; the package concerned, or what else there is to say.
+    Done(String),
+    Refused,
+    /// The answer follows by itself.
+    Later,
 }
 
 /// Open the desk for `app`. `data` is ALR's directory in the sysroot, `close` the file that ends the app.
@@ -120,11 +146,11 @@ pub fn start(data: &Path, close: PathBuf, app: &AppRecord) -> Result<Desk, Strin
     }
     if shown.is_symlink() { fs::remove_file(&shown).map_err(|e| fail("reset", e))?; }
     let dir = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p);
-    for p in [path.clone(), path.join("in"), path.join("out"), path.join("sessions")] { dir(&p).map_err(|e| fail("create", e))?; }
+    for p in [path.clone(), path.join("in"), path.join("out"), path.join("sessions"), path.join("files"), path.join("given")] { dir(&p).map_err(|e| fail("create", e))?; }
     if !shown.is_dir() { dir(&shown).map_err(|e| fail("create", e))?; }
     let stop = Arc::new(AtomicBool::new(false));
     let mut state = State {
-        app: app.clone(), dir: File::open(&path).map_err(|e| fail("open", e))?, shown, close, stop: stop.clone(), agreed: vec![],
+        app: app.clone(), dir: File::open(&path).map_err(|e| fail("open", e))?, shown, close, stop: stop.clone(), agreed: vec![], notifications: Default::default(), picked: Default::default(), refused: vec![],
     };
     state.publish()?;
     let thread = std::thread::spawn(move || while !state.stop.load(SeqCst) {
@@ -137,10 +163,12 @@ pub fn start(data: &Path, close: PathBuf, app: &AppRecord) -> Result<Desk, Strin
 fn mib(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1e6) }
 
 /// One line of plain text, whatever the app or its APK put there.
-fn plain(s: &str) -> String {
+fn plain(s: &str) -> String { line(s, 60) }
+
+fn line(s: &str, most: usize) -> String {
     let s: String = s.chars().filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff)).collect();
-    let mut short: String = s.trim().chars().take(60).collect();
-    if s.trim().chars().count() > 60 { short.push('…'); }
+    let mut short: String = s.trim().chars().take(most).collect();
+    if s.trim().chars().count() > most { short.push('…'); }
     short
 }
 
@@ -188,10 +216,11 @@ impl State {
             let mut text = String::new();
             let read = open_file(&requests, &name).and_then(|f| f.take(4096).read_to_string(&mut text));
             unlink(&requests, &name);
-            let result = if read.is_err() { Err("unreadable request".into()) } else { self.handle(text.trim_end_matches('\n')) };
+            let result = if read.is_err() { Err("unreadable request".into()) } else { self.request(&name, text.trim_end_matches('\n')) };
             let line = match result {
-                Ok(Some(package)) => format!("ok\t{package}\n"),
-                Ok(None) => "aborted\tthe user said no\n".into(),
+                Ok(Outcome::Done(what)) => format!("ok\t{what}\n"),
+                Ok(Outcome::Refused) => "aborted\tthe user said no\n".into(),
+                Ok(Outcome::Later) => continue,
                 Err(e) => { eprintln!("alr: package request: {e}"); format!("failed\t{}\n", e.replace(['\n', '\t'], " ")) }
             };
             if let Ok(out) = open_dir(&self.dir, "out") {
@@ -200,10 +229,114 @@ impl State {
         }
     }
 
-    /// The package concerned, or None if the user said no.
-    fn handle(&mut self, request: &str) -> Result<Option<String>, String> {
+    fn request(&mut self, id: &str, request: &str) -> Result<Outcome, String> {
         let words: Vec<&str> = request.split('\t').collect();
-        match words[..] {
+        let yes = match words[..] {
+            ["open", uri] => {
+                let (uri, to) = handoff::link(uri)?;
+                let title = if uri.starts_with("mailto:") { "Write a mail?" } else { "Open in your browser?" };
+                self.ask(title.into(), vec![plain(&to)], "Open")? && handoff::open(&uri).map(|_| true)?
+            }
+            ["save", file, name] => {
+                let mut from = self.file(file)?;
+                let name = handoff::file_name(name);
+                let size = from.metadata().map_err(|e| e.to_string())?.len();
+                self.ask("Save to your downloads?".into(), vec![plain(&name), mib(size)], "Save")? && {
+                    let to = handoff::save(&mut from, &name)?;
+                    eprintln!("alr: {} saved {}", self.app.package, to.display());
+                    true
+                }
+            }
+            ["copy", file, _] => {
+                let mut text = String::new();
+                self.file(file)?.take(1 << 20).read_to_string(&mut text).map_err(|e| format!("shared text: {e}"))?;
+                self.ask("Copy to your clipboard?".into(), vec![plain(&text)], "Copy")? && handoff::copy(text.as_bytes()).map(|_| true)?
+            }
+            ["notify", key, title, text] => {
+                let (out, id) = (open_dir(&self.dir, "out").map_err(|e| format!("answers: {e}"))?, id.to_string());
+                self.notifications.show(&plain(&self.app.label), key, &plain(title), &line(text, 300), move |what| {
+                    if let Err(e) = write_new(&out, &id, format!("ok\t{what}\n").as_bytes()) { eprintln!("alr: package desk: answer: {e}"); }
+                })?;
+                return Ok(Outcome::Later);
+            }
+            ["pick", kind, types, many] => {
+                let title = format!("{}: choose {}", plain(&self.app.label), if many == "many" { "files" } else { "a file" });
+                return self.dialog(id, handoff::open_dialog(&title, types, many == "many"), kind == "open");
+            }
+            ["create", name] => {
+                let title = format!("{}: save as", plain(&self.app.label));
+                return self.dialog(id, handoff::save_dialog(&title, &handoff::file_name(name)), true);
+            }
+            ["written", name] => {
+                let mut from = open_dir(&self.dir, "given").and_then(|d| open_file(&d, name)).map_err(|e| format!("written file: {e}"))?;
+                let to = self.picked.write_back(name, &mut from)?;
+                eprintln!("alr: {} wrote {}", self.app.package, to.display());
+                true
+            }
+            ["permit", names] => return Ok(self.permit(names)?.map_or(Outcome::Refused, Outcome::Done)),
+            ["unnotify", key] => { self.notifications.close(key); true }
+            _ => return Ok(self.handle(&words)?.map_or(Outcome::Refused, Outcome::Done)),
+        };
+        Ok(if yes { Outcome::Done("done".into()) } else { Outcome::Refused })
+    }
+
+    /// Ask about the permissions behind which there is something here. What the user allows is kept, as with
+    /// `alr grant`; a no counts until the app ends.
+    fn permit(&mut self, names: &str) -> Result<Option<String>, String> {
+        let mut given = vec![];
+        for (what, about, perms) in PERMITS {
+            let asked: Vec<&str> = names.split(',').filter(|n| perms.iter().any(|p| n.strip_prefix("android.permission.") == Some(p))
+                && self.app.permissions.iter().any(|d| d == n)).collect();
+            if asked.is_empty() || self.refused.contains(&what) { continue; }
+            if !self.ask(format!("Allow {what}?"), vec![about.to_string()], "Allow")? { self.refused.push(what); continue; }
+            given.extend(asked.iter().map(|s| s.to_string()));
+        }
+        if given.is_empty() { return Ok(None); }
+        let root = alr_root();
+        let mut rec = load_record(&root, &self.app.package)?;
+        for p in &given { if !rec.granted_permissions.contains(p) { rec.granted_permissions.push(p.clone()); } }
+        save_record(&root, &rec)?;
+        Ok(Some(given.join(",")))
+    }
+
+    /// Let the user choose files, without holding up other requests. The dialog is the user's yes.
+    fn dialog(&mut self, id: &str, programs: Vec<Command>, keep: bool) -> Result<Outcome, String> {
+        let new = programs.first().is_some_and(|c| c.get_args().any(|a| a == "--save"));
+        if !WINDOW.load(SeqCst) && !confirmed() { return Err("no window to ask the user in".into()); }
+        let (out, given) = (open_dir(&self.dir, "out"), open_dir(&self.dir, "given"));
+        let (out, given) = (out.map_err(|e| format!("answers: {e}"))?, given.map_err(|e| format!("picked files: {e}"))?);
+        let (id, stop) = (id.to_string(), self.stop.clone());
+        self.picked.choose(programs, stop, keep.then(|| id.clone()), move |chosen| {
+            let mut line = format!("ok\t{id}");
+            let result = chosen.and_then(|paths| {
+                for (n, path) in paths.iter().enumerate() {
+                    let mut to = open_at(&given, &format!("{id}-{n}"), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).map_err(|e| e.to_string())?;
+                    if !new {
+                        File::open(path).and_then(|mut f| std::io::copy(&mut f, &mut to)).map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                    line.push('\t');
+                    line.push_str(&handoff::file_name(&path.file_name().unwrap_or_default().to_string_lossy()));
+                }
+                Ok(!paths.is_empty())
+            });
+            let line = match result {
+                Ok(true) => line + "\n",
+                Ok(false) => "aborted\tthe user chose nothing\n".into(),
+                Err(e) => { eprintln!("alr: file dialog: {e}"); format!("failed\t{}\n", e.replace(['\n', '\t'], " ")) }
+            };
+            if let Err(e) = write_new(&out, &id, line.as_bytes()) { eprintln!("alr: package desk: answer: {e}"); }
+        })?;
+        Ok(Outcome::Later)
+    }
+
+    /// Something the app put in the desk for us to take.
+    fn file(&self, name: &str) -> Result<File, String> {
+        open_dir(&self.dir, "files").and_then(|d| open_file(&d, name)).map_err(|e| format!("shared file: {e}"))
+    }
+
+    /// Packages: the one concerned, or None if the user said no.
+    fn handle(&mut self, words: &[&str]) -> Result<Option<String>, String> {
+        match *words {
             ["agree", session, package, label] => {
                 self.may_install()?;
                 let title = format!("Install {}?", plain(label));

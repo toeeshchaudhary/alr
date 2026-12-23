@@ -139,7 +139,7 @@ fn remove_leftovers(dir: &Path) {
 pub fn component_table(info: &alr_apk::model::ApkInfo) -> String {
     let bad = ['\t', '\r', '\n'];
     let mut table = String::new();
-    for c in info.components.iter().filter(|c| c.kind == "service" || c.kind == "receiver") {
+    for c in info.components.iter().filter(|c| matches!(c.kind.as_str(), "service" | "receiver" | "activity")) {
         for action in &c.actions {
             if !action.contains(bad) && !c.name.contains(bad) {
                 table.push_str(&format!("{}\t{action}\t{}\n", c.kind, c.name));

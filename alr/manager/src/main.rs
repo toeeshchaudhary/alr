@@ -10,6 +10,7 @@ mod config;
 mod gpu;
 mod gpu_bridge;
 mod gpu_present;
+mod handoff;
 mod microg;
 mod packages;
 mod dns;
@@ -1131,6 +1132,18 @@ fn cmd_stop(package: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// mediaextractor's own syscall filter lacks what the stand-in for /dev/ashmem uses. Android reads a
+/// device's additions from this file.
+fn allow_extractor_memory(sysroot: &Path) -> Result<(), String> {
+    let policy = sysroot.join("vendor/etc/seccomp_policy/mediaextractor.policy");
+    let additions = "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+    if fs::read_to_string(&policy).ok().as_deref() != Some(additions) {
+        if let Some(dir) = policy.parent() { let _ = fs::create_dir_all(dir); }
+        fs::write(&policy, additions).map_err(|e| format!("{}: {e}", policy.display()))?;
+    }
+    Ok(())
+}
+
 fn run_installed_framework(package: &str, options: &[String], json: bool, enforce: bool) -> Result<(), String> {
     let root = alr_root();
     let _package_lock = package_lock(&root, package)?;
@@ -1153,6 +1166,7 @@ fn run_installed_framework(package: &str, options: &[String], json: bool, enforc
     if !sysroot.join("system/bin/app_process64").is_file() {
         return Err(format!("missing Android app_process64 in {}", sysroot.display()));
     }
+    allow_extractor_memory(&sysroot)?;
     let abi = if is_arm64_sysroot(&sysroot) { "arm64-v8a" } else { "x86_64" };
     if let Some(required) = rec.abi.as_deref() {
         if required == "arm64-v8a" && abi == "x86_64" && config::on("ALR_TRANSLATE") && translator_ready(&sysroot) {
@@ -2706,19 +2720,21 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
             if !ready {
                 return Err("servicemanager did not become ready (servicemanager.ready != true)".into());
             }
-            // Android's software codecs: MediaCodec finds them as android.hardware.media.c2
-            // "software". Optional: without them an app has no audio or video decoders.
-            let swcodec = "/apex/com.android.media.swcodec/bin/mediaswcodec";
-            if fs::metadata(swcodec).is_ok() {
+            // Android's software codecs, which MediaCodec finds as android.hardware.media.c2 "software", and
+            // the service that takes media files apart for MediaExtractor. Optional: without them an app has
+            // no audio or video decoders, or cannot read files.
+            for service in ["/apex/com.android.media.swcodec/bin/mediaswcodec", "/system/bin/mediaextractor"] {
+                if fs::metadata(service).is_err() { continue; }
+                let name = service.rsplit('/').next().unwrap_or(service);
                 let mut mc = if let Some(q) = qemu {
                     let mut c = std::process::Command::new(q);
                     c.args(&qemu_extra);
-                    c.arg(swcodec);
+                    c.arg(service);
                     c
                 } else {
-                    std::process::Command::new(swcodec)
+                    std::process::Command::new(service)
                 };
-                let err = fs::File::create("/data/mediaswcodec.err").ok();
+                let err = fs::File::create(format!("/data/{name}.err")).ok();
                 mc.stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(err.map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null));
@@ -2727,7 +2743,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
                 if fs::metadata(shim).is_ok() { mc.env("LD_PRELOAD", shim); }
                 match mc.spawn() {
                     Ok(child) => daemons.push(child),
-                    Err(e) => eprintln!("alr: no software codecs: {e}"),
+                    Err(e) => eprintln!("alr: no {name}: {e}"),
                 }
             }
             // Keep Java Binder callbacks on ART's Binder pool. Native app threads

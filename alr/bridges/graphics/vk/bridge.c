@@ -243,7 +243,7 @@ static void guest_note_reply(unsigned op,uint64_t start);
 #define GUEST_OP_MAX 512
 static uint64_t guest_marshal_ns[GUEST_OP_MAX],guest_call_start;
 #include "packets.h"
-static struct {unsigned long mutex[5];int fd;} lanes[LANES]; // fd 0: not connected yet
+static struct {unsigned long mutex[5];int fd;} lanes[LANES+1]; // the last one is for waits; fd 0: not connected yet
 static int lane_count;
 static unsigned lane_next;
 static void *begin(unsigned op,size_t size){
@@ -291,7 +291,7 @@ static void transact(void);
 // Send the packet in the arena on a lane and wait for its answer without holding the bridge mutex.
 // Everything it refers to was created by calls that have already returned, so it needs no ordering
 // with the main connection. Called with the mutex held, in place of transact() and finish().
-static int64_t compile_call(void){
+static int64_t lane_call(int waits){
     struct {void *to;size_t from,size,count,skip;} out[8];
     size_t n=ncopy,bytes=sizeof(header)+used;
     int direct=lane_count>0 && n<=sizeof(out)/sizeof(out[0]);
@@ -308,8 +308,9 @@ static int64_t compile_call(void){
     }
     finish();
     int count=lane_count,k;
-    for(k=0;k<count;k++)if(!pthread_mutex_trylock(lanes[k].mutex))break;
-    if(k>=count){ // all busy: queue up behind one of them
+    if(waits)pthread_mutex_lock(lanes[k=LANES].mutex);
+    else for(k=0;k<count;k++)if(!pthread_mutex_trylock(lanes[k].mutex))break;
+    if(!waits && k>=count){ // all busy: queue up behind one of them
         k=(int)(__atomic_fetch_add(&lane_next,1,__ATOMIC_RELAXED)%LANES);
         pthread_mutex_lock(lanes[k].mutex);
     }
@@ -341,6 +342,9 @@ static int64_t compile_call(void){
     free(packet);
     return answer.result;
 }
+static int64_t compile_call(void){ return lane_call(0); }
+// For a fence whose submission has been answered already: other threads go on drawing meanwhile.
+static int64_t wait_call(void){ return lane_call(1); }
 static void record(void){
     if(ncopy || nobj)fail();
     if(guest_profile && guest_call_start){
@@ -738,7 +742,7 @@ static void *serve_lane(void *arg){
         receive_request(&header,sizeof(header));
         if(!header.command||header.command>=NOPS||header.length>CAP)fail();
         current=entries[header.command].name;
-        if(strcmp(current,"vkCreateGraphicsPipelines") && strcmp(current,"vkCreateComputePipelines")){
+        if(strcmp(current,"vkCreateGraphicsPipelines") && strcmp(current,"vkCreateComputePipelines") && strcmp(current,"vkWaitForFences")){
             fprintf(stderr,"alr-vk: %s on a compile connection, closing it\n",current);
             close(fd); free(arena); free(outputs);
             return NULL;

@@ -26,7 +26,7 @@ INPUT_EVENT = struct.Struct(">BBHH")  # type, reserved/pad? no: '>BBHH' = u8,u8,
 # That is 6 bytes: type(u8), flags(u8), x(u16), y(u16).
 
 RECORD_ENV = {"ALR_QEMU_ARGS", "ALR_FRAME_SIZE", "ALR_DISPLAY_REFRESH", "ALR_WINDOW_PACE",
-              "ALR_VK_BATCH_IO", "ALR_VK_CACHE_COPY_CB", "ALR_VK_DIRECT_PACK", "ALR_VK_SIGNAL_ONLY", "ALR_VK_PROFILE", "ALR_MEMORY_MIB", "ALR_HOST_VULKAN"}
+              "ALR_VK_BATCH_IO", "ALR_VK_DIRECT_PACK", "ALR_VK_SIGNAL_ONLY", "ALR_VK_PROFILE", "ALR_MEMORY_MIB", "ALR_HOST_VULKAN"}
 
 DEFAULT_PACKAGE = "com.torchclient.game"
 

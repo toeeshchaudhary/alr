@@ -220,11 +220,14 @@ final class SystemStubs {
             "NEARBY_WIFI_DEVICES", "POST_NOTIFICATIONS", "READ_MEDIA_AUDIO", "READ_MEDIA_VIDEO",
             "READ_MEDIA_IMAGES", "READ_MEDIA_VISUAL_USER_SELECTED", "RANGING", "READ_HEART_RATE"));
 
-    private static final Set<String> ALLOWED = new HashSet<>();
+    private static final Set<String> ALLOWED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     static {
         String list = System.getenv("ALR_GRANTED");
         if (list != null) ALLOWED.addAll(Arrays.asList(list.split(",")));
     }
+
+    /** The user said yes while the app was running. */
+    static void allow(String[] perms) { ALLOWED.addAll(Arrays.asList(perms)); }
 
     static boolean grantRuntime(String perm) {
         return "1".equals(System.getenv("ALR_GRANT_PERMISSIONS")) || ALLOWED.contains(perm);
@@ -610,34 +613,6 @@ final class SystemStubs {
         }
     }
 
-    /** Native IMediaPlayerService ("media.player"). android.media.MediaPlayer waits for it forever,
-     *  often on the main thread. There is no media server here, so every player refuses its data
-     *  source, which the app sees as MediaPlayer's usual IOException. */
-    static Binder mediaPlayerService() {
-        // Every IMediaPlayer call answers with a status first.
-        final Binder player = new Binder() {
-            @Override
-            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
-                    throws android.os.RemoteException {
-                if (code > LAST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
-                if (reply != null) reply.writeInt(-38); // INVALID_OPERATION
-                return true;
-            }
-        };
-        return new Binder() {
-            @Override
-            protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
-                    throws android.os.RemoteException {
-                if (code > 7) return super.onTransact(code, data, reply, flags);
-                // CREATE's caller uses the player unchecked. The others (recorder, metadata, remote
-                // display, codec list) take null for "not available".
-                if (reply != null) reply.writeStrongBinder(code == 1 ? player : null);
-                if (code == 1) Log.w("ALRMini", "MediaPlayer is not supported: setDataSource will fail");
-                return true;
-            }
-        };
-    }
-
     /** Native IResourceManagerService ("media.resource_manager"). Every MediaCodec waits for it, then
      *  reports the decoders it uses, so that a needier app can take them. One app runs here and the
      *  codecs are software: nothing is ever reclaimed. */
@@ -917,7 +892,7 @@ final class SystemStubs {
                     return true;
                 }
                 default:
-                    return false; // cancel*, channels, zen mode: neutral (nothing posted, no channels)
+                    return Desktop.notificationCall(m, data, reply);
             }
         });
     }
@@ -953,8 +928,6 @@ final class SystemStubs {
         {"netstats", "android.net.INetworkStatsService"},
         {"overlay", "android.content.om.IOverlayManager"},
         {"graphicsstats", "android.view.IGraphicsStats"},
-        {"alarm", "android.app.IAlarmManager"},
-        {"clipboard", "android.content.IClipboard"},
         {"wifi", "android.net.wifi.IWifiManager"},
         {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
         {"phone", "com.android.internal.telephony.ITelephony"},
@@ -972,7 +945,116 @@ final class SystemStubs {
         {"uri_grants", "android.app.IUriGrantsManager"},
         {"device_policy", "android.app.admin.IDevicePolicyManager"},
         {"batterystats", "com.android.internal.app.IBatteryStats"},
+        {"textservices", "com.android.internal.textservice.ITextServicesManager"}, // no spelling checker
+        {"legacy_permission", "android.permission.ILegacyPermissionManager"},
+        {"usb", "android.hardware.usb.IUsbManager"},
+        {"statusbar", "com.android.internal.statusbar.IStatusBarService"}, // no quick settings
+        {"wallpaper", "android.app.IWallpaperManager"}, // isWallpaperSupported: no
+        {"appwidget", "com.android.internal.appwidget.IAppWidgetService"}, // no home screen: no widgets
+        {"blob_store", "android.app.blob.IBlobStoreManager"},
+        {"crossprofileapps", "android.content.pm.ICrossProfileApps"},
+        {"domain_verification", "android.content.pm.verify.domain.IDomainVerificationManager"},
+        {"dropbox", "com.android.internal.os.IDropBoxManagerService"},
+        {"grammatical_inflection", "android.app.IGrammaticalInflectionManager"},
+        {"people", "android.app.people.IPeopleManager"},
+        {"search", "android.app.ISearchManager"},
+        {"sensor_privacy", "android.hardware.ISensorPrivacyManager"},
+        {"slice", "android.app.slice.ISliceManager"},
+        {"vpn_management", "android.net.IVpnManager"},
+        {"color_display", "android.hardware.display.IColorDisplayManager"},
+        {"system_update", "android.os.ISystemUpdateManager"},
+        {"file_integrity", "android.security.IFileIntegrityService"},
     };
+
+    /** Languages an app chose for itself. Kept while it runs; the texts stay in the system's language. */
+    private static Binder locales() {
+        final android.os.LocaleList[] chosen = {android.os.LocaleList.getEmptyLocaleList()};
+        return service("locale", "android.app.ILocaleManager", (m, data, reply) -> {
+            switch (m) {
+                case "getApplicationLocales": break;
+                case "getSystemLocales":
+                    reply.writeNoException();
+                    reply.writeTypedObject(android.os.LocaleList.getDefault(), 1);
+                    return true;
+                case "setApplicationLocales": {
+                    data.readString();
+                    data.readInt();
+                    android.os.LocaleList to = data.readTypedObject(android.os.LocaleList.CREATOR);
+                    chosen[0] = to == null ? android.os.LocaleList.getEmptyLocaleList() : to;
+                    reply.writeNoException();
+                    return true;
+                }
+                default: return false;
+            }
+            reply.writeNoException();
+            reply.writeTypedObject(chosen[0], 1);
+            return true;
+        });
+    }
+
+    /** What an employer forbids: nothing. */
+    private static Binder restrictions() {
+        return service("restrictions", "android.content.IRestrictionsManager", (m, data, reply) -> {
+            if (!m.equals("getApplicationRestrictions")) return false;
+            reply.writeNoException();
+            reply.writeTypedObject(new android.os.Bundle(), 1);
+            return true;
+        });
+    }
+
+    /** Fingerprint and face. The neutral 0 would mean that there is a sensor ready to use. */
+    private static Binder auth() {
+        return service("auth", "android.hardware.biometrics.IAuthService", (m, data, reply) -> {
+            if (!m.equals("canAuthenticate")) return false;
+            reply.writeNoException();
+            reply.writeInt(12); // BIOMETRIC_ERROR_NO_HARDWARE
+            return true;
+        });
+    }
+
+    /** BatteryManager's numbers: full, as ACTION_BATTERY_CHANGED says. */
+    private static Binder battery() {
+        return service("batteryproperties", "android.os.IBatteryPropertiesRegistrar", (m, data, reply) -> {
+            if (!m.equals("getProperty")) return false;
+            int id = data.readInt();
+            long value = id == 4 /* CAPACITY, % */ ? 100 : id == 6 /* STATUS */ ? android.os.BatteryManager.BATTERY_STATUS_FULL : Long.MIN_VALUE;
+            reply.writeNoException();
+            reply.writeInt(value == Long.MIN_VALUE ? -1 : 0);
+            reply.writeInt(1); // the BatteryProperty
+            reply.writeLong(value);
+            reply.writeString(null);
+            return true;
+        });
+    }
+
+    private static Binder storageStats() {
+        return service("storagestats", "android.app.usage.IStorageStatsManager", (m, data, reply) -> {
+            File at = new File("/data");
+            switch (m) {
+                case "getTotalBytes": reply.writeNoException(); reply.writeLong(at.getTotalSpace()); return true;
+                case "getFreeBytes": reply.writeNoException(); reply.writeLong(at.getUsableSpace()); return true;
+                case "getCacheQuotaBytes": reply.writeNoException(); reply.writeLong(Math.min(at.getUsableSpace() / 10, 512L << 20)); return true;
+                case "queryStatsForPackage": case "queryStatsForUid": case "queryStatsForUser": {
+                    java.lang.reflect.Constructor<?> c = Class.forName("android.app.usage.StorageStats").getDeclaredConstructor();
+                    c.setAccessible(true);
+                    reply.writeNoException();
+                    reply.writeTypedObject((android.os.Parcelable) c.newInstance(), 1); // zeros
+                    return true;
+                }
+                default: return false;
+            }
+        });
+    }
+
+    /** NsdManager. Nothing is found and nothing is announced. */
+    private static Binder discovery() {
+        return service("servicediscovery", "android.net.nsd.INsdManager", (m, data, reply) -> {
+            if (!m.equals("connect")) return false;
+            reply.writeNoException();
+            reply.writeStrongBinder(service("nsd", "android.net.connectivity.android.net.nsd.INsdServiceConnector", null));
+            return true;
+        });
+    }
 
     static void register(Method add) throws Exception {
         add.invoke(null, "permissionmgr", permissionManager());
@@ -981,6 +1063,16 @@ final class SystemStubs {
         add.invoke(null, "power", power());
         add.invoke(null, "window", window());
         add.invoke(null, "notification", notification());
+        add.invoke(null, "alarm", Schedule.alarms());
+        add.invoke(null, "jobscheduler", Schedule.jobs());
+        add.invoke(null, "clipboard", Desktop.clipboard());
+        add.invoke(null, "shortcut", Shortcuts.service());
+        add.invoke(null, "locale", locales());
+        add.invoke(null, "restrictions", restrictions());
+        add.invoke(null, "auth", auth());
+        add.invoke(null, "batteryproperties", battery());
+        add.invoke(null, "storagestats", storageStats());
+        add.invoke(null, "servicediscovery", discovery());
         add.invoke(null, "uimode", uiMode());
         add.invoke(null, "media_session", MediaSessions.manager());
         add.invoke(null, "game", game());

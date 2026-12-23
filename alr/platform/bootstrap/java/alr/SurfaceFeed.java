@@ -141,7 +141,7 @@ final class SurfaceFeed {
                 decor = new Decor(px, fw, fh, f, found.contains(f.view));
                 // A playing video brings the new decor along; a paused one does not.
                 if (f.frames > 0 && f.thread != null) f.thread.postDelayed(() -> {
-                    if (current == f && android.os.SystemClock.uptimeMillis() - f.published >= 40) publish(f);
+                    if (current == f && android.os.SystemClock.uptimeMillis() - f.published >= 40) publish(f, false);
                 }, 50);
             }
         }
@@ -224,7 +224,7 @@ final class SurfaceFeed {
         android.os.HandlerThread t = new android.os.HandlerThread("alr-surface-frames");
         t.start();
         f.thread = new android.os.Handler(t.getLooper());
-        reader.setOnImageAvailableListener(r -> publish(f), f.thread);
+        reader.setOnImageAvailableListener(r -> publish(f, true), f.thread);
         Log.i(TAG, "surfaceview " + sv.getClass().getName() + " fed by ImageReader " + bw + "x" + bh + " at " + area);
         return f;
     }
@@ -333,16 +333,34 @@ final class SurfaceFeed {
     private static ByteBuffer video; // direct, RGBA of the last video frame; frame thread only
     private static ByteBuffer out; // direct, frame-sized; frame thread only
 
-    /** Frame thread: newest buffer, scaled into the SurfaceView rect, decor on top, publish. */
-    private static void publish(Feed f) {
+    /** The next frame, once the GPU has finished it. Not acquireLatestImage(): that gives a finished frame
+     *  back for one that has only been queued and waits for it, so frames went missing and came late. Frames
+     *  are skipped only when this thread has fallen behind. */
+    private static Image next(ImageReader reader) {
+        Image img = reader.acquireNextImage();
+        for (int i = 0; img != null && i < 3; i++) {
+            long age = System.nanoTime() - img.getTimestamp();
+            if (age < 60_000_000L || age > 1_000_000_000L) break; // an app may give its own time stamps
+            Image newer = reader.acquireNextImage();
+            if (newer == null) break;
+            img.close();
+            img = newer;
+        }
+        return img;
+    }
+
+    /** Frame thread: next buffer, or the last one again unless a `fresh` one is due, scaled into the
+     *  SurfaceView rect, decor on top, publish. */
+    private static void publish(Feed f, boolean fresh) {
         Image img = null;
         android.hardware.HardwareBuffer hw = null, locked = null;
         try {
-            img = f.reader.acquireLatestImage();
+            img = next(f.reader);
             if (img != null) {
                 if (f.last != null) f.last.close();
                 f.last = img;
             } else {
+                if (fresh) return; // an earlier call has shown it
                 img = f.last;
             }
             if (img == null) return;
@@ -354,7 +372,9 @@ final class SurfaceFeed {
             int stride, iw, ih, size = fw * fh * 4;
             if (NATIVE) {
                 hw = img.getHardwareBuffer();
-                img.getFence().awaitForever();
+                try (android.hardware.SyncFence fence = img.getFence()) { // a descriptor of its own
+                    fence.awaitForever();
+                }
                 iw = hw.getWidth();
                 ih = hw.getHeight();
                 int format = hw.getFormat();

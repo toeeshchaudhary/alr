@@ -138,13 +138,29 @@ from the file.
 
 ### Permissions
 
-An app starts without location, contacts, media, notification and similar access, and is told no when it
-asks. Its shared storage is a folder of its own, never your files. Allow what you want it to have:
+An app starts without location, contacts, media, notification and similar access. When it asks for notifications
+or media, ALR asks you and remembers a yes. For anything else, and when there is no window to ask in, it is told no.
+Its shared storage is a folder of its own, never your files. You can also decide beforehand:
 
 ```sh
 alr permissions org.example.app
 alr grant org.example.app android.permission.POST_NOTIFICATIONS
 ```
+
+### Files, links and notifications
+
+Apps reach the rest of your desktop only through you:
+
+| The app wants to | What happens |
+|---|---|
+| Open or attach a file | Your desktop's file dialog. The app gets the file you pick and never sees the path or its neighbours |
+| Save a file as | The same dialog. Edits to a document you opened go back to that file |
+| Open a link or write a mail | ALR asks, then opens your browser or mail program |
+| Share a file or text | ALR asks, then puts it in your downloads folder or on your clipboard |
+| Notify you | A desktop notification, once `POST_NOTIFICATIONS` is granted. Clicking it opens the right place |
+
+The app forgets picked files when it closes. An app's own clipboard is separate from the desktop's.
+This uses `zenity` or `kdialog`, `xdg-utils`, `wl-clipboard` and `libnotify`. Without one of them, only that part is missing.
 
 ### Google services
 
@@ -187,8 +203,8 @@ calls to your GPU driver as your user. Only run apps you would also run on your 
 - **One app at a time.** Opening another app closes the first.
 - **No 32-bit code.** Apps that only ship `armeabi-v7a` or `x86` cannot be installed.
 - **No camera, microphone, Bluetooth, sensors or location.**
-- **No media player service.** Apps that decode through `MediaCodec`, as YouTube does, play sound and video.
-  Those that use Android's `MediaPlayer` do not.
+- **No background life.** Alarms, jobs and notifications work while the app is open, and end with it.
+- **Media:** no recording, subtitles or protected (DRM) video.
 - **YouTube** stops after about 40 seconds. microG gets a playback token, but Google's servers do not accept it.
 - **Play Integrity and anti-cheat.** ALR does not pretend to be a certified phone. Apps that insist on one refuse to run,
   and online games may ban accounts.

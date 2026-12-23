@@ -345,7 +345,22 @@ final class ServiceBinding {
         return true;
     }
 
-    private static boolean unbind(IBinder connection) {
+    /** Bind to a service of the hosted app, for ALR itself. */
+    static boolean bindOwn(Intent intent, IBinder connection) {
+        return bind(intent, connection, BIND_AUTO_CREATE, null, SystemStubs.pkg);
+    }
+
+    /** The hosted app's own activity for an intent that names only an action, or null. Not for what other
+     *  apps answer too: which of them fits depends on more than the action. */
+    static String ownActivity(Intent i) {
+        if (i == null || i.getAction() == null || i.getComponent() != null) return null;
+        boolean own = SystemStubs.pkg.equals(i.getPackage());
+        if (!own && (i.getPackage() != null || i.getAction().startsWith("android."))) return null;
+        List<String> found = PROCS.get(SystemStubs.pkg).actions.get("activity " + i.getAction());
+        return found == null ? null : found.get(0);
+    }
+
+    static boolean unbind(IBinder connection) {
         boolean found = false;
         synchronized (RECORDS) {
             for (Record r : new ArrayList<>(RECORDS.values())) {

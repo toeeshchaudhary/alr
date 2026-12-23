@@ -114,6 +114,7 @@ static int str_eq(const char* a, const char* b) {
     return *a == *b;
 }
 extern void* memcpy(void*, const void*, usize);
+extern void* memset(void*, int, usize);
 
 /* ------------------------------------------------------------------- locks */
 static volatile u32 g_lock;
@@ -440,6 +441,14 @@ extern int AHardwareBuffer_lock(void* buffer, u64 usage, i32 fence, const void* 
 extern int AHardwareBuffer_unlock(void* buffer, i32* fence);
 extern int sync_wait(int fd, int timeout);
 extern int close(int fd);
+extern int eventfd(u32 value, int flags);
+extern int fcntl(int fd, int op, ...);
+extern int pthread_mutex_lock(void*);
+extern int pthread_mutex_unlock(void*);
+extern int pthread_cond_wait(void* cond, void* mutex);
+extern int pthread_cond_broadcast(void*);
+extern int pthread_create(long* thread, const void* attr, void* (*run)(void*), void* arg);
+extern int pthread_setname_np(long thread, const char* name);
 
 /* ------------------------------------------------------- ICD entry points */
 extern void* vk_icdGetInstanceProcAddr(void*, const char*);
@@ -483,6 +492,7 @@ REAL_DEV_DECL(vkCreateBuffer);
 REAL_DEV_DECL(vkDestroyBuffer);
 REAL_DEV_DECL(vkGetBufferMemoryRequirements);
 REAL_DEV_DECL(vkBindBufferMemory);
+REAL_DEV_DECL(vkDestroyDevice);
 
 static void* real_dev(const char* name) {
     if (!g_real_gdpa) return NULLPTR;
@@ -498,6 +508,7 @@ struct swap_img {
     VkImage image;
     u64 memory;
     void* ahb;
+    void* device;
     u32 used;
 };
 static struct swap_img g_imgs[MAX_SWAP_IMAGES];
@@ -507,7 +518,7 @@ static struct swap_img* img_find(VkImage image) {
         if (g_imgs[i].used && g_imgs[i].image == image) return &g_imgs[i];
     return NULLPTR;
 }
-static struct swap_img* img_alloc_slot(VkImage image) {
+static struct swap_img* img_alloc_slot(void* device, VkImage image) {
     struct swap_img* s = img_find(image);
     if (s) return s;
     for (int i = 0; i < MAX_SWAP_IMAGES; i++) {
@@ -516,6 +527,7 @@ static struct swap_img* img_alloc_slot(VkImage image) {
             g_imgs[i].image = image;
             g_imgs[i].memory = 0;
             g_imgs[i].ahb = NULLPTR;
+            g_imgs[i].device = device;
             return &g_imgs[i];
         }
     }
@@ -650,6 +662,9 @@ static const VkNativeBufferANDROID* find_native_buffer(const void* head) {
 static i32 wrap_vkCreateImage(void* device, const VkImageCreateInfo* pInfo,
                               const void* allocator, VkImage* pImage);
 static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocator);
+static void wrap_vkDestroyDevice(void* device, const void* allocator);
+static void presents_finish(void* device, VkImage image);
+static struct engine* engine_claim(void* device);
 static i32 wrap_vkBindImageMemory2(void* device, u32 count,
                                    const VkBindImageMemoryInfo* pInfos);
 typedef struct VkImportFenceFdInfoKHR VkImportFenceFdInfoKHR;
@@ -673,6 +688,7 @@ static const struct {
     void* wrap;
 } g_wraps[] = {
     {"vkCreateImage", &g_real_vkCreateImage, (void*)wrap_vkCreateImage},
+    {"vkDestroyDevice", &g_real_vkDestroyDevice, (void*)wrap_vkDestroyDevice},
     {"vkDestroyImage", &g_real_vkDestroyImage, (void*)wrap_vkDestroyImage},
     {"vkBindImageMemory2", &g_real_vkBindImageMemory2, (void*)wrap_vkBindImageMemory2},
     {"vkImportFenceFdKHR", NULLPTR, (void*)wrap_vkImportFenceFdKHR},
@@ -748,7 +764,7 @@ static i32 wrap_vkEnumerateDeviceExtensionProperties(void* physdev, const char* 
     return out_n > cap ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-static void engine_reset(void);
+
 static i32 wrap_vkCreateDevice(void* physdev, const VkDeviceCreateInfo* pInfo,
                                const void* allocator, void** pDevice) {
     typedef i32 (*PFN_CD)(void*, const void*, const void*, void**);
@@ -773,11 +789,11 @@ static i32 wrap_vkCreateDevice(void* physdev, const VkDeviceCreateInfo* pInfo,
     i32 rc = real(physdev, &info, allocator, pDevice);
     if (rc == VK_SUCCESS && pDevice && *pDevice) {
         lock();
-        if (g_device != *pDevice) {
-            g_device = *pDevice;
-            g_physdev = physdev;
-            engine_reset();
-        }
+        g_device = *pDevice;
+        g_physdev = physdev;
+        g_memprops_valid = 0;
+        ensure_memprops(); /* now: the instance may be gone when they are needed */
+        engine_claim(*pDevice);
         unlock();
         log_str("[alr-vk] vkCreateDevice ok\n");
     } else {
@@ -789,84 +805,103 @@ static i32 wrap_vkCreateDevice(void* physdev, const VkDeviceCreateInfo* pInfo,
 }
 
 /* ------------------------------------------------------------- copy engine */
-static VkCommandPool g_pool;
-static VkCommandBuffer g_cb_copy;
-static VkCommandBuffer g_cb_signal;
-static VkFence g_fence;
-static VkBuffer g_stage;
-static VkDeviceMemory g_stage_mem;
-static u64 g_stage_size;
-static void* g_stage_ptr;
-static int g_engine_ready;
-static void* g_queue0;
-static int g_engine_failed;
+/* A frame on its way to the screen. The GPU still draws it when the application goes on with the next
+ * one, as with any driver: a thread waits for it, copies it into the native buffer and then signals the
+ * release fence that the application's present call handed to the consumer. */
+#define PRESENTS 4
+struct present {
+    int busy;            /* under g_present_lock */
+    int fd;              /* the release fence: an eventfd, which sync_wait() polls like a sync file */
+    void* device;
+    VkImage image;
+    void* ahb;           /* null: nothing to copy, the frame only has to be finished */
+    AHardwareBuffer_Desc desc;
+    VkCommandBuffer cb;
+    VkFence fence;
+    VkBuffer stage;
+    VkDeviceMemory stage_mem;
+    u64 stage_size;
+    void* stage_ptr;
+};
 
-#include "copy_cache.h"
-static int g_copy_cache_on = -1;
-static int copy_cache_enabled(void) {
-    if (g_copy_cache_on < 0) {
-        extern char* getenv(const char*);
-        const char* v = getenv("ALR_VK_CACHE_COPY_CB");
-        g_copy_cache_on = v && str_eq(v, "1");
-        if (g_copy_cache_on) log_str("[alr-vk] cached copy command buffer enabled\n");
-    }
-    return g_copy_cache_on;
-}
-static void engine_reset(void) {
-    g_pool = 0; g_cb_copy = 0; g_cb_signal = 0; g_fence = 0;
-    g_stage = 0; g_stage_mem = 0; g_stage_size = 0; g_stage_ptr = NULLPTR;
-    g_engine_ready = 0; g_queue0 = NULLPTR; g_engine_failed = 0;
-    g_memprops_valid = 0;
-    copy_cache_invalidate();
+/* What the HAL needs of its own on a device. An application can have several at once: engines make one for
+ * a moment to look at the driver, while another one draws. */
+#define ENGINES 8
+struct engine {
+    void* device;        /* null: free. Under lock(), like the rest of it */
+    int ready, failed;
+    VkCommandPool pool;
+    VkCommandBuffer cb_signal;
+    void* queue0;
+    struct present presents[PRESENTS];
+};
+static struct engine g_engines[ENGINES];
+static struct present* g_order[ENGINES * PRESENTS]; /* submitted and not finished, oldest first */
+static u32 g_ordered;
+static u64 g_present_lock[8], g_present_changed[8]; /* pthread mutex and condition */
+static int g_present_thread;
+
+/* The place of `device`, or null when there is none left. Under lock(). */
+static struct engine* engine_claim(void* device) {
+    struct engine* e = NULLPTR;
+    if (!device) return NULLPTR;
+    for (u32 i = 0; i < ENGINES && !e; i++) if (g_engines[i].device == device) e = &g_engines[i];
+    for (u32 i = 0; i < ENGINES && !e; i++) if (!g_engines[i].device) e = &g_engines[i];
+    if (!e) { log_str("[alr-vk] too many devices\n"); return NULLPTR; }
+    e->device = device;
+    return e;
 }
 
-static int engine_init(void* device) {
-    if (g_engine_ready) return 1;
-    if (g_engine_failed) return 0;
+/* The same, ready for use; null when it cannot be. Under lock(). */
+static struct engine* engine_of(void* device) {
+    struct engine* e = engine_claim(device);
+    if (!e) return NULLPTR;
+    if (e->ready) return e;
+    if (e->failed) return NULLPTR;
+    e->failed = 1; /* until it has all it needs */
     ensure_real(&g_real_vkCreateCommandPool, "vkCreateCommandPool");
     ensure_real(&g_real_vkAllocateCommandBuffers, "vkAllocateCommandBuffers");
     ensure_real(&g_real_vkCreateFence, "vkCreateFence");
     ensure_real(&g_real_vkGetDeviceQueue, "vkGetDeviceQueue");
     ensure_real(&g_real_vkResetCommandBuffer, "vkResetCommandBuffer");
     if (!g_real_vkCreateCommandPool || !g_real_vkAllocateCommandBuffers ||
-        !g_real_vkCreateFence || !g_real_vkGetDeviceQueue) {
-        g_engine_failed = 1; return 0;
-    }
+        !g_real_vkCreateFence || !g_real_vkGetDeviceQueue) return NULLPTR;
     VkCommandPoolCreateInfo pci = {0};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = 0;
     i32 rc = ((i32 (*)(void*, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*))g_real_vkCreateCommandPool)(
-        device, &pci, NULLPTR, &g_pool);
-    if (rc != VK_SUCCESS) { g_engine_failed = 1; return 0; }
+        device, &pci, NULLPTR, &e->pool);
+    if (rc != VK_SUCCESS) return NULLPTR;
 
     VkCommandBufferAllocateInfo aci = {0};
     aci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    aci.commandPool = g_pool;
+    aci.commandPool = e->pool;
     aci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    aci.commandBufferCount = copy_cache_enabled() ? 2 + COPY_SLOTS : 2;
-    VkCommandBuffer cbs[2 + COPY_SLOTS] = {0};
+    aci.commandBufferCount = 1 + PRESENTS;
+    VkCommandBuffer cbs[1 + PRESENTS] = {0};
     rc = ((i32 (*)(void*, const VkCommandBufferAllocateInfo*, VkCommandBuffer*))g_real_vkAllocateCommandBuffers)(
         device, &aci, cbs);
-    if (rc != VK_SUCCESS) { g_engine_failed = 1; return 0; }
-    g_cb_copy = cbs[0];
-    g_cb_signal = cbs[1];
-    for (unsigned i=0; i<COPY_SLOTS; i++) g_copies[i].cb = cbs[2+i];
+    if (rc != VK_SUCCESS) return NULLPTR;
+    e->cb_signal = cbs[0];
 
     VkFenceCreateInfo fci = {0};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    rc = ((i32 (*)(void*, const VkFenceCreateInfo*, const void*, VkFence*))g_real_vkCreateFence)(
-        device, &fci, NULLPTR, &g_fence);
-    if (rc != VK_SUCCESS) { g_engine_failed = 1; return 0; }
+    for (u32 i = 0; i < PRESENTS; i++) {
+        e->presents[i].cb = cbs[1 + i];
+        rc = ((i32 (*)(void*, const VkFenceCreateInfo*, const void*, VkFence*))g_real_vkCreateFence)(
+            device, &fci, NULLPTR, &e->presents[i].fence);
+        if (rc != VK_SUCCESS) return NULLPTR;
+    }
 
-    g_queue0 = NULLPTR;
-    ((void (*)(void*, u32, u32, void**))g_real_vkGetDeviceQueue)(device, 0, 0, &g_queue0);
-    g_engine_ready = 1;
-    return 1;
+    ((void (*)(void*, u32, u32, void**))g_real_vkGetDeviceQueue)(device, 0, 0, &e->queue0);
+    e->failed = 0;
+    e->ready = 1;
+    return e;
 }
 
-static int engine_ensure_stage(void* device, u64 need) {
-    if (g_stage && g_stage_size >= need) return 1;
+static int engine_ensure_stage(void* device, struct present* p, u64 need) {
+    if (p->stage && p->stage_size >= need) return 1;
     ensure_real(&g_real_vkCreateBuffer, "vkCreateBuffer");
     ensure_real(&g_real_vkGetBufferMemoryRequirements, "vkGetBufferMemoryRequirements");
     ensure_real(&g_real_vkAllocateMemory, "vkAllocateMemory");
@@ -878,11 +913,10 @@ static int engine_ensure_stage(void* device, u64 need) {
         !g_real_vkAllocateMemory || !g_real_vkBindBufferMemory || !g_real_vkMapMemory ||
         !g_real_vkDestroyBuffer || !g_real_vkFreeMemory) return 0;
 
-    if (g_stage) {
-        copy_cache_invalidate();
-        ((void (*)(void*, u64, const void*))g_real_vkDestroyBuffer)(device, g_stage, NULLPTR);
-        ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, g_stage_mem, NULLPTR);
-        g_stage = 0; g_stage_mem = 0; g_stage_size = 0; g_stage_ptr = NULLPTR;
+    if (p->stage) {
+        ((void (*)(void*, u64, const void*))g_real_vkDestroyBuffer)(device, p->stage, NULLPTR);
+        ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, p->stage_mem, NULLPTR);
+        p->stage = 0; p->stage_mem = 0; p->stage_size = 0; p->stage_ptr = NULLPTR;
     }
     if (need < 4096) need = 4096;
 
@@ -892,12 +926,12 @@ static int engine_ensure_stage(void* device, u64 need) {
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     i32 rc = ((i32 (*)(void*, const VkBufferCreateInfo*, const void*, VkBuffer*))g_real_vkCreateBuffer)(
-        device, &bci, NULLPTR, &g_stage);
+        device, &bci, NULLPTR, &p->stage);
     if (rc != VK_SUCCESS) return 0;
 
     VkMemoryRequirements req = {0, 0, 0, 0};
     ((void (*)(void*, VkBuffer, VkMemoryRequirements*))g_real_vkGetBufferMemoryRequirements)(
-        device, g_stage, &req);
+        device, p->stage, &req);
     u32 idx = pick_memory_type(req.memoryTypeBits,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateInfo mai = {0};
@@ -905,16 +939,16 @@ static int engine_ensure_stage(void* device, u64 need) {
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = idx;
     rc = ((i32 (*)(void*, const VkMemoryAllocateInfo*, const void*, u64*))g_real_vkAllocateMemory)(
-        device, &mai, NULLPTR, &g_stage_mem);
+        device, &mai, NULLPTR, &p->stage_mem);
     if (rc != VK_SUCCESS) return 0;
-    rc = ((i32 (*)(void*, VkBuffer, u64, u64))g_real_vkBindBufferMemory)(device, g_stage, g_stage_mem, 0);
+    rc = ((i32 (*)(void*, VkBuffer, u64, u64))g_real_vkBindBufferMemory)(device, p->stage, p->stage_mem, 0);
     if (rc != VK_SUCCESS) return 0;
     void* ptr = NULLPTR;
     rc = ((i32 (*)(void*, u64, u64, u64, u32, void**))g_real_vkMapMemory)(
-        device, g_stage_mem, 0, req.size, 0, &ptr);
+        device, p->stage_mem, 0, req.size, 0, &ptr);
     if (rc != VK_SUCCESS) return 0;
-    g_stage_ptr = ptr;
-    g_stage_size = req.size;
+    p->stage_ptr = ptr;
+    p->stage_size = req.size;
     return 1;
 }
 
@@ -946,8 +980,7 @@ extern int alr_internal_submit(void*, u32, const void*, u64);
 #endif
 
 // Every binary semaphore supplied to present must be consumed exactly once.
-static i32 submit_present(void* device, void* queue, VkCommandBuffer cb,
-                          u32 count, const u64* semaphores) {
+static i32 submit_present(void* device, void* queue, struct present* p, u32 count, const u64* semaphores) {
     u32 local[8];
     u32* stages = count <= 8 ? local : malloc((usize)count * sizeof(u32));
     if (!stages) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -958,42 +991,162 @@ static i32 submit_present(void* device, void* queue, VkCommandBuffer cb,
     info.pWaitSemaphores = semaphores;
     info.pWaitDstStageMask = stages;
     info.commandBufferCount = 1;
-    info.pCommandBuffers = &cb;
-    i32 rc = ((i32 (*)(void*, u32, const VkFence*))g_real_vkResetFences)(device, 1, &g_fence);
-    if (rc == VK_SUCCESS)
-        rc = internal_submit(
-            queue, 1, &info, g_fence);
+    info.pCommandBuffers = &p->cb;
+    i32 rc = ((i32 (*)(void*, u32, const VkFence*))g_real_vkResetFences)(device, 1, &p->fence);
+    if (rc == VK_SUCCESS) rc = internal_submit(queue, 1, &info, p->fence);
     if (stages != local) free(stages);
-    if (rc != VK_SUCCESS) return rc;
-#ifdef GUEST
-    return alr_present_wait(device, g_fence);
-#else
-    return ((i32 (*)(void*, u32, const VkFence*, u32, u64))g_real_vkWaitForFences)(
-        device, 1, &g_fence, 1, ~0UL);
-#endif
+    return rc;
 }
 
-static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
-                                u32 waitCount, const u64* waitSemaphores) {
-    if (!si->ahb) return 1;
-    if (!engine_init(device)) return 0;
+/* Present thread: the GPU is done with `p`; copy its pixels into the native buffer. */
+static void copy_to_native(struct present* p) {
+    /* Make device writes visible (no-op for coherent memory). */
+    VkMappedMemoryRange mr = {0};
+    mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    mr.memory = p->stage_mem;
+    mr.offset = 0;
+    mr.size = p->stage_size;
+    ((void (*)(void*, u32, const VkMappedMemoryRange*))g_real_vkInvalidateMappedMemoryRanges)(p->device, 1, &mr);
 
-    AHardwareBuffer_Desc desc = {0};
-    AHardwareBuffer_describe(si->ahb, &desc);
-    if (!desc.width || !desc.height) { log_str("[alr-vk] describe zero\n"); return 0; }
-    u32 bpp = format_bpp(desc.format);
-    u64 need = (u64)desc.width * (u64)desc.height * (u64)bpp;
-    // Benchmark only. Keep Android image recycling and wait for the real
-    // rendering submission, but do not transfer the pixels to the CPU.
-    static int skip_readback = -1;  // protected by the release lock
-    if (skip_readback < 0) {
-        extern char* getenv(const char*);
-        const char* sink = getenv("ALR_FRAME_SINK");
-        skip_readback = sink && str_eq(sink, "no-readback");
-        if (skip_readback) log_str("[alr-vk] benchmark: skipping GPU readback\n");
+    const AHardwareBuffer_Desc desc = p->desc;
+    void* dst = NULLPTR;
+    int lrc = AHardwareBuffer_lock(p->ahb, AHWB_USAGE_CPU_WRITE_OFTEN, -1, NULLPTR, &dst);
+    if (lrc != 0 || !dst) {
+        log_str("[alr-vk] ahb lock rc="); log_int(lrc); log_str(" usage="); log_int((i64)desc.usage);
+        log_str(" w="); log_int(desc.width); log_str(" h="); log_int(desc.height);
+        log_str(" stride="); log_int(desc.stride); log_str(" fmt="); log_int(desc.format); log_str("\n");
+        return;
     }
-    if (!skip_readback && !engine_ensure_stage(device, need)) { log_str("[alr-vk] stage create failed\n"); return 0; }
+    u32 bpp = format_bpp(desc.format);
+    u32 src_row = desc.width * bpp;
+    u32 dst_stride = (desc.stride ? desc.stride : desc.width) * bpp;
+    u32 row_copy = src_row < dst_stride ? src_row : dst_stride;
+    const u8* src = (const u8*)p->stage_ptr;
+    u8* out = (u8*)dst;
+    if (src_row == dst_stride) {
+        memcpy(out, src, (usize)src_row * desc.height);
+    } else for (u32 y = 0; y < desc.height; y++)
+        memcpy(out + (usize)y * dst_stride, src + (usize)y * src_row, row_copy);
+    AHardwareBuffer_unlock(p->ahb, NULLPTR);
+}
 
+static void signal_and_close(int fd) {
+    if (fd < 0) return;
+    u64 one = 1;
+    sys_write(fd, &one, sizeof(one));
+    close(fd);
+}
+
+static void* present_thread(void* unused) {
+    (void)unused;
+    pthread_mutex_lock(g_present_lock);
+    for (;;) {
+        while (!g_ordered) pthread_cond_wait(g_present_changed, g_present_lock);
+        struct present* p = g_order[0];
+        pthread_mutex_unlock(g_present_lock);
+#ifdef GUEST
+        i32 rc = alr_present_wait(p->device, p->fence);
+#else
+        i32 rc = ((i32 (*)(void*, u32, const VkFence*, u32, u64))g_real_vkWaitForFences)(
+            p->device, 1, &p->fence, 1, ~0UL);
+#endif
+        if (rc != VK_SUCCESS) { log_str("[alr-vk] present wait rc="); log_int(rc); log_str("\n"); }
+        else if (p->ahb) copy_to_native(p);
+        if (p->ahb) AHardwareBuffer_release(p->ahb);
+        signal_and_close(p->fd);
+        pthread_mutex_lock(g_present_lock);
+        for (u32 i = 1; i < g_ordered; i++) g_order[i - 1] = g_order[i];
+        g_ordered--;
+        p->busy = 0;
+        pthread_cond_broadcast(g_present_changed);
+    }
+    return NULLPTR;
+}
+
+/* Wait until no frame of `image` (0: of any image of `device`) is on its way. */
+static void presents_finish(void* device, VkImage image) {
+    pthread_mutex_lock(g_present_lock);
+    for (;;) {
+        int busy = 0;
+        for (u32 i = 0; i < ENGINES * PRESENTS && !busy; i++) {
+            struct present* p = &g_engines[i / PRESENTS].presents[i % PRESENTS];
+            busy = p->busy && (image ? p->image == image : p->device == device);
+        }
+        if (!busy) break;
+        pthread_cond_wait(g_present_changed, g_present_lock);
+    }
+    pthread_mutex_unlock(g_present_lock);
+}
+
+static struct present* present_take(struct engine* e, VkImage image) {
+    struct present* p = NULLPTR;
+    pthread_mutex_lock(g_present_lock);
+    if (!g_present_thread) {
+        long thread;
+        g_present_thread = pthread_create(&thread, NULLPTR, present_thread, NULLPTR) ? -1 : 1;
+        if (g_present_thread > 0) pthread_setname_np(thread, "alr-present");
+        else log_str("[alr-vk] no present thread\n");
+    }
+    while (g_present_thread > 0 && !p) {
+        for (u32 i = 0; i < PRESENTS && !p; i++) if (!e->presents[i].busy) p = &e->presents[i];
+        if (!p) pthread_cond_wait(g_present_changed, g_present_lock);
+    }
+    if (p) { p->busy = 1; p->device = e->device; p->image = image; p->ahb = NULLPTR; p->fd = -1; }
+    pthread_mutex_unlock(g_present_lock);
+    return p;
+}
+
+static void present_drop(struct present* p) {
+    pthread_mutex_lock(g_present_lock);
+    p->busy = 0;
+    pthread_cond_broadcast(g_present_changed);
+    pthread_mutex_unlock(g_present_lock);
+}
+
+static void record_copy(struct present* p) {
+    VkImageMemoryBarrier b1 = {0};
+    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b1.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b1.image = p->image;
+    b1.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b1.subresourceRange.baseMipLevel = 0;
+    b1.subresourceRange.levelCount = 1;
+    b1.subresourceRange.baseArrayLayer = 0;
+    b1.subresourceRange.layerCount = 1;
+    typedef void (*PFN_CPB)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
+                            const VkImageMemoryBarrier*);
+    ((PFN_CPB)g_real_vkCmdPipelineBarrier)(p->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULLPTR, 0, NULLPTR, 1, &b1);
+
+    VkBufferImageCopy region = {0};
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = p->desc.width;
+    region.imageExtent.height = p->desc.height;
+    region.imageExtent.depth = 1;
+    ((void (*)(VkCommandBuffer, VkImage, u32, VkBuffer, u32, const VkBufferImageCopy*))
+         g_real_vkCmdCopyImageToBuffer)(p->cb, p->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        p->stage, 1, &region);
+
+    VkImageMemoryBarrier b2 = b1;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b2.dstAccessMask = 0;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    ((PFN_CPB)g_real_vkCmdPipelineBarrier)(p->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULLPTR, 0, NULLPTR, 1, &b2);
+}
+
+/* Under lock(): submit what `p` is for (a copy into `ahb`, or nothing but the semaphores). On success the
+ * present thread owns `p`, and `*fence` is the release fence, -1 for one that has signalled. */
+static int present_start(void* queue, struct present* p, void* ahb,
+                         u32 waitCount, const u64* waitSemaphores, i32* fence) {
+    void* device = p->device;
     ensure_real(&g_real_vkBeginCommandBuffer, "vkBeginCommandBuffer");
     ensure_real(&g_real_vkEndCommandBuffer, "vkEndCommandBuffer");
     ensure_real(&g_real_vkResetCommandBuffer, "vkResetCommandBuffer");
@@ -1007,124 +1160,49 @@ static int copy_image_to_native(void* device, void* queue, struct swap_img* si,
         !g_real_vkCmdCopyImageToBuffer || !g_real_vkQueueSubmit || !g_real_vkWaitForFences ||
         !g_real_vkResetFences || !g_real_vkInvalidateMappedMemoryRanges) return 0;
 
-    int use_cache = copy_cache_enabled() && !skip_readback;
-    struct copy_cb_key key;
-    key.device = device;
-    key.image = si->image;
-    key.memory = si->memory;
-    key.ahb = si->ahb;
-    key.stage = g_stage;
-    key.stage_mem = g_stage_mem;
-    key.width = desc.width;
-    key.height = desc.height;
-    key.format = desc.format;
-    key.old_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    key.mid_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    key.new_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    struct copy_slot* slot = use_cache ? copy_cache_select(&key) : NULLPTR;
-    VkCommandBuffer cb = slot ? slot->cb : g_cb_copy;
-    i32 rc;
-    if (!slot || !slot->valid) {
-        rc = ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
-        if (rc != VK_SUCCESS) return 0;
-        VkCommandBufferBeginInfo bi = {0};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = use_cache ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        rc = ((i32 (*)(VkCommandBuffer, const VkCommandBufferBeginInfo*))g_real_vkBeginCommandBuffer)(cb, &bi);
-        if (rc != VK_SUCCESS) { copy_cache_invalidate(); return 0; }
-
-        if (skip_readback) {
-            rc = ((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
-            if (rc != VK_SUCCESS) return 0;
-            if (submit_present(device, queue, cb, waitCount, waitSemaphores) != VK_SUCCESS) return 0;
-            return 1;
+    // Benchmark only. Keep Android image recycling and wait for the real
+    // rendering submission, but do not transfer the pixels to the CPU.
+    static int skip_readback = -1;  // protected by the release lock
+    if (skip_readback < 0) {
+        extern char* getenv(const char*);
+        const char* sink = getenv("ALR_FRAME_SINK");
+        skip_readback = sink && str_eq(sink, "no-readback");
+        if (skip_readback) log_str("[alr-vk] benchmark: skipping GPU readback\n");
+    }
+    if (skip_readback) ahb = NULLPTR;
+    if (ahb) {
+        AHardwareBuffer_Desc desc = {0};
+        AHardwareBuffer_describe(ahb, &desc);
+        p->desc = desc;
+        if (!desc.width || !desc.height) { log_str("[alr-vk] describe zero\n"); return 0; }
+        if (!engine_ensure_stage(device, p, (u64)desc.width * desc.height * format_bpp(desc.format))) {
+            log_str("[alr-vk] stage create failed\n");
+            return 0;
         }
-
-        VkImageMemoryBarrier b1 = {0};
-        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b1.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b1.image = si->image;
-        b1.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        b1.subresourceRange.baseMipLevel = 0;
-        b1.subresourceRange.levelCount = 1;
-        b1.subresourceRange.baseArrayLayer = 0;
-        b1.subresourceRange.layerCount = 1;
-        ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
-                   const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
-            cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULLPTR, 0,
-            NULLPTR, 1, &b1);
-
-        VkBufferImageCopy region = {0};
-        region.bufferOffset = 0;
-        region.bufferRowLength = 0;
-        region.bufferImageHeight = 0;
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.mipLevel = 0;
-        region.imageSubresource.baseArrayLayer = 0;
-        region.imageSubresource.layerCount = 1;
-        region.imageOffset.x = 0; region.imageOffset.y = 0; region.imageOffset.z = 0;
-        region.imageExtent.width = desc.width;
-        region.imageExtent.height = desc.height;
-        region.imageExtent.depth = 1;
-        ((void (*)(VkCommandBuffer, VkImage, u32, VkBuffer, u32, const VkBufferImageCopy*))
-             g_real_vkCmdCopyImageToBuffer)(cb, si->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                            g_stage, 1, &region);
-
-        VkImageMemoryBarrier b2 = b1;
-        b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b2.dstAccessMask = 0;
-        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        ((void (*)(VkCommandBuffer, u32, u32, u32, u32, const void*, u32, const void*, u32,
-                   const VkImageMemoryBarrier*))g_real_vkCmdPipelineBarrier)(
-            cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULLPTR, 0,
-            NULLPTR, 1, &b2);
-
-        rc = ((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
-        if (rc != VK_SUCCESS) { copy_cache_invalidate(); return 0; }
-
     }
+    if (((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(p->cb, 0) != VK_SUCCESS) return 0;
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (((i32 (*)(VkCommandBuffer, const VkCommandBufferBeginInfo*))g_real_vkBeginCommandBuffer)(p->cb, &bi) != VK_SUCCESS) return 0;
+    if (ahb) record_copy(p);
+    if (((i32 (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(p->cb) != VK_SUCCESS) return 0;
+    if (submit_present(device, queue, p, waitCount, waitSemaphores) != VK_SUCCESS) return 0;
 
-    if (submit_present(device, queue, cb, waitCount, waitSemaphores) != VK_SUCCESS) {
-        copy_cache_invalidate();
-        return 0;
-    }
-
-    if (slot) slot->valid = 1;
-
-    /* Make host writes visible (no-op for coherent memory). */
-    VkMappedMemoryRange mr = {0};
-    mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    mr.memory = g_stage_mem;
-    mr.offset = 0;
-    mr.size = g_stage_size;
-    ((void (*)(void*, u32, const VkMappedMemoryRange*))g_real_vkInvalidateMappedMemoryRanges)(
-        device, 1, &mr);
-
-    void* dst = NULLPTR;
-    int lrc = AHardwareBuffer_lock(si->ahb, AHWB_USAGE_CPU_WRITE_OFTEN, -1, NULLPTR, &dst);
-    if (lrc != 0 || !dst) {
-        copy_cache_invalidate();
-        log_str("[alr-vk] ahb lock rc="); log_int(lrc); log_str(" usage="); log_int((i64)desc.usage);
-        log_str(" w="); log_int(desc.width); log_str(" h="); log_int(desc.height);
-        log_str(" stride="); log_int(desc.stride); log_str(" fmt="); log_int(desc.format); log_str("\n");
-        return 0;
-    }
-    u32 src_row = desc.width * bpp;
-    u32 dst_stride = (desc.stride ? desc.stride : desc.width) * bpp;
-    u32 row_copy = src_row < dst_stride ? src_row : dst_stride;
-    const u8* src = (const u8*)g_stage_ptr;
-    u8* out = (u8*)dst;
-    if (src_row == dst_stride) {
-        memcpy(out, src, (usize)src_row * desc.height);
-    } else for (u32 y = 0; y < desc.height; y++)
-        memcpy(out + (usize)y * dst_stride, src + (usize)y * src_row, row_copy);
-    AHardwareBuffer_unlock(si->ahb, NULLPTR);
+    /* Without a fence to hand out, the caller waits for the frame instead. */
+    int ours = fence ? eventfd(0, 02000000 /* EFD_CLOEXEC */) : -1;
+    int theirs = ours >= 0 ? fcntl(ours, 1030 /* F_DUPFD_CLOEXEC */, 0) : -1;
+    if (ours >= 0 && theirs < 0) { close(ours); ours = -1; }
+    if (ahb) AHardwareBuffer_acquire(ahb);
+    p->ahb = ahb;
+    p->fd = ours;
+    if (fence) *fence = theirs;
+    VkImage image = p->image;
+    pthread_mutex_lock(g_present_lock);
+    g_order[g_ordered++] = p;
+    pthread_cond_broadcast(g_present_changed);
+    pthread_mutex_unlock(g_present_lock);
+    if (ours < 0) presents_finish(device, image);
     return 1;
 }
 
@@ -1151,7 +1229,7 @@ static i32 wrap_vkCreateImage(void* device, const VkImageCreateInfo* pInfo,
     if (rc != VK_SUCCESS) { unlock(); return rc; }
 
     u64 mem = image_alloc_bind(device, *pImage);
-    struct swap_img* si = mem ? img_alloc_slot(*pImage) : NULLPTR;
+    struct swap_img* si = mem ? img_alloc_slot(device, *pImage) : NULLPTR;
     if (!mem || !si) {
         unlock();
         wrap_vkDestroyImage(device, *pImage, allocator);
@@ -1165,7 +1243,6 @@ static i32 wrap_vkCreateImage(void* device, const VkImageCreateInfo* pInfo,
     }
     si->memory = mem;
     si->ahb = first_nb->ahb;
-    copy_cache_forget(*pImage);
     if (si->ahb) AHardwareBuffer_acquire(si->ahb);
     log_str("[alr-vk] createImage native img="); log_hex(*pImage);
     log_str(" mem="); log_hex(mem); log_str(" ahb="); log_hex((u64)first_nb->ahb);
@@ -1179,8 +1256,8 @@ static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocat
     typedef void (*PFN_DI)(void*, VkImage, const void*);
     if (!g_real_vkDestroyImage) g_real_vkDestroyImage = real_dev("vkDestroyImage");
     PFN_DI real = (PFN_DI)g_real_vkDestroyImage;
+    presents_finish(device, image);
     lock();
-    copy_cache_forget(image);
     struct swap_img* si = img_find(image);
     if (si) {
         u64 mem = si->memory;
@@ -1198,6 +1275,24 @@ static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocat
     }
     unlock();
     real(device, image, allocator);
+}
+
+static void wrap_vkDestroyDevice(void* device, const void* allocator) {
+    if (!device) return;
+    presents_finish(device, 0); /* the application uses the device no more, so none can follow */
+    lock();
+    for (u32 i = 0; i < MAX_SWAP_IMAGES; i++) if (g_imgs[i].used && g_imgs[i].device == device) {
+        if (g_imgs[i].ahb) AHardwareBuffer_release(g_imgs[i].ahb);
+        img_remove(g_imgs[i].image);
+    }
+    if (device == g_device) g_device = NULLPTR;
+    for (u32 i = 0; i < ENGINES; i++) {
+        struct engine* e = &g_engines[i];
+        if (e->device == device) memset(e, 0, sizeof(*e)); /* its objects go with the device */
+        else if (e->device && !g_device) g_device = e->device;
+    }
+    unlock();
+    ((void (*)(void*, const void*))g_real_vkDestroyDevice)(device, allocator);
 }
 
 static i32 wrap_vkBindImageMemory2(void* device, u32 count,
@@ -1228,8 +1323,7 @@ static i32 wrap_vkBindImageMemory2(void* device, u32 count,
         result = real(device, 1, &bi);
         restore_pnext(st, nst);
         if (result == VK_SUCCESS) {
-            copy_cache_forget(bi.image);
-            struct swap_img* si = img_alloc_slot(bi.image);
+            struct swap_img* si = img_alloc_slot(device, bi.image);
             if (si) {
                 si->memory = mem;
                 si->ahb = first_nb->ahb;
@@ -1271,14 +1365,16 @@ static i32 wrap_vkGetSwapchainGrallocUsage4ANDROID(void* device, const void* inf
 
 static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFenceFd,
                                       VkSemaphore semaphore, VkFence vkFence) {
-    (void)image;
     if (nativeFenceFd >= 0) {
         sync_wait(nativeFenceFd, -1);
         close(nativeFenceFd);
     }
+    /* A consumer that skips a frame gives its buffer back before that frame is finished. */
+    presents_finish(device, image);
     if (!semaphore && !vkFence) return VK_SUCCESS;
     lock();
-    if (!engine_init(device)) { log_str("[alr-vk] acquire engine_init failed\n"); unlock(); return VK_SUCCESS; }
+    struct engine* e = engine_of(device);
+    if (!e) { log_str("[alr-vk] acquire: no engine\n"); unlock(); return VK_SUCCESS; }
     ensure_real(&g_real_vkBeginCommandBuffer, "vkBeginCommandBuffer");
     ensure_real(&g_real_vkEndCommandBuffer, "vkEndCommandBuffer");
     ensure_real(&g_real_vkResetCommandBuffer, "vkResetCommandBuffer");
@@ -1298,17 +1394,17 @@ static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFen
         signal_only = value && str_eq(value, "1");
         if (signal_only) log_str("[alr-vk] signal-only acquire enabled\n");
     }
-    if (signal_only && g_queue0) {
+    if (signal_only && e->queue0) {
         VkSubmitInfo signal = {0};
         signal.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         signal.signalSemaphoreCount = semaphore ? 1 : 0;
         signal.pSignalSemaphores = semaphore ? &semaphore : NULLPTR;
-        i32 rc = internal_submit(g_queue0, 1, &signal, vkFence);
+        i32 rc = internal_submit(e->queue0, 1, &signal, vkFence);
         unlock();
         return rc;
     }
 #endif
-    VkCommandBuffer cb = g_cb_signal;
+    VkCommandBuffer cb = e->cb_signal;
     ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
     VkCommandBufferBeginInfo bi = {0};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1323,7 +1419,7 @@ static i32 wrap_vkAcquireImageANDROID(void* device, VkImage image, i32 nativeFen
     sinfo.signalSemaphoreCount = semaphore ? 1 : 0;
     sinfo.pSignalSemaphores = &semaphore;
     i32 rc = internal_submit(
-        g_queue0 ? g_queue0 : NULLPTR, 1, &sinfo, vkFence);
+        e->queue0, 1, &sinfo, vkFence);
     if (rc != VK_SUCCESS) { log_str("[alr-vk] acquire submit rc="); log_int(rc); log_str("\n"); }
     unlock();
     return rc;
@@ -1342,9 +1438,10 @@ static i32 wrap_vkImportFenceFdKHR(void* device, const VkImportFenceFdInfoKHR* i
     }
     lock();
     i32 rc = VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (engine_init(device)) {
+    struct engine* e = engine_of(device);
+    if (e) {
         ensure_real(&g_real_vkQueueSubmit, "vkQueueSubmit");
-        if (g_real_vkQueueSubmit && g_queue0) rc = internal_submit(g_queue0, 0, NULLPTR, info->fence);
+        if (g_real_vkQueueSubmit && e->queue0) rc = internal_submit(e->queue0, 0, NULLPTR, info->fence);
     }
     unlock();
     return rc;
@@ -1356,7 +1453,7 @@ struct VkFenceGetFdInfoKHR { u32 sType; const void* pNext; VkFence fence; u32 ha
 static i32 wrap_vkGetFenceFdKHR(void* device, const VkFenceGetFdInfoKHR* info, i32* fd) {
     if (info->handleType != 8 /* SYNC_FD */) return VK_ERROR_OUT_OF_HOST_MEMORY;
     lock();
-    int ok = engine_init(device);
+    int ok = engine_of(device) != NULLPTR;
     ensure_real(&g_real_vkWaitForFences, "vkWaitForFences");
     ensure_real(&g_real_vkResetFences, "vkResetFences");
     ok = ok && g_real_vkWaitForFences && g_real_vkResetFences;
@@ -1375,37 +1472,21 @@ static i32 wrap_vkQueueSignalReleaseImageANDROID(void* queue, u32 waitCount,
     if (pFence) *pFence = -1;
     lock();
     struct swap_img* si = img_find(image);
-    if (si && si->ahb) {
-        void* device = g_device;
-        if (device) {
-            int ok = copy_image_to_native(device, queue, si, waitCount, waitSemaphores);
-            if (!ok) log_str("[alr-vk] copy FAILED\n");
-        }
-    } else if (waitCount && waitSemaphores) {
-        /* No tracked image: still consume the semaphores so the app's queue is
-         * not left waiting on an unsignalled binary semaphore. */
-        void* device = g_device;
-        if (device && engine_init(device)) {
-            ensure_real(&g_real_vkBeginCommandBuffer, "vkBeginCommandBuffer");
-            ensure_real(&g_real_vkEndCommandBuffer, "vkEndCommandBuffer");
-            ensure_real(&g_real_vkQueueSubmit, "vkQueueSubmit");
-            ensure_real(&g_real_vkResetFences, "vkResetFences");
-            ensure_real(&g_real_vkWaitForFences, "vkWaitForFences");
-            VkCommandBuffer cb = g_cb_copy;
-            /* This path overwrites g_cb_copy with an empty one-shot buffer. */
-            copy_cache_invalidate();
-            ((i32 (*)(VkCommandBuffer, u32))g_real_vkResetCommandBuffer)(cb, 0);
-            VkCommandBufferBeginInfo bi = {0};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            ((void (*)(VkCommandBuffer, const VkCommandBufferBeginInfo*))g_real_vkBeginCommandBuffer)(cb, &bi);
-            ((void (*)(VkCommandBuffer))g_real_vkEndCommandBuffer)(cb);
-            i32 rc = submit_present(device, queue, cb, waitCount, waitSemaphores);
-            unlock();
-            return rc;
-        }
-    }
+    struct engine* e = engine_of(si ? si->device : g_device);
     unlock();
+    /* Not under lock(): this may wait for an earlier frame. */
+    struct present* p = e ? present_take(e, image) : NULLPTR;
+    if (!p) { log_str("[alr-vk] present: no engine\n"); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    lock();
+    si = img_find(image);
+    void* ahb = si ? si->ahb : NULLPTR;
+    /* An image that is not tracked: still consume the semaphores, so that the application's queue is not
+     * left waiting on an unsignalled binary semaphore. */
+    int todo = ahb || (waitCount && waitSemaphores);
+    int ok = todo && present_start(queue, p, ahb, waitCount, waitSemaphores, pFence);
+    unlock();
+    if (todo && !ok) log_str("[alr-vk] copy FAILED\n");
+    if (!ok) present_drop(p);
     return VK_SUCCESS;
 }
 

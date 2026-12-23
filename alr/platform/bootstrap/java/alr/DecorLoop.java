@@ -132,6 +132,9 @@ final class DecorLoop {
         if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         else bitmap.eraseColor(0);
         Canvas canvas = new Canvas(bitmap);
+        try { // RuntimeShader: refused for software drawing, which Skia can do all the same
+            Canvas.class.getMethod("setHwFeaturesInSwModeEnabled", boolean.class).invoke(canvas, true);
+        } catch (ReflectiveOperationException ignored) {}
         SubWindows.beginDraw(decor);
         decor.draw(canvas);
         SubWindows.update(decor, w, h);

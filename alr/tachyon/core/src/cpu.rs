@@ -36,6 +36,8 @@ pub struct Cpu {
     /// Set when guest code mappings changed (munmap/mprotect/exec mmap, `ic`): the JIT must drop
     /// its translations before running anything else.
     pub flush_jit: bool,
+    /// Newest entry of the translated code's return stack (see `jit::Returns`).
+    pub returns: u64,
 }
 
 impl Default for Cpu {
@@ -57,6 +59,7 @@ impl Default for Cpu {
             proc: None,
             clear_child_tid: 0,
             flush_jit: false,
+            returns: 0,
         }
     }
 }

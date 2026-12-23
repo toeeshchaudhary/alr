@@ -315,6 +315,13 @@ impl Code {
         self.add_fixup(FixupKind::Rel32, off, Some(l))
     }
 
+    /// `lea dst, [rip + label]`: the address of the label.
+    pub fn lea_label(&mut self, dst: crate::reg::R64, l: Label) -> FixupId {
+        self.lea_r64(dst, Mem::rip(0));
+        let off = self.buf.len() - 4;
+        self.add_fixup(FixupKind::Rel32, off, Some(l))
+    }
+
     /// `jmp short label` (rel8 fixup).
     #[inline]
     pub fn jmp_label_short(&mut self, l: Label) -> FixupId {

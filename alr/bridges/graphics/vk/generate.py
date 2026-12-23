@@ -168,7 +168,7 @@ for i,c in enumerate(sorted(core),1):
         print('int alr_present_wait(void *device,uint64_t fence){')
         print(f'args_vkWaitForFences *a=begin({i},sizeof(*a));')
         print('VkFence f=(VkFence)fence; *a=(args_vkWaitForFences){device,1,&f,1,~0UL};')
-        print('header.internal_submit=2; visit_vkWaitForFences(a); transact();return finish();}')
+        print('header.internal_submit=2; visit_vkWaitForFences(a); return (int)wait_call();}')
     if c=='vkQueueSubmit':
         # Only the HAL's private acquire and readback commands can bypass
         # host-write visibility checks. Keep application submissions unchanged.

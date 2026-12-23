@@ -33,7 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class Packages {
     private static final String TAG = "ALRPackages";
-    private static final File DIR = new File("/data/alr-framework/packages");
+    static final File DIR = new File("/data/alr-framework/packages");
     private static final File SHOWN = new File("/data/alr-framework/packages-shown");
     static final boolean ON = "1".equals(System.getenv("ALR_PACKAGES"));
     private static final int FIRST_UID = 10200;
@@ -43,7 +43,10 @@ final class Packages {
     private static int requests;
 
     /** Ask the desk and wait. {"ok", package} or {"aborted" | "failed", message}. */
-    private static String[] ask(String... words) {
+    private static String[] ask(String... words) { return ask(50, words); }
+
+    /** As above, looking for the answer every `every` ms. */
+    static String[] ask(int every, String... words) {
         try {
             String id;
             synchronized (Packages.class) { id = String.valueOf(++requests); }
@@ -52,7 +55,7 @@ final class Packages {
             Files.write(draft.toPath(), String.join("\t", words).getBytes("UTF-8"));
             Files.move(draft.toPath(), new File(DIR, "in/" + id).toPath(), StandardCopyOption.ATOMIC_MOVE);
             while (true) {
-                Thread.sleep(50);
+                Thread.sleep(every);
                 if (!answer.exists()) continue;
                 String text = new String(Files.readAllBytes(answer.toPath()), "UTF-8");
                 if (!text.endsWith("\n")) continue;
@@ -62,6 +65,38 @@ final class Packages {
             }
         } catch (Exception e) {
             return new String[] {"failed", e.toString()};
+        }
+    }
+
+    /** Ask the user for those of `names` the app does not have yet, then do `then`. The desk remembers the answer
+     *  for later runs, and says no by itself to what ALR has nothing to give for, such as a camera. */
+    static void permit(String[] names, Runnable then) {
+        List<String> missing = new ArrayList<>();
+        for (String n : names) if (n != null && SystemStubs.permission(n, SystemStubs.pkg) != SystemStubs.GRANTED) missing.add(n);
+        if (!ON || missing.isEmpty()) { then.run(); return; }
+        async(() -> {
+            String[] said = ask(50, "permit", String.join(",", missing));
+            if (said[0].equals("ok") && said.length > 1) SystemStubs.allow(said[1].split(","));
+            then.run();
+        });
+    }
+
+    /** A page of the phone's settings where the user could allow something: ask for that right away. */
+    static boolean settings(Intent i, Runnable then) {
+        String a = i == null || i.getAction() == null ? "" : i.getAction();
+        String files = "android.permission.MANAGE_EXTERNAL_STORAGE", notify = "android.permission.POST_NOTIFICATIONS";
+        switch (a) {
+            case "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION": case "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION":
+                permit(new String[] {files}, then);
+                return true;
+            case "android.settings.APP_NOTIFICATION_SETTINGS": case "android.settings.CHANNEL_NOTIFICATION_SETTINGS":
+                permit(new String[] {notify}, then);
+                return true;
+            case "android.settings.APPLICATION_DETAILS_SETTINGS":
+                PackageInfo own = SystemStubs.infoForPackage(SystemStubs.pkg);
+                permit(own == null || own.requestedPermissions == null ? new String[0] : own.requestedPermissions, then);
+                return true;
+            default: return false;
         }
     }
 
@@ -158,9 +193,11 @@ final class Packages {
         return e == null ? null : e.installer;
     }
 
-    /** Launcher activities matching a query for them, the hosted app's own included. */
+    /** Launcher activities matching a query for them, the hosted app's own included, and the desktop for links. */
     private static List<ResolveInfo> launchers(Intent intent) {
         List<ResolveInfo> out = new ArrayList<>();
+        ActivityInfo desktop = Desktop.handler(intent);
+        if (desktop != null) out.add(resolved(desktop));
         if (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction()) || !intent.hasCategory(Intent.CATEGORY_LAUNCHER)) return out;
         String only = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
         if (only == null || only.equals(SystemStubs.pkg)) {
@@ -290,11 +327,11 @@ final class Packages {
     private static final Map<IBinder, IBinder> CALLBACKS = new ConcurrentHashMap<>();
     private static int lastSession = (int) (System.currentTimeMillis() / 1000 % 1000000) * 1000;
 
-    private static Context context() throws Exception {
+    static Context context() throws Exception {
         return (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
     }
 
-    private static void async(Runnable r) { new Thread(r, "alr-packages").start(); }
+    static void async(Runnable r) { new Thread(r, "alr-packages").start(); }
 
     /** Tell whoever watches sessions. */
     private static void notify(String method, Class<?>[] types, Object... args) {

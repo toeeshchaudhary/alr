@@ -81,6 +81,15 @@ fn empty_ibtc() -> Box<[IbtcSet]> {
 struct IbtcSet([u64; 4]);
 const MAX_BLOCK_INSNS: usize = 200;
 
+/// Where the latest calls return to: (guest pc, host code) pairs in a ring. A call adds one and a
+/// return takes one, so a return seldom needs the lookup table, whose entries for all the places a
+/// program returns to do not fit in the first-level cache. Only a hint: a return whose guest address
+/// is not the newest entry's uses the table. Aligned to its size, so that adding to the low byte of
+/// a pointer into it wraps around.
+#[repr(C, align(256))]
+struct Returns([[u64; 2]; 16]);
+const NO_RETURNS: Returns = Returns([[1, 0]; 16]); // no aligned address matches 1
+
 thread_local! {
     /// The CPU most recently entered on this thread (crash diagnostics only).
     static LAST_CPU: std::cell::Cell<*const Cpu> = const { std::cell::Cell::new(std::ptr::null()) };
@@ -239,6 +248,9 @@ fn off_pc() -> i32 {
 fn off_nzcv() -> i32 {
     offset_of!(Cpu, nzcv) as i32
 }
+fn off_returns() -> i32 {
+    offset_of!(Cpu, returns) as i32
+}
 fn cpu_mem(off: i32) -> Mem {
     Mem::base_disp(R64::RBX, off - BIAS)
 }
@@ -251,6 +263,7 @@ pub struct Jit {
     pub chained: usize,
     /// Direct-mapped (guest pc, host entry) pairs for indirect branches.
     ibtc: Box<[IbtcSet]>,
+    returns: Box<Returns>,
     lzcnt: bool,
     sse41: bool,
     fma: bool,
@@ -263,6 +276,8 @@ pub struct Jit {
     host_stub: u64,
     /// Second half of `Gen::indirect_exit`, the same for every block.
     second_stub: u64,
+    /// `Gen::indirect_exit` for returns the return stack does not know.
+    lookup_stub: u64,
     enter: Enter,
     /// Guest address just past the most recently translated block.
     last_end: u64,
@@ -273,6 +288,8 @@ struct Gen {
     exits: Vec<Exit>,
     /// Offsets of the displacements of jumps to `Jit::second_stub`.
     seconds: Vec<usize>,
+    /// Offsets of the displacements of jumps to `Jit::lookup_stub`.
+    lookups: Vec<usize>,
     /// Slow paths, emitted after the block's straight-line code.
     cold: Vec<Cold>,
     /// The block has checked that FPCR is 0 (compile-time state).
@@ -635,6 +652,33 @@ impl Gen {
         self.c.jcc_placeholder(X::NE);
         self.seconds.push(self.c.offset() - 4);
         self.c.jmp_m64(Mem::base_disp(R64(RDX), 8));
+    }
+
+    /// Jump to the guest address in RAX, most likely where the newest call returns to.
+    fn return_exit(&mut self) {
+        self.c.mov_rm(R64(RCX), cpu_mem(off_returns()));
+        self.c.mov_rm(R64(RDX), Mem::base(R64(RCX)));
+        self.c.mov_rm(R64::RSI, Mem::base_disp(R64(RCX), 8));
+        self.c.sub_ri(R8(RCX), 16);
+        self.c.mov_mr(cpu_mem(off_returns()), R64(RCX));
+        self.c.cmp_rr(R64(RAX), R64(RDX));
+        self.c.jcc_placeholder(X::NE);
+        self.lookups.push(self.c.offset() - 4);
+        self.c.jmp_r64(R64::RSI);
+    }
+
+    /// A call: `ret` to x30 and the return stack. Leaves RAX alone.
+    fn call_returns_to(&mut self, ret: u64) {
+        self.imm64(RDX, ret);
+        self.st(RDX, 30);
+        self.c.mov_rm(R64(RCX), cpu_mem(off_returns()));
+        self.c.add_ri(R8(RCX), 16);
+        self.c.mov_mr(Mem::base(R64(RCX)), R64(RDX));
+        let stub = self.c.new_label();
+        self.c.lea_label(R64(RDX), stub);
+        self.exits.push(Exit { at: self.c.offset() - 4, target: ret, stub });
+        self.c.mov_mr(Mem::base_disp(R64(RCX), 8), R64(RDX));
+        self.c.mov_mr(cpu_mem(off_returns()), R64(RCX));
     }
 
     fn goto(&mut self, target: u64) {
@@ -1579,8 +1623,7 @@ impl Gen {
             }
             Insn::Branch { link, offset } => {
                 if link {
-                    self.imm64(RDX, pc + 4);
-                    self.st(RDX, 30);
+                    self.call_returns_to(pc + 4);
                 }
                 self.goto(pc.wrapping_add(offset as i64 as u64));
                 Some(true)
@@ -1615,11 +1658,14 @@ impl Gen {
             }
             Insn::BranchReg { kind, rn } => {
                 self.ld(RAX, rn);
-                if kind == RegBranchKind::Blr {
-                    self.imm64(RDX, pc + 4);
-                    self.st(RDX, 30);
+                match kind {
+                    RegBranchKind::Ret => self.return_exit(),
+                    RegBranchKind::Br => self.indirect_exit(),
+                    RegBranchKind::Blr => {
+                        self.call_returns_to(pc + 4);
+                        self.indirect_exit();
+                    }
                 }
-                self.indirect_exit();
                 Some(true)
             }
             Insn::Sys { crn: 7, crm: 5, .. } => None, // IC: the interpreter requests a JIT flush
@@ -2171,6 +2217,7 @@ impl Jit {
             pending: PcMap::default(),
             chained: 0,
             ibtc: empty_ibtc(),
+            returns: Box::new(NO_RETURNS),
             lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             sse41: std::arch::is_x86_feature_detected!("sse4.2"),
             fma: std::arch::is_x86_feature_detected!("fma"),
@@ -2179,6 +2226,7 @@ impl Jit {
             epoch: Box::new(CODE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)),
             host_stub: 0,
             second_stub: 0,
+            lookup_stub: 0,
             enter: not_yet,
             last_end: 0,
         };
@@ -2192,6 +2240,7 @@ impl Jit {
         Gen {
             exits: Vec::new(),
             seconds: Vec::new(),
+            lookups: Vec::new(),
             cold: Vec::new(),
             fpcr_ok: false,
             fwd: None,
@@ -2224,6 +2273,9 @@ impl Jit {
         g.c.bind_label(miss);
         g.epilogue_with_rax();
         self.second_stub = self.install(g, None).1 as u64;
+        let mut g = self.gen(None);
+        g.indirect_exit();
+        self.lookup_stub = self.install(g, None).1 as u64;
         self.emit_host_stub();
     }
 
@@ -2240,7 +2292,7 @@ impl Jit {
         g.c.mov_rm(R64::RAX, cpu_mem(off_pc()));
         let exit = g.exit;
         g.c.jcc_label(X::NE, exit);
-        g.indirect_exit();
+        g.return_exit();
         g.c.bind_label(exit);
         g.c.pop_r64(R64::RBX);
         g.c.ret();
@@ -2258,10 +2310,12 @@ impl Jit {
         unsafe {
             std::ptr::copy_nonoverlapping(near.as_ptr(), a.rw, near.len());
             std::ptr::copy_nonoverlapping(rest.as_ptr(), far.rw, rest.len());
-            for at in g.seconds {
+            let stubs = g.seconds.iter().map(|&at| (at, self.second_stub))
+                .chain(g.lookups.iter().map(|&at| (at, self.lookup_stub)));
+            for (at, stub) in stubs {
                 assert!(at + 4 <= split || at >= split);
                 let (rw, rx) = if at < split { (a.rw.add(at), a.rx.add(at)) } else { (far.rw.add(at - split), far.rx.add(at - split)) };
-                Self::patch(Site { rw, rx }, self.second_stub);
+                Self::patch(Site { rw, rx }, stub);
             }
         }
         self.cache.flush();
@@ -2294,6 +2348,7 @@ impl Jit {
         // In place: translated code holds this table's address.
         self.ibtc.fill(IbtcSet([0; 4]));
         self.ibtc[0] = IbtcSet([1, 0, 1, 0]);
+        *self.returns = NO_RETURNS;
         self.chained = 0;
         self.emit_stubs();
     }
@@ -2424,6 +2479,7 @@ impl Jit {
     pub fn run_until(&mut self, cpu: &mut Cpu, stop_pc: u64) -> Result<(), Fault> {
         while cpu.pc != stop_pc && cpu.exit.is_none() {
             let f = self.block(cpu.pc, Some(stop_pc));
+            self.lend_returns(cpu);
             let next = unsafe { (self.enter)(cpu, f) };
             cpu.pc = next;
             if cpu.flush_jit {
@@ -2438,10 +2494,19 @@ impl Jit {
         Ok(())
     }
 
+    /// Make `cpu` use this JIT's return stack; it may have run elsewhere before.
+    fn lend_returns(&self, cpu: &mut Cpu) {
+        let ring = &*self.returns as *const Returns as u64;
+        if cpu.returns & !255 != ring {
+            cpu.returns = ring;
+        }
+    }
+
     /// Execute exactly one translated block at `cpu.pc` and return. For use by dispatchers.
     pub fn step_block(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
         LAST_CPU.with(|c| c.set(cpu as *const Cpu));
         let f = self.block(cpu.pc, None);
+        self.lend_returns(cpu);
         let next = unsafe { (self.enter)(cpu, f) };
         cpu.pc = next;
         if cpu.flush_jit {

@@ -408,6 +408,22 @@ public class MiniRuntime {
         }
     }
 
+    /** Serve `authority` with a provider of ours, as if `pkg` had it. */
+    static void publishProvider(String authority, String pkg, android.content.ContentProvider provider) throws Exception {
+        ProviderInfo info = new ProviderInfo();
+        info.authority = authority;
+        info.name = provider.getClass().getName();
+        info.packageName = pkg;
+        info.exported = info.enabled = info.grantUriPermissions = true;
+        info.applicationInfo = makeAppInfo(pkg, "/system/framework/framework-res.apk");
+        provider.attachInfo(Packages.context(), info);
+        Constructor<?> c = Class.forName("android.app.ContentProviderHolder").getDeclaredConstructor(ProviderInfo.class);
+        c.setAccessible(true);
+        Object holder = c.newInstance(info);
+        setField(holder, "provider", android.content.ContentProvider.class.getMethod("getIContentProvider").invoke(provider));
+        publishedProviders.put(authority, holder);
+    }
+
     /** The holder a process published for `authority`, waiting briefly for a provider host still starting. */
     static Object publishedProviderHolder(String authority, long waitMs) {
         long deadline = android.os.SystemClock.elapsedRealtime() + waitMs;
@@ -997,14 +1013,52 @@ public class MiniRuntime {
         };
     }
 
+    private static String androidId;
+
+    /** A setting that every phone has, or null. Those with a sensible default are left to it. */
+    private static synchronized String setting(String name) {
+        if (name == null) return null;
+        switch (name) {
+            case "android_id": { // a random number for each app, the same for as long as its data lives
+                if (androidId != null) return androidId;
+                String data = System.getenv("ALR_PRIVATE_DATA");
+                if (data == null || ServiceBinding.providerCaller()) return null;
+                java.nio.file.Path at = java.nio.file.Paths.get(data, ".alr-android-id");
+                try {
+                    if (!java.nio.file.Files.exists(at))
+                        java.nio.file.Files.write(at, String.format("%016x", new java.security.SecureRandom().nextLong()).getBytes());
+                    return androidId = new String(java.nio.file.Files.readAllBytes(at)).trim();
+                } catch (java.io.IOException e) { Log.w(TAG, "android_id: " + e); return null; }
+            }
+            case "screen_brightness": return "128";
+            case "screen_brightness_mode": case "airplane_mode_on": case "development_settings_enabled": case "adb_enabled":
+            case "location_mode": case "low_power": case "stay_on_while_plugged_in": return "0";
+            case "screen_off_timeout": return "60000";
+            case "accelerometer_rotation": case "auto_time": case "auto_time_zone": case "device_provisioned":
+            case "user_setup_complete": case "sound_effects_enabled": case "haptic_feedback_enabled": return "1";
+            default: return null;
+        }
+    }
+
     static Binder makeSettingsProvider(final String apk) throws Exception {
         return new Binder() {
             @Override
             protected boolean onTransact(int c, Parcel d, Parcel r, int f) throws RemoteException {
                 Log.i(TAG, "contentprovider txn code=" + c);
                 if (c == 21) { // IContentProvider.CALL_TRANSACTION = FIRST_CALL_TRANSACTION + 20
+                    Bundle answer = new Bundle();
+                    try {
+                        d.enforceInterface("android.content.IContentProvider");
+                        // The caller. AttributionSource itself refuses to be read outside a real binder call.
+                        ((android.os.Parcelable.Creator<?>) getStatic(Class.forName("android.content.AttributionSourceState"), "CREATOR"))
+                                .createFromParcel(d);
+                        d.readString(); // authority
+                        String method = d.readString(), name = d.readString();
+                        String value = method == null || !method.startsWith("GET_") ? null : setting(name);
+                        if (value != null) answer.putString("value", value);
+                    } catch (Exception e) { Log.w(TAG, "settings: " + e); }
                     r.writeNoException();
-                    r.writeBundle(new Bundle());
+                    r.writeBundle(answer);
                     return true;
                 }
                 r.writeNoException();
@@ -1688,61 +1742,6 @@ public class MiniRuntime {
                     throw new SecurityException("Unsupported AppOps operation " + name);
                 }
             });
-            // JobScheduler: WorkManager and many libraries call getSystemService(JobScheduler) during
-            // Application.onCreate and dereference the result. Accept scheduling requests (there is
-            // no job runner here: jobs never fire), keep nothing, report an empty pending list.
-            final Method jobName = Class.forName("android.app.job.IJobScheduler$Stub")
-                    .getMethod("getDefaultTransactionName", int.class);
-            add.invoke(null, "jobscheduler", new Binder() {
-                { attachInterface(null, "android.app.job.IJobScheduler"); }
-                @Override
-                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                        throws RemoteException {
-                    if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION)
-                        return super.onTransact(code, data, reply, flags);
-                    data.enforceInterface("android.app.job.IJobScheduler");
-                    String name;
-                    try {
-                        name = (String) jobName.invoke(null, code);
-                    } catch (ReflectiveOperationException e) {
-                        return false;
-                    }
-                    Log.i(TAG, "jobscheduler " + name);
-                    if (reply == null) return true;
-                    reply.writeNoException();
-                    switch (name) {
-                        case "schedule": case "enqueue": case "scheduleAsPackage":
-                            reply.writeInt(1); // RESULT_SUCCESS
-                            break;
-                        case "getAllPendingJobs": case "getAllPendingJobsInNamespace":
-                            try {
-                                Object slice = Class.forName("android.content.pm.ParceledListSlice")
-                                        .getConstructor(java.util.List.class)
-                                        .newInstance(new java.util.ArrayList<Object>());
-                                reply.writeInt(1);
-                                ((android.os.Parcelable) slice).writeToParcel(reply, 0);
-                            } catch (ReflectiveOperationException e) {
-                                reply.writeInt(0);
-                            }
-                            break;
-                        case "getPendingJob":
-                            reply.writeInt(0); // null JobInfo
-                            break;
-                        case "getPendingJobReason":
-                            reply.writeInt(0); // REASON_UNDEFINED
-                            break;
-                        case "getPendingJobReasons":
-                            reply.writeIntArray(new int[] {0});
-                            break;
-                        case "canRunUserInitiatedJobs": case "hasRunUserInitiatedJobsPermission":
-                            reply.writeBoolean(false);
-                            break;
-                        default:
-                            break; // void methods (cancel, cancelAll, ...)
-                    }
-                    return true;
-                }
-            });
             String[] dummyNames = new String[] {
                 // Native (C++ AIDL) services with no Java stub; everything else is in SystemStubs.
                 // An empty reply reads as 0 / null: sensorservice then reports no sensors (native
@@ -1797,7 +1796,7 @@ public class MiniRuntime {
                             if (target == null && code == startSenderTxn) {
                                 Log.i(TAG, "startActivityIntentSender: not an activity of this app");
                                 result = -96; // START_CANCELED: the caller gets a SendIntentException
-                            } else startActivity(launchPkg, target, resultTo, who, request);
+                            } else result = startActivity(launchPkg, target, resultTo, who, request);
                         } catch (Throwable t) {
                             Log.e(TAG, "startActivity parse failed", t);
                         }
@@ -1821,7 +1820,7 @@ public class MiniRuntime {
                 add.invoke(null, dn, d);
             }
             add.invoke(null, "permission", SystemStubs.nativePermissionController());
-            add.invoke(null, "media.player", SystemStubs.mediaPlayerService());
+            add.invoke(null, "media.player", new Players());
             add.invoke(null, "media.resource_manager", SystemStubs.mediaResourceManager());
             Log.i(TAG, "addService(activity,package,+dummies) done");
             // Our libaaudio also carries AudioTrack natives that need no audioserver.
@@ -2060,8 +2059,9 @@ public class MiniRuntime {
     }
 
     /** Start an activity of the app, or do what comes closest to starting one of another app. */
-    private static void startActivity(String launchPkg, Intent target, IBinder resultTo, String who, int request) {
-        String cls = target == null || target.getComponent() == null ? null : target.getComponent().getClassName();
+    /** START_SUCCESS, or the code that makes the caller throw ActivityNotFoundException. */
+    private static int startActivity(String launchPkg, Intent target, IBinder resultTo, String who, int request) {
+        String cls = target == null || target.getComponent() == null ? ServiceBinding.ownActivity(target) : target.getComponent().getClassName();
         if (cls != null && cls.startsWith(".")) cls = launchPkg + cls;
         if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
         if (cls != null && hostedActivities.containsKey(cls)) {
@@ -2081,14 +2081,22 @@ public class MiniRuntime {
             }, "alr-start-activity").start();
         } else if (Packages.startActivity(target)) {
             Log.i(TAG, "startActivity outside the app: " + target.getAction());
+        } else if (Packages.settings(target, () -> BackStack.cancelled(resultTo, who, request))) {
+            Log.i(TAG, "startActivity: a question about permissions instead of settings");
+        } else if (Desktop.pick(target, (code, data) -> BackStack.answer(resultTo, who, request, code, data))) {
+            Log.i(TAG, "startActivity: the desktop's file dialog");
+        } else if (Desktop.startActivity(target)) {
+            Log.i(TAG, "startActivity on the desktop: " + target.getAction());
+            BackStack.cancelled(resultTo, who, request);
         } else if (target != null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(target.getAction())) {
-            // Runtime permission request: there is no permission UI. Deliver a result so the app does not wait
-            // forever: what `alr grant` allowed (nothing is approved on the user's behalf by default).
+            // Runtime permission request. Deliver a result in any case so the app does not wait forever: what the
+            // user or `alr grant` allowed (nothing is approved on the user's behalf).
             String[] names = target.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
             Log.i(TAG, "permission request code=" + request + " " + java.util.Arrays.toString(names));
             mainHandler().post(() -> {
                 try {
-                    Object act = findActivity();
+                    Object act = BackStack.activityOf(resultTo); // the one asking; others may be above it by now
+                    if (act == null) act = findActivity();
                     if (act instanceof android.app.Activity && names != null)
                         BackStack.permissions((android.app.Activity) act, request, names);
                 } catch (Exception e) { Log.e(TAG, "permission request failed", e); }
@@ -2096,8 +2104,16 @@ public class MiniRuntime {
         } else {
             Log.w(TAG, "startActivity ignored (not an own explicit activity): " + target
                     + " cls=" + cls + " known=" + hostedActivities.keySet());
+            String action = target == null || target.getAction() == null ? "" : target.getAction();
+            boolean implicit = target != null && target.getComponent() == null && target.getPackage() == null;
+            // A phone always has Settings, a file picker and a home screen, so apps do not expect to miss them.
+            if (implicit && !action.startsWith("android.settings.") && !action.startsWith("android.intent.action.")
+                    && !action.startsWith("android.provider.") && !action.startsWith("android.media.action.")
+                    && !action.startsWith("com.google.") && !action.startsWith("com.android."))
+                return -91; // START_INTENT_NOT_RESOLVED
             BackStack.cancelled(resultTo, who, request);
         }
+        return 0;
     }
 
     static void launchActivity(String act, Intent fromIntent, IBinder resultTo, String who, int request)
@@ -2120,7 +2136,8 @@ public class MiniRuntime {
         ai.launchMode = 0;
         setField(ai, "packageName", pkg);
 
-        Intent intent = fromIntent != null ? new Intent(fromIntent) : new Intent();
+        Intent intent = fromIntent != null ? new Intent(fromIntent)
+                : new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER); // as from a launcher
         intent.setClassName(pkg, act);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
