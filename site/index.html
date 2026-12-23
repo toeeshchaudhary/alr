@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#ff4b1f">
 <meta property="og:title" content="ALR: Android apps on Linux"><meta property="og:image" content="https://toeeshchaudhary.github.io/alr/img/card.png"><meta property="og:url" content="https://toeeshchaudhary.github.io/alr/"><meta property="og:description" content="ALR runs unmodified Android apps on Linux. No phone, no emulator, no virtual machine."><meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg?2"><link rel="preload" href="font/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?8">
+<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?10">
 <script>{const c=document.createElement('canvas');document.documentElement.className=c.getContext('webgl2')?'gl':'flat'}</script>
 <noscript><style>.film .act{height:auto!important}#still{display:block!important}</style></noscript>
 </head><body>
@@ -29,17 +29,19 @@
   <li><h3>Linux</h3><p>Your kernel and your graphics driver. No second kernel, no pretend hardware.</p></li></ul></section>
 </div>
 
-<section id="arm"><div class="in"><h2>One loop,<br>up close</h2><p class="lead">This is Tachyon's real output for a loop that adds up a list of numbers. Four ARM instructions became five for x86.</p></div>
+<section id="arm"><div class="hold"><div class="in"><h2>One loop,<br>up close</h2><p class="lead">Tachyon's real output for a loop that adds up a list. Four ARM instructions became five for x86.<span class="run-only"> Scroll to run it. Tap a number to change the list.</span></p></div>
+ <div class="tape" id="tape"></div>
  <div class="ends"><span>ARM, as shipped</span><span>x86, from Tachyon</span></div>
  <div class="code" id="code">
   <div><code>ldr w9, [x0], #4</code><code>mov r15d, [r13]<br>lea r13, [r13+4]</code></div>
   <div><code>add w8, w8, w9</code><code>add r12d, r15d</code></div>
   <div><code>subs x19, x19, #1</code><code>sub r14, 1</code></div>
   <div><code>b.ne loop</code><code>jne loop</code></div></div>
- <dl class="vals" id="vals"><div><dt>x9 is r15<small>the number just read</small></dt><dd>9</dd></div><div><dt>x8 is r12<small>the total so far</small></dt><dd>39</dd></div><div><dt>x19 is r14<small>numbers left</small></dt><dd>0</dd></div></dl></section>
+ <dl class="vals" id="vals"><div><dt>x9 is r15<small>the number just read</small></dt><dd>8</dd></div><div><dt>x19 is r14<small>numbers left</small></dt><dd>0</dd></div><div><dt>x8 is r12<small>the total so far</small></dt><dd>39</dd></div></dl></div></section>
 
-<section id="start"><div class="in"><h2>Set it up</h2><div class="cmd" id="cmd"></div>
- <div class="under"><p>You need an x86-64 computer with Wayland, a Vulkan driver and about 10 GB of space. The <a href="https://github.com/toeeshchaudhary/alr#set-up">manual</a> lists the packages.</p><p>Nothing here needs root. ALR has been built on one computer so far: Arch Linux with Hyprland. If yours is different, <a href="https://github.com/toeeshchaudhary/alr/issues">say how it went</a>.</p></div>
+<section id="start"><div class="go" id="go"><div class="hold"><div><h2>Set it up</h2><div class="cmd" id="cmd"></div><button class="all" id="all">Copy all five</button></div>
+ <div class="kit" id="kit" aria-hidden="true"><svg viewBox="0 0 450 1000"><rect x="3" y="3" width="444" height="994" rx="46" pathLength="1"/></svg><div class="body"><b class="gb"></b><b class="sh">alr<i></i></b><b class="tile">Markor</b><img src="img/l/markor.webp" width="540" height="1200" loading="lazy" alt=""></div></div></div></div>
+ <div class="in"><div class="under"><p>You need an x86-64 computer with Wayland, a Vulkan driver and about 10 GB of space. The <a href="https://github.com/toeeshchaudhary/alr#set-up">manual</a> lists the packages.</p><p>Nothing here needs root. ALR has been built on one computer so far: Arch Linux with Hyprland. If yours is different, <a href="https://github.com/toeeshchaudhary/alr/issues">say how it went</a>.</p></div>
  <dl class="state"><div><dt>F-Droid</dt><dd>Search and install from the terminal, or press Install in F-Droid's own app. ALR checks the signature and asks you first.</dd></div><div><dt>YouTube</dt><dd>Home, search and video with sound work. Google stops playback after about 40 seconds.</dd></div><div><dt>Google Play</dt><dd>New. Google's own store takes a Google account, searches, downloads and installs. Tried with one free app so far. Buying is untested.</dd></div></dl></div></section>
 
 <section id="limits"><div class="in"><h2>What it can't do</h2><dl class="no">
@@ -52,7 +54,7 @@
 
 </main>
 <footer><div><p>Version 0.1, under development. Apache 2.0. Android, Google Play, YouTube, Zenless Zone Zero and the apps pictured belong to their owners. ALR is not affiliated with any of them.</p><a href="https://github.com/toeeshchaudhary/alr">GitHub</a><a href="https://github.com/toeeshchaudhary/alr#readme">Manual</a><a href="https://github.com/toeeshchaudhary/alr/issues">Report a problem</a></div><canvas id="pile" aria-hidden="true"></canvas><svg class="mark" viewBox="8 0 2593 688" aria-hidden="true"><use href="#alr"/></svg></footer>
-<script src="page.js"></script>
+<script src="page.js?3"></script>
 <script type="module">if(document.documentElement.className=='gl')import('./film.js?3').catch(e=>{console.warn(e);document.documentElement.className='flat'});
 if(document.documentElement.className=='gl')new IntersectionObserver((x,o)=>{if(x[0].isIntersecting){o.disconnect();import('./finale.js').catch(console.warn)}},{rootMargin:'1400px'}).observe(document.querySelector('footer'))</script>
 </body></html>
