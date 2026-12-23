@@ -145,7 +145,7 @@ const draw = dt => {
   sun.position.set(set.position.x-4,8,6); sun.target.position.set(narrow?0:1.8,-1,0);
 
   // stack: rises to meet the game, then opens
-  let on = 0; const mid = sy+H*.5; at.steps.forEach((y,i) => { if (mid > y-H*.36) on = i });
+  let on = 0; const mid = sy+H*.5; at.steps.forEach((y,i) => { if (mid > y-H*(innerWidth>860?.36:.73)) on = i });
   const open = still?1:ease((sy-(at.how-H*.25))/(H*.7)); stack.visible = ts > 0;
   stack.position.set(narrow?0:Math.min(2.5,C.aspect*1.5),(narrow?1.35:-.15)-(1-ts)*6,narrow?-1:0); stack.scale.setScalar(narrow?.57:.97); stack.rotation.set(.6+py*.06,-.62+px*.12+(still?0:(sy-at.how)/H*.07),0);
   slabs.forEach((h,i) => { h.userData.on += ((i==on&&open>.5?1:0)-h.userData.on)*(1-Math.exp(-dt*7)); const o = h.userData.on; h.position.set(o*.55,(2-i)*mix(.24,1.34,open),o*.55); h.children[0].children[1].material.color.setScalar(mix(.8+.2*(1-open),1,o)) });
