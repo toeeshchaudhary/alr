@@ -1,6 +1,6 @@
 # ALR
 
-[![ALR: Android apps on Linux. App screens fly out of an empty phone.](assets/hero.webp)](https://github.com/toeeshchaudhary/alr)
+[![ALR: Android apps on Linux. App screens fly out of an empty phone.](assets/hero.webp)](https://toeeshchaudhary.github.io/alr/)
 
 ALR runs unmodified APKs as ordinary Linux processes, on Android 16's own runtime and framework code. What a phone
 would add around them (screen, GPU, sound, touch, network, Google services) comes from your desktop. Apps made only
