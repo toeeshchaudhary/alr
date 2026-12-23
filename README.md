@@ -268,7 +268,7 @@ scripts/build-tachyon.sh                           # after changing alr/tachyon
 
 ### The site
 
-`site/` is a plain web page without a build step. To look at it: `python3 -m http.server -d site`.
+`site/` is a plain web page without a build step (`three.min.js` is three.js 0.188, bundled with only what the page uses). A push to `main` puts it online. To look at it: `python3 -m http.server -d site`.
 
 ### Checking apps
 

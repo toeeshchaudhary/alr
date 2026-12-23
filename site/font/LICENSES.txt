@@ -1,0 +1,2 @@
+three.min.js: three.js 0.188, MIT, https://threejs.org
+Archivo and JetBrains Mono: SIL Open Font License 1.1, https://openfontlicense.org
