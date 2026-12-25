@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#ff4b1f">
 <meta property="og:title" content="ALR: Android apps on Linux"><meta property="og:image" content="https://toeeshchaudhary.github.io/alr/img/card.png?2"><meta property="og:image:width" content="1280"><meta property="og:image:height" content="670"><meta property="og:type" content="website"><meta property="og:url" content="https://toeeshchaudhary.github.io/alr/"><meta property="og:description" content="ALR runs unmodified Android apps on Linux. No phone, no emulator, no virtual machine."><meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg?2"><link rel="preload" href="font/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?14">
+<link rel="modulepreload" href="three.min.js"><link rel="stylesheet" href="style.css?15">
 <script>{const c=document.createElement('canvas');document.documentElement.className=c.getContext('webgl2')?'gl':'flat'}</script>
 <noscript><style>.film .act{height:auto!important}#still{display:block!important}</style></noscript>
 </head><body>
-<nav><a class="logo" href="#top"><svg viewBox="8 0 2593 688" role="img" aria-label="ALR"><g id="alr"><path d="M8 688 341 0H613L946 688H681L629 562H315L263 688Z"/><rect class="card" x="374" y="116" width="206" height="350" rx="34" transform="rotate(14 477 291)"/><path transform="translate(1000)" d="M0 688V0H247V499H693V688Z"/><path transform="translate(1757)" d="M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z"/></g></svg></a><a href="#wall">What runs</a><a href="#how">How it works</a><a href="#start">Set up</a><a href="changelog.html">Changelog</a><a href="https://github.com/toeeshchaudhary/alr">GitHub</a></nav>
+<nav><a class="logo" href="#top"><svg viewBox="8 0 2593 688" role="img" aria-label="ALR"><g id="alr"><path d="M8 688 341 0H613L946 688H681L629 562H315L263 688Z"/><rect class="card" x="374" y="116" width="206" height="350" rx="34" transform="rotate(14 477 291)"/><path transform="translate(1000)" d="M0 688V0H247V499H693V688Z"/><path transform="translate(1757)" d="M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z"/></g></svg></a><a href="#wall">What runs</a><a href="#how">How it works</a><a href="#start">Set up</a><a href="#todo">To do</a><a href="changelog.html">Changelog</a><a href="https://github.com/toeeshchaudhary/alr">GitHub</a></nav>
 <div id="tag" hidden></div>
 <main>
 <div class="film" id="top">
@@ -51,6 +51,16 @@
  <div><dt>Pass as a certified phone</dt><dd>ALR does not pretend. Apps that insist on one refuse to run, and online games may ban accounts.</dd></div>
  <div><dt>Hold back a hostile app</dt><dd>Your files are out of an app's reach, but this is not a security boundary. Run what you would run on your phone.</dd></div>
  <div><dt>Firefox</dt><dd>It crashes while starting.</dd></div></dl></div></section>
+
+<!-- The same list as "To do" in README.md: change both. -->
+<section id="todo"><div><h2>To do</h2><p>Planned, not built yet, in no fixed order. Missing something? <a href="https://github.com/toeeshchaudhary/alr/issues">Ask for it</a>.</p></div><ul>
+ <li><h3>Simple setup and install</h3><p>One short command to install ALR and keep it up to date, in the style of <code>pacman</code>.</p></li>
+ <li><h3>Flatpak and other package managers</h3></li>
+ <li><h3>A proper graphical app</h3><p>To install and manage all your Android apps.</p></li>
+ <li><h3>Phone model emulation</h3><p>For games that only offer 120 or 240 fps on certain phones.</p></li>
+ <li><h3>More speed</h3></li>
+ <li><h3>A game mode</h3><p>Only for games.</p></li>
+ <li><h3>Sensors a PC does not have</h3><p>Such as a gyroscope, through hardware that does.</p></li></ul></section>
 
 </main>
 <footer><div><p>Version 0.1, under development. Apache 2.0. Android, Google Play, YouTube, Zenless Zone Zero and the apps pictured belong to their owners. ALR is not affiliated with any of them.</p><a href="https://github.com/toeeshchaudhary/alr">GitHub</a><a href="changelog.html">Changelog</a><a href="https://github.com/toeeshchaudhary/alr#readme">Manual</a><a href="https://github.com/toeeshchaudhary/alr/issues">Report a problem</a></div><canvas id="pile" aria-hidden="true"></canvas><svg class="mark" viewBox="8 0 2593 688" aria-hidden="true"><use href="#alr"/></svg></footer>
