@@ -105,6 +105,14 @@ final class SurfaceFeed {
         return f != null && f.frames > 0;
     }
 
+    /** Whether the window has a SurfaceView, whose frames are composed with a software-drawn decor. */
+    static boolean present(View root) {
+        if (active()) return true;
+        List<SurfaceView> found = new ArrayList<>();
+        collect(root, found);
+        return !found.isEmpty();
+    }
+
     /** Main thread, after each decor draw: hook new SurfaceViews, notify late callbacks, keep the decor. */
     static void update(View root, Bitmap drawn, int fw, int fh) {
         List<SurfaceView> found = new ArrayList<>();

@@ -1199,6 +1199,21 @@ public class MiniRuntime {
     static final String ALLOCATOR = "android.hardware.graphics.allocator.IAllocator/default";
 
     // Android 16 ISurfaceComposer queries for the offscreen BufferQueue.
+    /** A parcelable of a stable interface starts with its size, itself included. */
+    private static int begin(Parcel p) {
+        int at = p.dataPosition();
+        p.writeInt(0);
+        return at;
+    }
+
+    private static void end(Parcel p, int at) {
+        int now = p.dataPosition();
+        p.setDataPosition(at);
+        p.writeInt(now - at);
+        p.setDataPosition(now);
+    }
+
+    private static final Binder DISPLAY_TOKEN = new Binder();
     static Binder makeSurfaceComposer() {
         return new Binder() {
             final String descriptor = "android.gui.ISurfaceComposer";
@@ -1207,7 +1222,7 @@ public class MiniRuntime {
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
                 if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
-                if (code != 2 && code != 8 && code != 10 && code != 65) {
+                if (code != 2 && code != 6 && code != 7 && code != 8 && code != 10 && code != 12 && code != 13 && code != 34 && code != 65) {
                     Log.d(TAG, "unsupported composer transaction " + code);
                     return super.onTransact(code, data, reply, flags);
                 }
@@ -1219,6 +1234,52 @@ public class MiniRuntime {
                     } catch (java.io.IOException e) {
                         Log.w(TAG, "no vsync channel: " + e);
                         reply.writeStrongBinder(null);
+                    }
+                } else if (code == 6) { // getPhysicalDisplayIds: HWUI gives up without one
+                    reply.writeLongArray(new long[] {0});
+                } else if (code == 7) { // getPhysicalDisplayToken
+                    reply.writeStrongBinder(DISPLAY_TOKEN);
+                } else if (code == 12) { // getStaticDisplayInfo: a built-in screen
+                    reply.writeInt(1);
+                    reply.writeInt(24);
+                    reply.writeInt(0); // internal
+                    reply.writeFloat(DENSITY / 160f);
+                    reply.writeInt(0); // not secure
+                    reply.writeInt(0); // no product information
+                    reply.writeInt(0); // installed upright
+                } else if (code == 13) { // getDynamicDisplayInfoFromId: one mode, sRGB; readers default the rest
+                    reply.writeInt(1);
+                    int info = begin(reply);
+                    reply.writeInt(1); // modes
+                    reply.writeInt(1);
+                    int mode = begin(reply);
+                    reply.writeInt(0); // id
+                    reply.writeInt(1);
+                    int size = begin(reply);
+                    reply.writeInt(frameW);
+                    reply.writeInt(frameH);
+                    end(reply, size);
+                    reply.writeFloat(DENSITY);
+                    reply.writeFloat(DENSITY);
+                    reply.writeInt(0); // no HDR
+                    reply.writeFloat(DISPLAY_REFRESH);
+                    reply.writeFloat(DISPLAY_REFRESH);
+                    reply.writeLong(0);
+                    reply.writeLong(0);
+                    reply.writeLong(0);
+                    reply.writeInt(0);
+                    end(reply, mode);
+                    reply.writeInt(0); // the active one
+                    reply.writeFloat(DISPLAY_REFRESH);
+                    reply.writeIntArray(new int[] {7}); // color modes: sRGB
+                    reply.writeInt(7);
+                    end(reply, info);
+                } else if (code == 34) { // getCompositionPreference: sRGB in RGBA_8888, no wide gamut
+                    reply.writeInt(1);
+                    reply.writeInt(20);
+                    for (int i = 0; i < 2; i++) {
+                        reply.writeInt(142671872);
+                        reply.writeInt(1);
                     }
                 } else if (code == 8) { // getSupportedFrameTimestamps
                     reply.writeInt(0);
@@ -2901,6 +2962,9 @@ public class MiniRuntime {
             java.lang.reflect.Field fcb = android.os.Handler.class.getDeclaredField("mCallback");
             fcb.setAccessible(true);
             final long period = Math.round(1e9 / DISPLAY_REFRESH);
+            // Without vsync the next frame is asked for 10 ms after the last one: at most 100 a second. The grid
+            // below spaces them.
+            cc.getMethod("setFrameDelay", long.class).invoke(null, 0L);
             final long[] last = {0}; // time of the last refresh that ran callbacks
             fcb.set(handler, (android.os.Handler.Callback) msg -> {
                 if (msg.what != 0) return false; // only MSG_DO_FRAME
@@ -3085,6 +3149,7 @@ public class MiniRuntime {
 
     /** Feed host window input (6-byte records: kind, action, a, b; kind 1 = key scan/keycode,
      *  kind 2 = touch x/y in frame pixels, 3-5 = controller, see HostInput) to whichever Java activity is on screen. Main looper. */
+    private static android.os.FileObserver inputObserver; // watches only while something holds it
     static void startJavaInput(final android.os.Handler handler) {
         try {
             final RandomAccessFile input = new RandomAccessFile("/dev/alr-frames/input.events", "r");
@@ -3092,12 +3157,15 @@ public class MiniRuntime {
             final boolean trace = System.getenv("ALR_INPUT_TRACE") != null;
             final boolean[] capsLock = {false};
             Runnable[] pump = new Runnable[1];
+            boolean[] more = {false};
             pump[0] = () -> {
+                more[0] = false;
                 try {
                     Object cur = findActivity();
                     android.app.Activity act = cur instanceof android.app.Activity && !(cur instanceof android.app.NativeActivity)
                             ? (android.app.Activity) cur : null;
                     long available = input.length() - input.getFilePointer();
+                    more[0] = available >= 65 * 6;
                     for (int i = 0; i < 64 && available >= 6; ++i, available -= 6) {
                         int kind = input.readUnsignedByte();
                         int action = input.readUnsignedByte();
@@ -3145,8 +3213,19 @@ public class MiniRuntime {
                 } catch (Throwable t) {
                     Log.e(TAG, "java input delivery failed", t);
                 }
-                handler.postDelayed(pump[0], 16);
+                // The observer below says when there is input; this is for one that went missing.
+                handler.removeCallbacks(pump[0]);
+                handler.postDelayed(pump[0], more[0] ? 0 : 100);
             };
+            inputObserver = new android.os.FileObserver(new java.io.File("/dev/alr-frames/input.events"),
+                    android.os.FileObserver.MODIFY) {
+                @Override public void onEvent(int event, String path) {
+                    if (waiting.compareAndSet(false, true))
+                        handler.post(() -> { waiting.set(false); pump[0].run(); });
+                }
+                private final java.util.concurrent.atomic.AtomicBoolean waiting = new java.util.concurrent.atomic.AtomicBoolean();
+            };
+            inputObserver.startWatching();
             handler.post(pump[0]);
             Log.i(TAG, "java input pump started");
         } catch (Throwable t) {

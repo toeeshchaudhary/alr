@@ -167,7 +167,9 @@ mangohud = false
 |---|---|---|
 | `size` | phone | Screen in pixels. Empty: 720x1600, turned the way the app wants |
 | `density` | from the width | Screen density in dpi |
-| `refresh` | `60` | Display refresh rate in Hz |
+| `refresh` | the monitor's, at most `120` | Display refresh rate in Hz |
+| `gpu_ui` | `false` | Draw app screens on the GPU too, as a phone does |
+| `compile` | `true` | Compile an app's Java code once, after installing it |
 | `rotate` | `true` | Turn the screen when the app asks for it |
 | `gpu` | `true` | Draw with the computer's Vulkan driver |
 | `audio` | `true` | Play sound |

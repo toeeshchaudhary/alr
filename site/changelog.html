@@ -17,6 +17,9 @@
 </ul><h3>Speed</h3><ul>
  <li>Apps are compiled once, in the background, after you install them, so their code no longer starts out slow. In four F-Droid apps they opened about 0.1 seconds sooner, and in the two that could be measured each redraw took about a tenth less time. Apps you already have are compiled the first time you open them. It takes 2 to 4 seconds for most apps and 14 for YouTube, plus disk space: 28 MB for an app of 6 MB. <code>alr config compile=false</code> turns it off.</li>
  <li>ALR's own start-up code is compiled too. It is also no longer rebuilt for no reason, which made some launches take 6 seconds.</li>
+ <li>Apps can go above 60 frames a second. ALR looked for touches only every 16 milliseconds, which held scrolling at 60 on any monitor; now it hears of them at once. With the refresh rate set to 240, the same swipes in Binary Eye went from 60 to about 165 frames a second.</li>
+ <li>The refresh rate follows your monitor, up to 120. <code>alr config refresh=240</code> goes higher and <code>refresh=60</code> goes back.</li>
+ <li>New, and off until it has seen more apps: app screens drawn on the graphics card with Android's own renderer, as on a phone. In the same test it reached 227 to 242 frames a second, and the app itself is busy with a redraw for under 1.5 milliseconds instead of 5 to 6. Shadows show up too. Eleven apps looked the same both ways. Try it with <code>alr config gpu_ui=true</code>.</li>
 </ul><h3>Tools</h3><ul>
  <li>A frame benchmark makes the same swipes in every app and reports launch time, draw time and frame pacing, so speed work can aim at all apps instead of one.</li>
 </ul><h3>Site</h3><ul>

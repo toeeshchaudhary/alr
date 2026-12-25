@@ -3310,6 +3310,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
     // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
     let open_window = window_flag.unwrap_or(wayland_available);
+    // Phones have 60 to 120 Hz. Drawing more often than that costs power for little, so it has to be asked for.
+    if open_window && std::env::var("ALR_DISPLAY_REFRESH").map_or(true, |v| v.is_empty()) {
+        if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", hz.clamp(30, 120).to_string()); }
+    }
     let chosen = std::env::var("ALR_FRAME_SIZE").ok();
     // Without a chosen size the app's manifest decides which way up it starts (java/alr/Rotation.java).
     if chosen.is_some() { std::env::set_var("ALR_FRAME_CHOSEN", "1"); } else { std::env::remove_var("ALR_FRAME_CHOSEN"); }

@@ -30,7 +30,7 @@ final class DecorLoop {
     private static final int TICK_MS = 100, FULL_MS = 500, FULL_BEHIND_SURFACE_MS = 1000;
     private static final int CALLBACK_COMMIT = 4; // after the frame's input, animations and traversals
     private static final boolean DUMP = "1".equals(System.getenv("ALR_DUMP_VIEWS"));
-    private static final boolean STATS = "1".equals(System.getenv("ALR_DEBUG_DECOR"));
+    static final boolean STATS = "1".equals(System.getenv("ALR_DEBUG_DECOR"));
 
     private static Handler handler;
     private static Method postCallback;
@@ -43,7 +43,7 @@ final class DecorLoop {
     private static int[] shown, spare; // pixels of the last frame written; null when that was not a decor frame
     private static ByteBuffer file;
     // ALR_NO_PICTURE=1: no frame.png after the first, which takes 50 ms and would spoil a measurement.
-    private static final boolean HEADLESS = "1".equals(System.getenv("ALR_FORCE_INTERACTIVE"))
+    static final boolean HEADLESS = "1".equals(System.getenv("ALR_FORCE_INTERACTIVE"))
             && !"1".equals(System.getenv("ALR_NO_PICTURE"));
     private static long lastPng;
     private static boolean pictured; // the picture shows the current frame
@@ -100,13 +100,14 @@ final class DecorLoop {
     }
 
     private static void run(boolean full) {
+        boolean asked = requested;
         requested = false; // whatever changes from here on needs another frame
         try {
             Activity a = activity();
             if (a == null) return;
             if (BackStack.show(a)) MiniRuntime.loadPostLaunchProbe(a);
             long t = System.nanoTime();
-            boolean written = draw(a, full);
+            boolean written = draw(a, full, asked);
             if (STATS) count(System.nanoTime() - t, written, full);
             if (SubWindows.animating(a.getWindow().getDecorView())) request();
         } catch (Throwable t) {
@@ -115,7 +116,7 @@ final class DecorLoop {
     }
 
     /** Whether there was something new to show. */
-    private static boolean draw(Activity activity, boolean full) throws Exception {
+    private static boolean draw(Activity activity, boolean full, boolean asked) throws Exception {
         View decor = activity.getWindow().getDecorView();
         Rotation.follow(activity);
         int w = MiniRuntime.frameW, h = MiniRuntime.frameH;
@@ -131,13 +132,21 @@ final class DecorLoop {
         if (MiniRuntime.dispatchTreeObserver(decor, "dispatchOnPreDraw") || decor.isLayoutRequested())
             MiniRuntime.layoutDecor(decor, w, h); // a listener changed something
         if (DUMP && full && dumps++ % 10 == 0) MiniRuntime.dumpViews(decor, 0);
+        SubWindows.beginDraw(decor);
+        if (MiniRuntime.everRendered && !SurfaceFeed.present(decor) && GpuDecor.use(activity, w, h)) {
+            SubWindows.update(decor, w, h);
+            if (GpuDecor.draw(decor, w, h, asked)) {
+                shown = null; // the last frame on screen is not one of these
+                return GpuDecor.drew;
+            }
+        }
+        GpuDecor.yield();
         if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         else bitmap.eraseColor(0);
         Canvas canvas = new Canvas(bitmap);
         try { // RuntimeShader: refused for software drawing, which Skia can do all the same
             Canvas.class.getMethod("setHwFeaturesInSwModeEnabled", boolean.class).invoke(canvas, true);
         } catch (ReflectiveOperationException ignored) {}
-        SubWindows.beginDraw(decor);
         decor.draw(canvas);
         SubWindows.update(decor, w, h);
         SubWindows.draw(canvas);

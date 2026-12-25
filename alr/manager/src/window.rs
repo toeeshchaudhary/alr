@@ -1260,6 +1260,30 @@ fn window_size(frame: (i32, i32)) -> (i32, i32) {
     if cw < w { (cw, ch) } else { (w, h) }
 }
 
+/// Refresh rate of the fastest monitor in Hz, None without a compositor. A window can be on any of them.
+pub fn monitor_refresh() -> Option<u32> {
+    use wayland_client::protocol::wl_output::{self, WlOutput};
+    struct Rates(i32);
+    impl Dispatch<WlRegistry, GlobalListContents> for Rates {
+        fn event(_: &mut Self, _: &WlRegistry, _: wayland_client::protocol::wl_registry::Event, _: &GlobalListContents,
+            _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<WlOutput, ()> for Rates {
+        fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let wl_output::Event::Mode { flags: WEnum::Value(flags), refresh, .. } = event {
+                if flags.contains(wl_output::Mode::Current) { state.0 = state.0.max(refresh); }
+            }
+        }
+    }
+    let conn = Connection::connect_to_env().ok()?;
+    let (globals, mut queue) = registry_queue_init::<Rates>(&conn).ok()?;
+    let outputs: Vec<WlOutput> = globals.contents().clone_list().iter().filter(|g| g.interface == "wl_output")
+        .map(|g| globals.registry().bind(g.name, g.version.min(2), &queue.handle(), ())).collect();
+    let mut rates = Rates(0);
+    if !outputs.is_empty() { queue.roundtrip(&mut rates).ok()?; }
+    (rates.0 > 0).then(|| (rates.0 as u32 + 500) / 1000)
+}
+
 pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: bool, package: Option<&str>) -> Result<WindowReport, String> {
     let t0 = Instant::now();
     let frame = std::cell::Cell::new(stream.and_then(published_size).unwrap_or((opts.width, opts.height)));
@@ -2152,5 +2176,17 @@ mod tests {
         let report = report.unwrap();
         eprintln!("{report:?}");
         assert!(report.frames_committed > 30);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    /// Needs a compositor, so it only runs when asked for: cargo test -- --ignored monitor
+    #[test]
+    #[ignore]
+    fn monitor_refresh_is_plausible() {
+        let hz = super::monitor_refresh().expect("a compositor with a monitor");
+        assert!((24..=1000).contains(&hz), "{hz}");
+        eprintln!("monitor: {hz} Hz");
     }
 }
