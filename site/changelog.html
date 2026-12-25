@@ -18,13 +18,13 @@
  <li>Games made with Godot 4 and apps that use the camera library CameraX no longer crash over how their settings are listed. Apps that ask for a microphone are told there is none instead of being closed. <a href="https://github.com/toeeshchaudhary/alr/commit/72ef6493a3775f36731440bf1d91d995a0cd686a"><code>72ef649</code></a></li>
  <li>Instagram from Google Play opens, up to its terms screen; signing in is not tried yet. Apps that come in several parts now find their own parts under the names a phone gives them. <a href="https://github.com/toeeshchaudhary/alr/commit/7efdc4d12c8ba09697899a22f0dcbbdc0cc1cc01"><code>7efdc4d</code></a></li>
  <li>Apps can restart their own screen, as many do after a change of theme or language or behind a splash screen. Until now ALR ignored that, and the screen stayed as it was. <a href="https://github.com/toeeshchaudhary/alr/commit/7efdc4d12c8ba09697899a22f0dcbbdc0cc1cc01"><code>7efdc4d</code></a></li>
- <li>The short messages apps pop up at the bottom of the screen are shown. Until now ALR left them out.</li>
- <li>An app that closes itself is closed after five seconds, and the terminal repeats its last message. Until now it left a dead window behind. Apps with work going on in the background stay.</li>
- <li>Apps and games that draw in 16-bit colour were black and have a picture now. The game Open Surge is one; it also got stuck at the start, over the order in which things happen there.</li>
- <li>Live wallpapers run in a window. Tried with two, Sun and Limitless Grid.</li>
- <li>Apps can have accounts of their own, kept in the app's own data. ownCloud gets to its login now; signing in is not tried yet.</li>
- <li>The browser EinkBro no longer crashes at start. Libre Memory Game and AstroStrike, which an earlier change today had broken, start again.</li>
- <li>396 F-Droid apps tried again: 378 start, draw and stay up. Ten close themselves, most because the test refuses them a permission, and eight stop.</li>
+ <li>The short messages apps pop up at the bottom of the screen are shown. Until now ALR left them out. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>An app that closes itself is closed after five seconds, and the terminal repeats its last message. Until now it left a dead window behind. Apps with work going on in the background stay. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>Apps and games that draw in 16-bit colour were black and have a picture now. The game Open Surge is one; it also got stuck at the start, over the order in which things happen there. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>Live wallpapers run in a window. Tried with two, Sun and Limitless Grid. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>Apps can have accounts of their own, kept in the app's own data. ownCloud gets to its login now; signing in is not tried yet. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>The browser EinkBro no longer crashes at start. Libre Memory Game and AstroStrike, which an earlier change today had broken, start again. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
+ <li>396 F-Droid apps tried again: 378 start, draw and stay up. Ten close themselves, most because the test refuses them a permission, and eight stop. <a href="https://github.com/toeeshchaudhary/alr/commit/54e0bf10ae3dd2d723063882a45d819497e53816"><code>54e0bf1</code></a></li>
 </ul><h3>Speed</h3><ul>
  <li>Games wait far less for the graphics card. Shattered Pixel Dungeon, with no limit on its frame rate, went from about 195 frames a second to about 910. Mindustry went from about 50 to about 260, though it varies a lot. Games that limit themselves, such as Luanti, stay at their limit. <a href="https://github.com/toeeshchaudhary/alr/commit/965f5f8b6ea9cc1d6b8ecb4ebc08af962ec6a3ba"><code>965f5f8</code></a></li>
  <li>App screens are now drawn on the graphics card by default. 276 F-Droid apps were tried again with it, and the same 267 pass. <code>alr config gpu_ui=false</code> goes back. <a href="https://github.com/toeeshchaudhary/alr/commit/965f5f8b6ea9cc1d6b8ecb4ebc08af962ec6a3ba"><code>965f5f8</code></a></li>
@@ -35,7 +35,7 @@
  <li>When an app stops, the terminal says why in one line and where the full log is, instead of printing the whole log. <a href="https://github.com/toeeshchaudhary/alr/commit/7efdc4d12c8ba09697899a22f0dcbbdc0cc1cc01"><code>7efdc4d</code></a></li>
  <li>The README has a to-do list: simpler setup, Flatpak and other package managers, a graphical app manager, phone model emulation for games that lock high frame rates, more speed, a game mode, and sensors such as a gyroscope. <a href="https://github.com/toeeshchaudhary/alr/commit/4f55c67ac2e33f7d4427e721630fec18ad5d373c"><code>4f55c67</code></a></li>
 </ul><h3>Site</h3><ul>
- <li>The front page shows the to-do list from the README, with a link in the menu.</li>
+ <li>The front page shows the to-do list from the README, with a link in the menu. <a href="https://github.com/toeeshchaudhary/alr/commit/34f848b15b4946c60aee6074fb31fada85d5aa82"><code>34f848b</code></a></li>
  <li>Entries in this changelog link to the commit that added them, from 25 December on. <a href="https://github.com/toeeshchaudhary/alr/commit/e2d210475ec7a47c798a5994ea5d1a926c8d38fd"><code>e2d2104</code></a></li>
 </ul></div></section>
 <section class="day"><h2>25 December 2026</h2><div><h3>Apps</h3><ul>
