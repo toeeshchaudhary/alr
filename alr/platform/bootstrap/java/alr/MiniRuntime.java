@@ -2919,7 +2919,19 @@ public class MiniRuntime {
                         lastFrame.setLong(ch, now);
                         frameTime.setLong(frameData, now);
                     }
-                    for (int type = 0; type <= 4; type++) doCallbacks.invoke(ch, type, period);
+                    for (int type = 0; type < 4; type++) doCallbacks.invoke(ch, type, period);
+                    // The last kind, COMMIT, hears a later time after a slow frame, so that animations starting
+                    // there do not skip ahead. Choreographer reads that time from the vsync receiver it does not
+                    // have here and loses the callbacks; so work it out as it does, and keep it from trying.
+                    long late = System.nanoTime() - now;
+                    if (late >= 2 * period) {
+                        now += late - late % period - period;
+                        synchronized (lock) {
+                            lastFrame.setLong(ch, now);
+                            frameTime.setLong(frameData, now);
+                        }
+                    }
+                    doCallbacks.invoke(ch, 4, Long.MAX_VALUE / 4);
                 } catch (Throwable t) {
                     Log.e(TAG, "synthetic frame failed", t);
                 }

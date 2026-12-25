@@ -539,6 +539,16 @@ pub fn die_with_parent() {
     unsafe { prctl(PR_SET_PDEATHSIG, 9 as c_ulong, 0, 0, 0) };
 }
 
+/// For work nobody waits for: last in line for the processor and the disk.
+pub fn lowest_priority() {
+    extern "C" { fn nice(inc: c_int) -> c_int; }
+    // SAFETY: plain system calls. ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE).
+    unsafe {
+        nice(19);
+        syscall(if cfg!(target_arch = "aarch64") { 30 } else { 251 }, 1, 0, 3 << 13);
+    }
+}
+
 /// Make the current process a process-group leader (so `alr stop` can kill the whole
 /// sandboxed ART process tree with kill(-pid)).
 pub fn become_process_group_leader() {

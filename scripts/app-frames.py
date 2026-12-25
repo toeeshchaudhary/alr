@@ -5,7 +5,7 @@ For each app: launch to first frame, cost of the first draw, mean cost of a draw
 ALR_DEBUG_DECOR), and from the published frames fps, p95 and p99 of the time between frames during a swipe.
 A swipe that changes nothing on screen gives no frames; "moving" counts the swipes that did.
 
-Usage: scripts/app-frames.py [--alr BIN] [--runs N] [--secs S] [--json FILE] APK...
+Usage: scripts/app-frames.py [--alr BIN] [--runs N] [--secs S] [--installed] [--json FILE] APK...
 The sysroot and caches come from the usual ALR_* variables. Point them at a private copy, not at the one you
 use: runs there would collide with your apps. To compare two builds, alternate them and leave the PC alone.
 """
@@ -38,12 +38,25 @@ def swipe(events, step):
     return start, time.time()
 
 
-def run(alr, apk, secs):
+def package(alr, apk):
+    """Install the app in this ALR_ROOT if it is not there, compiled code included."""
+    name = json.loads(subprocess.run([alr, "inspect", str(apk), "--json"], check=True, capture_output=True).stdout)["package"]
+    listed = subprocess.run([alr, "list", "--json"], check=True, capture_output=True, text=True).stdout
+    if f'"{name}"' not in listed:
+        subprocess.run([alr, "install", str(apk)], check=True, stdout=subprocess.DEVNULL)
+    if os.environ.get("ALR_COMPILE") != "0":
+        subprocess.run([alr, "__compile", name], check=True)
+    return name
+
+
+def run(alr, apk, secs, installed=False):
     node = SYS.stat()
     frames = Path(f"/dev/shm/alr-frames-{os.getuid()}-{node.st_dev}-{node.st_ino}")
     picture, stamps, stop = frames / "frame.rgba", [], threading.Event()
     env = dict(os.environ, ALR_FORCE_INTERACTIVE="1", ALR_DEBUG_DECOR="1", ALR_NO_PICTURE="1",
                ALR_EXIT_SECONDS=str(secs + 60), ALR_BEST_EFFORT_PRIORITY="1")
+    command = ([alr, "run", package(alr, apk), "--engine", "framework"] if installed
+               else [alr, "framework", "activity", "--sysroot", str(SYS), str(apk)])
     begin = time.time()
 
     def watch():  # every frame is a new file, so its number says when one arrived
@@ -59,8 +72,7 @@ def run(alr, apk, secs):
             time.sleep(0.001)
 
     watcher = threading.Thread(target=watch)
-    proc = subprocess.Popen([alr, "framework", "activity", "--sysroot", str(SYS), "--no-window", "--seconds",
-                             str(secs + 60), str(apk)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(command + ["--no-window", "--seconds", str(secs + 60)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
     watcher.start()
     swipes = []
@@ -112,6 +124,8 @@ def main():
     ap.add_argument("--alr", default=str(ROOT / "alr/target/release/alr"))
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--secs", type=int, default=6, help="seconds of swiping per run")
+    ap.add_argument("--installed", action="store_true", help="install the apps in ALR_ROOT and run them compiled "
+                    "(ALR_COMPILE=0: not compiled)")
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
     if subprocess.run(["pgrep", "-f", "alr (run|framework)"], capture_output=True).stdout:
@@ -120,7 +134,7 @@ def main():
     show = lambda v: "-" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)
     for apk in a.apks:
         for _ in range(a.runs):
-            r = {"app": re.sub(r"_\d+$", "", apk.stem), **run(a.alr, apk.resolve(), a.secs)}
+            r = {"app": re.sub(r"_\d+$", "", apk.stem), **run(a.alr, apk.resolve(), a.secs, a.installed)}
             results.append(r)
             print("  ".join(f"{k} {show(v)}" for k, v in r.items()), flush=True)
     if a.json:

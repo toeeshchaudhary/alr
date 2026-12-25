@@ -3,7 +3,7 @@
 # Tools are cached under ~/.cache/alr/tools (r8.jar from Google Maven, android.jar from
 # the API 36 platform SDK zip). Output: $ALR_BOOTSTRAP_CACHE/miniruntime.jar.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 B="${ALR_BOOTSTRAP_CACHE:-$HOME/.cache/alr/bootstrap}"
 T="${ALR_TOOLS_CACHE:-$HOME/.cache/alr/tools}"
 mkdir -p "$B" "$T"
@@ -17,7 +17,8 @@ fi
 SRC_DIR="$ROOT/alr/platform/bootstrap/java"
 OUT="$B/miniruntime.jar"
 mapfile -d '' -t SOURCES < <(find "$SRC_DIR/alr" -name '*.java' -print0 | sort -z)
-STAMP="$(sha256sum "$0" "${SOURCES[@]}" | sha256sum)"
+# By content and name inside the repository: the path this script was called by must not matter.
+STAMP="$(cd "$ROOT" && sha256sum scripts/build-java-helpers.sh "${SOURCES[@]#"$ROOT"/}" | sha256sum)"
 if [[ -f "$OUT" && -f "$OUT.inputs" && "$(<"$OUT.inputs")" == "$STAMP" ]]; then
   exit 0
 fi

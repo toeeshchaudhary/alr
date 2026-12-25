@@ -39,6 +39,7 @@ pub const SETTINGS: &[Setting] = &[
     s("network", "ALR_NETWORK", Kind::Bool, "true", "let apps that declare INTERNET use the network"),
     s("memory", "ALR_MEMORY_MIB", Kind::Number(256, 8192), "4096", "memory the app may use, in MiB"),
     s("translate", "ALR_TRANSLATE", Kind::Bool, "true", "run ARM64-only apps through Tachyon on x86-64"),
+    s("compile", "ALR_COMPILE", Kind::Bool, "true", "compile an app's Java code once, after installing it"),
     s("mangohud", "ALR_MANGOHUD", Kind::Bool, "true", "frame rate overlay, when MangoHud is installed"),
     s("microg", "ALR_MICROG_APK", Kind::Text, "", "microG Services APK for apps that need Google services"),
     s("microg_sha256", "ALR_MICROG_SHA256", Kind::Text, "", "its SHA-256"),

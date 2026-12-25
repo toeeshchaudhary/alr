@@ -6,6 +6,7 @@
 mod audio_stream;
 mod bench;
 mod binder_ipc;
+mod compile;
 mod config;
 mod gpu;
 mod gpu_bridge;
@@ -794,6 +795,7 @@ fn install_set(path_bufs: &[PathBuf], installer: Option<&str>) -> Result<AppReco
     let _ = fs::create_dir_all(&apps_dir);
     let desktop_path = apps_dir.join(format!("{}.desktop", set.package));
     fs::write(&desktop_path, desktop_entry(&record)).map_err(|e| e.to_string())?;
+    compile::in_background(&record.package);
     Ok(record)
 }
 
@@ -2567,6 +2569,11 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
         "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
     );
     sys::mount_sysroot_runtime(&sysroot)?;
+    if let Some(dir) = std::env::var_os("ALR_COMPILE_DIR") {
+        sys::mount_system_read_only(&sysroot);
+        sys::bind_into(&sysroot, Path::new(&dir), "data/alr-framework")?;
+        std::env::remove_var("ALR_COMPILE_DIR");
+    }
     if framework_boot {
         sys::mount_system_read_only(&sysroot);
         if let Some(data) = std::env::var_os("ALR_REGISTRY_DATA") {
@@ -3393,6 +3400,17 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             .map_err(|e| format!("stage split {}: {e}", split.path))?;
     }
     fs::copy(apk, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
+    // Compiled code of the app before this one must not stay.
+    match fs::remove_dir_all(fwdir.join("oat")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("remove old compiled code: {e}")),
+        _ => {}
+    }
+    compile::runtime(sysroot, &jar, &fwdir);
+    if installed.is_some() && compile::enabled(sysroot) {
+        let files: Vec<PathBuf> = set.all_apks().map(|a| PathBuf::from(&a.path)).collect();
+        // Installed before there was a compiler, or the framework changed: ready for the next launch.
+        if !compile::stage(sysroot, &app_dir(&alr_root(), &pkg), &files, &fwdir) { compile::in_background(&pkg); }
+    }
     // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
     // ALR_NATIVE_ABI=arm64-v8a on an x86-64 sysroot extracts the app's ARM64 libraries for the
     // Tachyon native bridge (see alr/tachyon).
@@ -4330,6 +4348,17 @@ fn main() {
         let raw: Vec<String> = args[1..].to_vec();
         let res = if command == "__sysroot-init" { cmd_sysroot_init(&raw) } else { cmd_sysroot_exec(&raw) };
         if let Err(e) = res {
+            eprintln!("alr: error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == "__compile" {
+        let result = args.get(1).ok_or_else(|| "usage: alr __compile PACKAGE".to_string()).and_then(|package| {
+            let sysroot = default_sysroot().ok_or("no Android sysroot found")?;
+            compile::command(&alr_root(), Path::new(&sysroot), package)
+        });
+        if let Err(e) = result {
             eprintln!("alr: error: {e}");
             std::process::exit(1);
         }
