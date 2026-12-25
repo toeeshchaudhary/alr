@@ -1,6 +1,6 @@
 # More fps in every app
 
-25 December 2026. Steps 0 and 1 are done, the rest is open. Measured in a private copy of the sysroot on the
+26 December 2026. All steps are built except what is listed as open under each. Measured in a private copy of the sysroot on the
 Ryzen 3 3300X and GTX 1060.
 
 Rule: no step may check a package name. If a change helps only one app, it does not belong in this plan.
@@ -49,18 +49,22 @@ ART refused the boot image in every run, so framework code started interpreted. 
 **Risk:** the rest of that file is the emulator's identity, so it stays out. `userfaultfd` widens the sandbox slightly; the alternative is to recompile the boot image for the other collector and keep the block.
 **Checked:** no `imageless` in the new runs, Rust tests, app corpus. **Not yet:** the 276 F-Droid apps, Zenless Zone Zero.
 
-### 2. Compile apps when they are installed
+### 2. Compile apps when they are installed (done)
 No compiled app code was found in the sysroot, so apps lean on the JIT at each launch. `dex2oat64` is already there. Run it
 in the background after install, and again when the boot image changes. Compare `speed` with `speed-profile`.
 **Done when:** first-scroll p95 improves in the benchmark without delaying installs.
 
-### 3. Fix late frames in the Choreographer shim
+### 3. Fix late frames in the Choreographer shim (done)
 From the stack trace, a late frame makes `Choreographer` read a display receiver that is null, and the rest of
 that frame's callbacks are lost. Seen 6 times in one short NutriAI session. Give it a receiver backed by the existing
 `VsyncChannel`, and then drop the hand-written frame loop if that proves enough.
 **Done when:** no `synthetic frame failed` across the corpus.
 
-### 4. Draw app UIs on the GPU
+### 4. Draw app UIs on the GPU (done, on by default)
+**Checked:** 276 F-Droid apps, 267 pass as before; 247 of them drew on the GPU and none fell back. Pictures compared with
+the CPU-drawn run: the 36 that differed most, by eye, differed only in content. Repeated on the final build of 26 December: same result. **Open:** p95 at 1080x2400, and four apps that fail
+when opened a second time, with CPU drawing and yesterday's build too: Seafile (blank), Linphone, Meditation Assistant, Ghost Commander.
+
 The largest change for normal apps. `DecorLoop` redraws the whole window on the CPU for every change, and
 `MiniRuntime` turns `ThreadedRenderer` off. Android's own renderer (HWUI) redraws only what changed, on its own
 thread. Cost now grows with pixels: 5.9 ms at 720x1600 could be about 13 ms at 1080x2400 (estimate, not measured).
@@ -71,21 +75,34 @@ thread. Cost now grows with pixels: 5.9 ms at 720x1600 could be about 13 ms at 1
 **Risk:** highest for correctness, since it touches every screen. Compare pictures between both paths.
 **Done when:** 1080x2400 scrolling has p95 under 8 ms and no corpus app looks different.
 
-### 5. Stop copying frames through the CPU
+### 5. Stop copying frames through the CPU (done)
+Built without DMA-BUF: the buffers are files in shared memory, the GPU imports them (`VK_EXT_external_memory_host`), and
+the window gets the file under a new name. `ALR_FRAME_COPY=1` copies again. **Open:** frames above 2048x2048 are still
+not possible, and the window composes SurfaceViews as before. The plan was:
+
 Each software UI frame is read out of the bitmap twice, compared, written to a file, then read by the window. GPU frames
 are read back to memory first. Share GPU buffers (DMA-BUF) with the window instead, and compose SurfaceViews there.
 Prove it on this NVIDIA driver with a small prototype first. The file path stays for screenshots and as fallback.
 **Done when:** no full-frame CPU copy between app and window.
 
-### 6. Vulkan bridge
+### 6. Vulkan bridge (done)
+Calls that report nothing, and submits, no longer wait (`ALR_VK_COALESCE=0` waits again). Mapped memory is now shared on every
+device an app creates, not only the first; that alone gave most of the gain. Shattered Pixel Dungeon, uncapped, two
+alternated runs each: 174 and 216 → 882 and 936 fps. The plan was:
+
 Rank calls per frame by how long the app waits for replies, then batch the ones that return nothing. Measure
 `ALR_VK_COALESCE` across games and make it the default only if none regress.
 
-### 7. ARM64 translation
+### 7. ARM64 translation (done for now)
+Vector registers stay in host registers within a block, and four more general ones are pinned. Eight workloads against the
+same code built for x86: 3.2 → 2.7 times slower. Physics 128 → 56 ms, matrices 9.8 → 6.9 ms, sorting 25 → 28 ms.
+Flags were already computed only when used. Saving translations is not worth it: all 42,950 blocks of Luanti take 59 ms.
+**Open:** keep vector registers across a loop's own jump, and fewer NaN checks. The plan was:
+
 Keep more guest registers in host registers, compute flags only when used, and save translations between launches.
 Slowest work with the least certain gain, and it helps only ARM64-only apps.
 
-### 8. Refresh rate above 60
+### 8. Refresh rate above 60 (done)
 `refresh` is 60 by default, so no app is offered more. After 4 and 5, follow the monitor. Games with their own cap stay there.
 
 ## Fit with 1.0

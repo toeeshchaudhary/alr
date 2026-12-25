@@ -14,7 +14,7 @@ typedef signed char int8_t;
 typedef unsigned char uint8_t;
 typedef unsigned long uintptr_t;
 extern int socket(int,int,int),connect(int,const void*,unsigned),close(int);
-extern long send(int,const void*,size_t,int),recv(int,void*,size_t,int);
+extern long send(int,const void*,size_t,int),recv(int,void*,size_t,int),sendmsg(int,const void*,int);
 extern int pthread_mutex_lock(void*),pthread_mutex_unlock(void*),pthread_mutex_trylock(void*);
 extern void *calloc(size_t,size_t),*malloc(size_t),*memcpy(void*,const void*,size_t);
 extern void free(void*),abort(void);
@@ -70,9 +70,14 @@ static PER_LANE struct Header {
 // Requests use copy_back=2 only after negotiation for ordered void releases.
 #define CAP_RELEASE_BATCH (1ULL << 63)
 #define NO_REPLY 2
+// map_offset of a vkAllocateMemory request: one byte with a file follows, to be the memory. Its reply says
+// SHARED_FILE again if it is; otherwise the memory is the driver's own.
+#define SHARED_FILE 1
 static PER_LANE int fd=-1;
 static PER_LANE int batch_io;
+// Calls that report nothing are sent without waiting for an answer. ALR_VK_COALESCE=0 on both ends: wait.
 static int coalesce;
+static int wants_coalescing(const char *v){ return !v || strcmp(v,"0"); }
 static PER_LANE size_t used,depth,limit;
 static PER_LANE uint8_t *arena;
 typedef struct {uint64_t *p; size_t count; unsigned kind,dispatch;} Objects;
@@ -123,6 +128,22 @@ static int spin_parse(void) {
     return n;
 }
 #endif
+#ifndef GUEST
+// A file the guest sent along with its last bytes (SHARED_FILE), -1 for none.
+static __thread int given_file=-1;
+static long receive(int from,void *p,size_t n){
+    char control[CMSG_SPACE(sizeof(int))];
+    struct iovec v={p,n};
+    struct msghdr m={.msg_iov=&v,.msg_iovlen=1,.msg_control=control,.msg_controllen=sizeof(control)};
+    long r=recvmsg(from,&m,MSG_CMSG_CLOEXEC);
+    struct cmsghdr *c=r>0?CMSG_FIRSTHDR(&m):NULL;
+    if(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS){
+        if(given_file>=0)close(given_file);
+        memcpy(&given_file,CMSG_DATA(c),sizeof(int));
+    }
+    return r;
+}
+#endif
 static void transfer_on(int fd,void *p,size_t n,int write_op) {
     while(n){
         long r=0;
@@ -136,7 +157,11 @@ static void transfer_on(int fd,void *p,size_t n,int write_op) {
         }
         if(r<=0)
 #endif
+#ifdef GUEST
             r=write_op?send(fd,p,n,0x4000):recv(fd,p,n,0);
+#else
+            r=write_op?send(fd,p,n,0x4000):receive(fd,p,n);
+#endif
         if(r<=0) {
 #ifndef GUEST
             if(!r && p==&header) {
@@ -180,7 +205,7 @@ static void receive_request(void *dst,size_t len) {
                 transfer(dst,len,0);
                 return;
             }
-            long r=recv(fd,batch,sizeof(batch),0);
+            long r=receive(fd,batch,sizeof(batch));
             if(!r && dst==&header)exit(0);
             if(r<=0)fail();
             cursor=0;
@@ -258,7 +283,7 @@ static void *begin(unsigned op,size_t size){
         // Reserve an aligned prefix for the reply header. Receive output calls
         // in one operation without consuming the fd tag following vkMapMemory.
         extern char *getenv(const char*);
-        coalesce=getenv("ALR_VK_COALESCE")!=0; // opt-in: set ALR_VK_COALESCE=1 on the guest and host
+        coalesce=wants_coalescing(getenv("ALR_VK_COALESCE"));
         batch_io=coalesce || getenv("ALR_VK_BATCH_IO") || getenv("ALR_VK_BATCH_RELEASES");
         guest_profile=getenv("ALR_VK_GUEST_PROFILE")!=0;
         spin_tries=spin_parse();
@@ -354,6 +379,15 @@ static void record(void){
     enqueue_packet();
 }
 static int batch_releases;
+static int shared_file=-1; // to go with the next request
+static void send_file(int file){
+    char tag='F';
+    struct { void *base; size_t len; } vec={&tag,1};
+    struct { size_t len; int level,type,file,pad; } control={20,1,1,file,0};
+    struct { void *name; unsigned name_len,pad; void *iov; size_t iov_len; void *control; size_t control_len; int flags; }
+        msg={0,0,0,&vec,1,&control,sizeof(control),0};
+    if(sendmsg(fd,&msg,0x4000)!=1)fail();
+}
 static void transact(void){
     uint64_t rpc_start=guest_profile?guest_now():0;
     if(guest_profile && rpc_start && guest_call_start && header.command<GUEST_OP_MAX)
@@ -363,6 +397,7 @@ static void transact(void){
     header.copy_back=ncopy!=0;
     enqueue_packet();
     drain();
+    if(shared_file>=0){ send_file(shared_file); shared_file=-1; }
     if(batch_io && ncopy) {
         uint8_t *response=arena-sizeof(header);
         transfer(response,sizeof(header)+used,0);
@@ -397,6 +432,12 @@ static void release_packet(void) {
     if(!batch_releases) { transact(); return; }
     header.copy_back=NO_REPLY;
     record();
+}
+// The driver takes work while the app goes on. Sent at once, so that the GPU can start; a lost device shows in
+// the next call that answers. The HAL's own submissions wait: a wait on another connection may follow them.
+static void submit_packet(void) {
+    release_packet();
+    if(header.copy_back==NO_REPLY) { drain(); header.result=0; }
 }
 static uint32_t next_type(void **p){return *(uint32_t*)*p;}
 static void chain(void**,int);
@@ -852,7 +893,7 @@ int main(int argc,char **argv){
     int profile=getenv("ALR_VK_PROFILE")!=NULL;
     const char *slow_ms=getenv("ALR_VK_SLOW"); // report calls that take this many milliseconds
     uint64_t slow=slow_ms?strtoull(slow_ms,NULL,10)*1000000:0;
-    coalesce=getenv("ALR_VK_COALESCE")!=NULL;
+    coalesce=wants_coalescing(getenv("ALR_VK_COALESCE"));
     int batch_releases=coalesce || getenv("ALR_VK_BATCH_RELEASES")!=NULL;
     batch_io=batch_releases || getenv("ALR_VK_BATCH_IO");
     uint64_t start=profile?now_ns():0;
@@ -863,6 +904,13 @@ int main(int argc,char **argv){
         nobj=depth=used=0;limit=header.length;header.result=0;
         receive_request(arena,limit);
         current=entries[header.command].name;
+        int with_file=header.map_offset==SHARED_FILE;
+        if(with_file){
+            char tag;
+            receive_request(&tag,1);
+            header.map_offset=0;
+            if(tag!='F' || given_file<0)fail();
+        }
         if(tracing)fprintf(stderr,"alr-vk: %s (%zu)\n",current,limit);
         int waiting=profile && !strcmp(current,"vkWaitForFences");
         uint64_t cpu=waiting?thread_ns():0;
@@ -871,6 +919,8 @@ int main(int argc,char **argv){
         pthread_mutex_lock(&table);
         entries[header.command].run();
         pthread_mutex_unlock(&table);
+        // Only now: reading ahead can bring the file in while calls queued before this one still run.
+        if(with_file && given_file>=0){ close(given_file); given_file=-1; }
         if(slow && now_ns()-began>=slow)fprintf(stderr,"alr-vk: %s took %lu ms\n",current,(now_ns()-began)/1000000);
         if(dump_out)dump(current);
         if(profile) {
@@ -893,6 +943,7 @@ int main(int argc,char **argv){
         }
         if(!strncmp(current,"vkCmd",5))continue;
         if(header.copy_back==NO_REPLY) {
+            if(header.result<0)fprintf(stderr,"alr-vk: %s returned %ld, unseen by the app\n",current,header.result);
             if(!batch_releases || map_fd>=0 || nobj)fail();
             continue;
         }

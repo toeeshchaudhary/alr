@@ -35,7 +35,7 @@ pub const SETTINGS: &[Setting] = &[
     s("refresh", "ALR_DISPLAY_REFRESH", Kind::Number(30, 360), "", "display refresh rate in Hz; empty: the monitor's, at most 120"),
     s("rotate", "ALR_AUTO_ROTATE", Kind::Bool, "true", "turn the screen when the app asks for it"),
     s("gpu", "ALR_HOST_VULKAN", Kind::Bool, "true", "draw with this computer's Vulkan driver"),
-    s("gpu_ui", "ALR_GPU_UI", Kind::Bool, "false", "draw app screens on the GPU too, as a phone does"),
+    s("gpu_ui", "ALR_GPU_UI", Kind::Bool, "true", "draw app screens on the GPU too, as a phone does"),
     s("audio", "ALR_AUDIO", Kind::Bool, "true", "play sound"),
     s("network", "ALR_NETWORK", Kind::Bool, "true", "let apps that declare INTERNET use the network"),
     s("memory", "ALR_MEMORY_MIB", Kind::Number(256, 8192), "4096", "memory the app may use, in MiB"),

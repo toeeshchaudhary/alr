@@ -14,9 +14,12 @@
  <li>ARM games that use Android's older sound system, OpenSL ES, no longer crash at start. The ARM versions of Luanti and Mindustry run now, as fast as their PC versions.</li>
  <li>YouTube no longer closes itself a few seconds after it opens. ALR tried to translate a part of Google's services that was already made for the PC.</li>
 </ul><h3>Speed</h3><ul>
+ <li>Games wait far less for the graphics card. Shattered Pixel Dungeon, with no limit on its frame rate, went from about 195 frames a second to about 910. Mindustry went from about 50 to about 260, though it varies a lot. Games that limit themselves, such as Luanti, stay at their limit.</li>
+ <li>App screens are now drawn on the graphics card by default. 276 F-Droid apps were tried again with it, and the same 267 pass. <code>alr config gpu_ui=false</code> goes back.</li>
+ <li>Finished frames are handed to the window instead of copied. In Binary Eye a frame is ready after 2.0 milliseconds instead of 4.9, for less than half the processor time. In a larger window it is 2.9 instead of 9.4.</li>
  <li>Tachyon keeps numbers for games, such as positions and matrices, in the processor's registers instead of writing them to memory after every step. In our tests a physics calculation takes 56 milliseconds instead of 128, and matrix maths about a third less time. Most other code is a little faster, sorting is about a seventh slower. Over all eight tests ARM code is now 2.7 times slower than the same code built for a PC. It was 3.2.</li>
 </ul><h3>Tools</h3><ul>
- <li>Two new checks run millions of random ARM instructions through Tachyon's fast and slow paths. They found a few rare wrong results, now fixed.</li>
+ <li>A new check runs millions of random ARM instructions through Tachyon's fast and slow paths. It found a few rare wrong results, now fixed.</li>
 </ul></div></section>
 <section class="day"><h2>25 December 2026</h2><div><h3>Apps</h3><ul>
  <li>Apps start in about half the time. ALR now uses the framework code that Android ships already compiled, instead of working it out again at every launch. In five F-Droid apps the first picture came after 1.2 seconds instead of 2.2, and each redraw took about a quarter less time.</li>
@@ -27,7 +30,7 @@
  <li>ALR's own start-up code is compiled too. It is also no longer rebuilt for no reason, which made some launches take 6 seconds.</li>
  <li>Apps can go above 60 frames a second. ALR looked for touches only every 16 milliseconds, which held scrolling at 60 on any monitor; now it hears of them at once. With the refresh rate set to 240, the same swipes in Binary Eye went from 60 to about 165 frames a second.</li>
  <li>The refresh rate follows your monitor, up to 120. <code>alr config refresh=240</code> goes higher and <code>refresh=60</code> goes back.</li>
- <li>New, and off until it has seen more apps: app screens drawn on the graphics card with Android's own renderer, as on a phone. In the same test it reached 227 to 242 frames a second, and the app itself is busy with a redraw for under 1.5 milliseconds instead of 5 to 6. Shadows show up too. Eleven apps looked the same both ways. Try it with <code>alr config gpu_ui=true</code>.</li>
+ <li>New, and off at first: app screens drawn on the graphics card with Android's own renderer, as on a phone. In the same test it reached 227 to 242 frames a second, and the app itself is busy with a redraw for under 1.5 milliseconds instead of 5 to 6. Shadows show up too. Eleven apps looked the same both ways. Try it with <code>alr config gpu_ui=true</code>.</li>
 </ul><h3>Tools</h3><ul>
  <li>A frame benchmark makes the same swipes in every app and reports launch time, draw time and frame pacing, so speed work can aim at all apps instead of one.</li>
 </ul><h3>Site</h3><ul>

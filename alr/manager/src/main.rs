@@ -3227,6 +3227,13 @@ fn frame_directory(root: &Path, sysroot: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Remove the native buffers an app left in the frame directory (FrameFile.java). The last frame keeps its own name.
+fn drop_native_buffers(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("buffer-") { let _ = fs::remove_file(entry.path()); }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn qemu_args_split_on_whitespace_without_shell_quoting() {
@@ -3503,7 +3510,8 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_INTERNAL_FRAME_DIR", &frame_host_dir);
     eprintln!("alr: frame directory {}", frame_host_dir.display());
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
-    for name in ["frame.rgba", "frame.rgba.tmp", "frame.size", "frame.stats", "frame.trace", "window.closed", "input.events"] {
+    drop_native_buffers(&frame_host_dir);
+    for name in ["frame.rgba", "frame.rgba.tmp", "frame.rgba.link", "frame.size", "frame.stats", "frame.trace", "window.closed", "input.events"] {
         if let Err(e) = fs::remove_file(frame_host_dir.join(name)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("reset {name}: {e}"));
@@ -3591,6 +3599,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         ));
     }
     let frame_png = sysroot.join("data/alr-framework/frame.png");
+    drop_native_buffers(&frame_host_dir);
     let frame_rgba = frame_host_dir.join("frame.rgba");
     let frame_png_len = fs::metadata(&frame_png).map(|m| m.len()).unwrap_or(0);
     let rgba_len = fs::metadata(&frame_rgba).map(|m| m.len()).unwrap_or(0);

@@ -59,6 +59,7 @@ final class SurfaceFeed {
         volatile int frames;
         volatile long published; // uptime of the last composite
         android.os.Handler thread;
+        final FrameFile files = new FrameFile(); // frame thread
         Image last;           // frame thread: the newest frame, kept to compose with a changed decor
         boolean holeSeen; // main thread: its window has been transparent over it at least once
         Feed(SurfaceView view, ImageReader reader, Rect area, int bw, int bh) {
@@ -170,6 +171,7 @@ final class SurfaceFeed {
         f.thread.post(() -> {
             if (f.last != null) f.last.close();
             f.last = null;
+            f.files.close();
             f.thread.getLooper().quitSafely();
         });
         for (SurfaceHolder.Callback cb : f.told) {
@@ -216,7 +218,7 @@ final class SurfaceFeed {
         int bw = rw > 0 ? rw : sv.getWidth(), bh = rh > 0 ? rh : sv.getHeight();
         // PRIVATE takes whatever the producer makes; a reader for RGBA refuses a decoder's YUV.
         ImageReader reader = NATIVE
-                ? ImageReader.newInstance(bw, bh, android.graphics.ImageFormat.PRIVATE, 4,
+                ? ImageReader.newInstance(bw, bh, android.graphics.ImageFormat.PRIVATE, 4 + FrameFile.HELD,
                         android.hardware.HardwareBuffer.USAGE_CPU_READ_OFTEN)
                 : ImageReader.newInstance(bw, bh, PixelFormat.RGBA_8888, 4);
         Surface surface = reader.getSurface();
@@ -365,7 +367,7 @@ final class SurfaceFeed {
         try {
             img = next(f.reader);
             if (img != null) {
-                if (f.last != null) f.last.close();
+                if (f.last != null) f.files.retire(f.last);
                 f.last = img;
             } else {
                 if (fresh) return; // an earlier call has shown it
@@ -373,10 +375,16 @@ final class SurfaceFeed {
             }
             if (img == null) return;
             f.published = android.os.SystemClock.uptimeMillis();
-            ByteBuffer buf;
+            ByteBuffer buf = null;
             // The frame may have just turned: go by the decor it is composed with.
             Decor d = decor;
             int fw = d == null ? MiniRuntime.frameW : d.width, fh = d == null ? MiniRuntime.frameH : d.right.length;
+            Rect a = f.area;
+            boolean punched = d == null || d.punched, whole = a.left <= 0 && a.top <= 0 && a.right >= fw && a.bottom >= fh;
+            boolean plain = d == null || !punched;
+            for (int y = 0; !plain && y < fh && d.left[y] >= d.right[y]; y++) plain = y == fh - 1;
+            plain &= whole && a.width() == fw && a.height() == fh;
+            boolean linked = false;
             int stride, iw, ih, size = fw * fh * 4;
             if (NATIVE) {
                 hw = img.getHardwareBuffer();
@@ -397,6 +405,9 @@ final class SurfaceFeed {
                     if (r != 0) throw new IllegalStateException("cannot read video frame: " + r);
                     buf = video;
                     stride = iw * 4;
+                } else if (plain && iw == fw && ih == fh && f.files.show(hw, fw, fh)) {
+                    linked = true; // the surface is the frame
+                    stride = 0;
                 } else {
                     buf = lock(hw);
                     if (buf == null) throw new IllegalStateException("cannot read a frame of format " + format);
@@ -410,24 +421,22 @@ final class SurfaceFeed {
                 iw = img.getWidth();
                 ih = img.getHeight();
             }
-            Rect a = f.area;
-            boolean punched = d == null || d.punched, whole = a.left <= 0 && a.top <= 0 && a.right >= fw && a.bottom >= fh;
-            boolean plain = d == null || !punched;
-            for (int y = 0; !plain && y < fh && d.left[y] >= d.right[y]; y++) plain = y == fh - 1;
-            ByteBuffer frame;
-            if (plain && whole && iw == fw && ih == fh && a.width() == fw && a.height() == fh && stride == fw * 4) {
-                frame = buf; // the surface is the frame
-            } else {
-                if (out == null || out.capacity() != size) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                compose(buf, stride, iw, ih, a, d, punched, fw, fh);
-                frame = out;
+            if (!linked) {
+                ByteBuffer frame;
+                if (plain && iw == fw && ih == fh && stride == fw * 4) {
+                    frame = buf; // the surface is the frame
+                } else {
+                    if (out == null || out.capacity() != size) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    compose(buf, stride, iw, ih, a, d, punched, fw, fh);
+                    frame = out;
+                }
+                frame.limit(size).position(0);
+                try (FileOutputStream fo = new FileOutputStream(FRAME + ".stmp")) {
+                    java.nio.channels.FileChannel ch = fo.getChannel();
+                    while (frame.hasRemaining()) ch.write(frame);
+                }
+                android.system.Os.rename(FRAME + ".stmp", FRAME);
             }
-            frame.limit(size).position(0);
-            try (FileOutputStream fo = new FileOutputStream(FRAME + ".stmp")) {
-                java.nio.channels.FileChannel ch = fo.getChannel();
-                while (frame.hasRemaining()) ch.write(frame);
-            }
-            android.system.Os.rename(FRAME + ".stmp", FRAME);
             int n = ++f.frames;
             MiniRuntime.everRendered = true;
             if (n == 1 || n % 60 == 0)

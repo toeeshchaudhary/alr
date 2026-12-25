@@ -510,6 +510,9 @@ struct swap_img {
     void* ahb;
     void* device;
     u32 used;
+    /* The native buffer itself, as memory the GPU can write: frames need no copy by the CPU then. */
+    u64 shared, shared_mem;
+    int shared_tried;
 };
 static struct swap_img g_imgs[MAX_SWAP_IMAGES];
 
@@ -528,6 +531,8 @@ static struct swap_img* img_alloc_slot(void* device, VkImage image) {
             g_imgs[i].memory = 0;
             g_imgs[i].ahb = NULLPTR;
             g_imgs[i].device = device;
+            g_imgs[i].shared = g_imgs[i].shared_mem = 0;
+            g_imgs[i].shared_tried = 0;
             return &g_imgs[i];
         }
     }
@@ -822,6 +827,7 @@ struct present {
     VkDeviceMemory stage_mem;
     u64 stage_size;
     void* stage_ptr;
+    VkBuffer shared;     /* the native buffer as a VkBuffer: the GPU writes it, nothing is left to copy */
 };
 
 /* What the HAL needs of its own on a device. An application can have several at once: engines make one for
@@ -952,6 +958,11 @@ static int engine_ensure_stage(void* device, struct present* p, u64 need) {
     return 1;
 }
 
+static void free_shared(void* device, u64 buffer, u64 mem) {
+    if (buffer) ((void (*)(void*, u64, const void*))g_real_vkDestroyBuffer)(device, buffer, NULLPTR);
+    if (mem) ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, mem, NULLPTR);
+}
+
 static u32 format_bpp(u32 ahwb_format) {
     switch (ahwb_format) {
         case AHWB_FORMAT_R5G6B5_UNORM: return 2;
@@ -963,6 +974,54 @@ static u32 format_bpp(u32 ahwb_format) {
         default: return 4;
     }
 }
+
+#ifdef GUEST
+typedef struct { int version, numFds, numInts, data[]; } native_handle;
+extern const native_handle* AHardwareBuffer_getNativeHandle(const void*);
+extern int alr_allocate_shared(void*, const void*, int file, u64* memory, int* shared);
+
+/* Make the native buffer of `si` memory of the GPU's. Its file holds the pixels from the start, row after row
+ * (mapper_alr.c). Tried once per image; without it the CPU copies, as with any other buffer. Under lock(). */
+static void share_native(void* device, struct swap_img* si, const AHardwareBuffer_Desc* desc) {
+    if (si->shared_tried) return;
+    si->shared_tried = 1;
+    extern char* getenv(const char*);
+    const char* copy = getenv("ALR_FRAME_COPY");
+    const native_handle* h = AHardwareBuffer_getNativeHandle(si->ahb);
+    if ((copy && str_eq(copy, "1")) || !h || h->numFds != 1 || desc->layers != 1) return;
+    ensure_real(&g_real_vkCreateBuffer, "vkCreateBuffer");
+    ensure_real(&g_real_vkGetBufferMemoryRequirements, "vkGetBufferMemoryRequirements");
+    ensure_real(&g_real_vkBindBufferMemory, "vkBindBufferMemory");
+    ensure_real(&g_real_vkDestroyBuffer, "vkDestroyBuffer");
+    ensure_real(&g_real_vkFreeMemory, "vkFreeMemory");
+    if (!g_real_vkCreateBuffer || !g_real_vkGetBufferMemoryRequirements || !g_real_vkBindBufferMemory ||
+        !g_real_vkDestroyBuffer || !g_real_vkFreeMemory) return;
+    VkBufferCreateInfo bci = {0};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = (u64)(desc->stride ? desc->stride : desc->width) * desc->height * format_bpp(desc->format);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    u64 buffer = 0, mem = 0;
+    if (((i32 (*)(void*, const VkBufferCreateInfo*, const void*, VkBuffer*))g_real_vkCreateBuffer)(
+            device, &bci, NULLPTR, &buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements req = {0, 0, 0, 0};
+    ((void (*)(void*, VkBuffer, VkMemoryRequirements*))g_real_vkGetBufferMemoryRequirements)(device, buffer, &req);
+    VkMemoryAllocateInfo mai = {0};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = pick_memory_type(req.memoryTypeBits,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    int shared = 0;
+    if (alr_allocate_shared(device, &mai, h->data[0], &mem, &shared) != VK_SUCCESS) mem = 0;
+    if (!mem || !shared || ((i32 (*)(void*, VkBuffer, u64, u64))g_real_vkBindBufferMemory)(device, buffer, mem, 0) != VK_SUCCESS) {
+        free_shared(device, buffer, mem);
+        log_str("[alr-vk] native buffer not shared with the GPU\n");
+        return;
+    }
+    si->shared = buffer;
+    si->shared_mem = mem;
+}
+#endif
 
 /* Copy a rendered swapchain image into the Android native buffer. Runs after
  * waiting on the caller's render-finished semaphores (they are consumed). */
@@ -1051,7 +1110,7 @@ static void* present_thread(void* unused) {
             p->device, 1, &p->fence, 1, ~0UL);
 #endif
         if (rc != VK_SUCCESS) { log_str("[alr-vk] present wait rc="); log_int(rc); log_str("\n"); }
-        else if (p->ahb) copy_to_native(p);
+        else if (p->ahb && !p->shared) copy_to_native(p);
         if (p->ahb) AHardwareBuffer_release(p->ahb);
         signal_and_close(p->fd);
         pthread_mutex_lock(g_present_lock);
@@ -1091,7 +1150,7 @@ static struct present* present_take(struct engine* e, VkImage image) {
         for (u32 i = 0; i < PRESENTS && !p; i++) if (!e->presents[i].busy) p = &e->presents[i];
         if (!p) pthread_cond_wait(g_present_changed, g_present_lock);
     }
-    if (p) { p->busy = 1; p->device = e->device; p->image = image; p->ahb = NULLPTR; p->fd = -1; }
+    if (p) { p->busy = 1; p->device = e->device; p->image = image; p->ahb = NULLPTR; p->fd = -1; p->shared = 0; }
     pthread_mutex_unlock(g_present_lock);
     return p;
 }
@@ -1129,9 +1188,10 @@ static void record_copy(struct present* p) {
     region.imageExtent.width = p->desc.width;
     region.imageExtent.height = p->desc.height;
     region.imageExtent.depth = 1;
+    if (p->shared) region.bufferRowLength = p->desc.stride;
     ((void (*)(VkCommandBuffer, VkImage, u32, VkBuffer, u32, const VkBufferImageCopy*))
          g_real_vkCmdCopyImageToBuffer)(p->cb, p->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                        p->stage, 1, &region);
+                                        p->shared ? p->shared : p->stage, 1, &region);
 
     VkImageMemoryBarrier b2 = b1;
     b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1175,7 +1235,11 @@ static int present_start(void* queue, struct present* p, void* ahb,
         AHardwareBuffer_describe(ahb, &desc);
         p->desc = desc;
         if (!desc.width || !desc.height) { log_str("[alr-vk] describe zero\n"); return 0; }
-        if (!engine_ensure_stage(device, p, (u64)desc.width * desc.height * format_bpp(desc.format))) {
+#ifdef GUEST
+        struct swap_img* si = img_find(p->image);
+        if (si) { share_native(device, si, &desc); p->shared = si->shared; }
+#endif
+        if (!p->shared && !engine_ensure_stage(device, p, (u64)desc.width * desc.height * format_bpp(desc.format))) {
             log_str("[alr-vk] stage create failed\n");
             return 0;
         }
@@ -1262,6 +1326,7 @@ static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocat
     if (si) {
         u64 mem = si->memory;
         void* ahb = si->ahb;
+        u64 shared = si->shared, shared_mem = si->shared_mem;
         img_remove(image);
         unlock();
         real(device, image, allocator);
@@ -1270,6 +1335,7 @@ static void wrap_vkDestroyImage(void* device, VkImage image, const void* allocat
             if (g_real_vkFreeMemory)
                 ((void (*)(void*, u64, const void*))g_real_vkFreeMemory)(device, mem, NULLPTR);
         }
+        free_shared(device, shared, shared_mem);
         if (ahb) AHardwareBuffer_release(ahb);
         return;
     }

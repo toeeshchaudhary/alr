@@ -42,6 +42,8 @@ final class GpuDecor {
     private static HardwareRenderer renderer;
     private static RenderNode root;
     private static ImageReader reader;
+    private static FrameFile files; // the reader's
+    private static Image last; // frame thread: on screen
     private static Handler thread;
     private static int width, height;
     private static View attached;
@@ -113,13 +115,21 @@ final class GpuDecor {
         if (reader != null) {
             renderer.setSurface(null);
             ImageReader old = reader;
-            thread.post(old::close);
+            FrameFile oldFiles = files;
+            old.setOnImageAvailableListener(null, null);
+            thread.post(() -> {
+                if (last != null) last.close();
+                last = null;
+                oldFiles.close();
+                old.close();
+            });
         }
         width = w;
         height = h;
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3,
+        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3 + FrameFile.HELD,
                 HardwareBuffer.USAGE_CPU_READ_OFTEN | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT);
-        reader.setOnImageAvailableListener(GpuDecor::published, thread);
+        FrameFile f = files = new FrameFile();
+        reader.setOnImageAvailableListener(r -> published(r, f), thread);
         renderer.setSurface(reader.getSurface());
         try {
             Method setup = HardwareRenderer.class.getDeclaredMethod("setLightSourceGeometry", float.class, float.class, float.class, float.class);
@@ -131,7 +141,7 @@ final class GpuDecor {
 
     static boolean drew;       // the last draw() had something new
     private static boolean windowsBefore;
-    private static volatile long drawnAt;
+    private static final java.util.ArrayDeque<Long> drawn = new java.util.ArrayDeque<>(); // when, for STATS
 
     /** Draw the window. False: it has to be drawn in software. Nobody `asked`: only if something changed. */
     static boolean draw(View decor, int w, int h, boolean asked) {
@@ -152,7 +162,10 @@ final class GpuDecor {
                 SubWindows.draw(canvas);
             } finally { root.endRecording(); }
             current = true;
-            drawnAt = System.nanoTime();
+            if (DecorLoop.STATS) synchronized (drawn) {
+                drawn.add(System.nanoTime());
+                if (drawn.size() > 16) drawn.poll();
+            }
             int r = renderer.createRenderRequest().setVsyncTime(System.nanoTime()).syncAndDraw();
             if ((r & HardwareRenderer.SYNC_REDRAW_REQUESTED) != 0) DecorLoop.request();
             if ((r & (HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND | HardwareRenderer.SYNC_CONTEXT_IS_STOPPED)) != 0)
@@ -210,36 +223,52 @@ final class GpuDecor {
     static void yield() { current = false; }
 
     /** Frame thread: show the newest finished frame. */
-    private static void published(ImageReader from) {
-        try (Image image = from.acquireLatestImage()) {
-            if (image == null || !current) return;
+    private static void published(ImageReader from, FrameFile files) {
+        try {
+            Image image = from.acquireLatestImage();
+            if (image == null) return;
+            if (last != null) files.retire(last);
+            last = image;
+            if (!current) return;
             int w = image.getWidth(), h = image.getHeight();
             try (android.hardware.SyncFence fence = image.getFence()) { fence.awaitForever(); }
-            Image.Plane plane = image.getPlanes()[0];
-            ByteBuffer pixels = plane.getBuffer();
-            int stride = plane.getRowStride();
-            try (FileOutputStream out = new FileOutputStream("/dev/alr-frames/frame.rgba.gtmp")) {
-                FileChannel ch = out.getChannel();
-                if (stride == w * 4) {
-                    pixels.position(0).limit(w * h * 4);
-                    while (pixels.hasRemaining()) ch.write(pixels);
-                } else for (int y = 0; y < h; y++) {
-                    pixels.limit(y * stride + w * 4).position(y * stride);
-                    while (pixels.hasRemaining()) ch.write(pixels);
-                }
-            }
-            if (!current) return;
-            android.system.Os.rename("/dev/alr-frames/frame.rgba.gtmp", "/dev/alr-frames/frame.rgba");
-            if (DecorLoop.STATS) count(System.nanoTime() - drawnAt);
+            boolean linked;
+            try (HardwareBuffer b = image.getHardwareBuffer()) { linked = files.show(b, w, h); }
+            boolean picture = DecorLoop.HEADLESS && SystemClock.uptimeMillis() - lastPng > 2000;
+            if (!linked) write(image, w, h);
+            if (DecorLoop.STATS) count(image.getTimestamp());
             if (frames++ == 0) Log.i(TAG, "rendered frame " + w + "x" + h + " view=gpu");
-            if (DecorLoop.HEADLESS && SystemClock.uptimeMillis() - lastPng > 2000) picture(plane, w, h, stride);
+            if (picture) picture(image.getPlanes()[0], w, h);
         } catch (Throwable e) { fail(e); }
+    }
+
+    private static void write(Image image, int w, int h) throws Exception {
+        Image.Plane plane = image.getPlanes()[0];
+        ByteBuffer pixels = plane.getBuffer();
+        int stride = plane.getRowStride();
+        try (FileOutputStream out = new FileOutputStream("/dev/alr-frames/frame.rgba.gtmp")) {
+            FileChannel ch = out.getChannel();
+            if (stride == w * 4) {
+                pixels.position(0).limit(w * h * 4);
+                while (pixels.hasRemaining()) ch.write(pixels);
+            } else for (int y = 0; y < h; y++) {
+                pixels.limit(y * stride + w * 4).position(y * stride);
+                while (pixels.hasRemaining()) ch.write(pixels);
+            }
+        }
+        if (!current) return;
+        android.system.Os.rename("/dev/alr-frames/frame.rgba.gtmp", "/dev/alr-frames/frame.rgba");
     }
 
     private static long statsSince, spent, worst;
     private static int shown;
 
-    private static void count(long ns) {
+    /** A frame was queued at `queued`: how long since the draw it comes from, which need not be the latest. */
+    private static void count(long queued) {
+        long began = 0;
+        synchronized (drawn) { for (long t : drawn) if (t < queued) began = t; }
+        if (began == 0) return;
+        long ns = System.nanoTime() - began;
         long now = SystemClock.uptimeMillis();
         shown++;
         spent += ns;
@@ -252,9 +281,9 @@ final class GpuDecor {
         spent = worst = 0;
     }
 
-    private static void picture(Image.Plane plane, int w, int h, int stride) throws Exception {
+    private static void picture(Image.Plane plane, int w, int h) throws Exception {
         lastPng = SystemClock.uptimeMillis();
-        Bitmap b = Bitmap.createBitmap(stride / 4, h, Bitmap.Config.ARGB_8888);
+        Bitmap b = Bitmap.createBitmap(plane.getRowStride() / 4, h, Bitmap.Config.ARGB_8888);
         b.copyPixelsFromBuffer(plane.getBuffer().rewind());
         File tmp = new File("/data/alr-framework/frame.png.gtmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) { b.compress(Bitmap.CompressFormat.PNG, 100, out); }

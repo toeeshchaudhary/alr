@@ -280,7 +280,9 @@ impl GpuPresenter {
         let d = self.device.as_mut().ok_or("no device")?;
         let Ok(mut file) = std::fs::File::open(path) else { return Ok(false) };
         let bytes = d.frame_size.0 as usize * d.frame_size.1 as usize * 4;
-        if file.metadata().map(|m| m.len()).unwrap_or(0) != bytes as u64 { return Ok(false); }
+        // A native buffer shown in place ends on a page boundary.
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < bytes as u64 || len - bytes as u64 >= 4096 { return Ok(false); }
         unsafe {
             // The GPU may still be reading the previous upload.
             d.raw.wait_for_fences(&[d.fence], true, FENCE_TIMEOUT_NS).map_err(vk_err("wait for GPU"))?;

@@ -188,7 +188,8 @@ public class MiniRuntime {
                     for (int i = 0; i < count; ++i) {
                         FileDescriptor fd = null;
                         try {
-                            fd = android.system.Os.memfd_create("alr-gralloc", 0);
+                            fd = FrameFile.open(width, height, format, layerCount);
+                            if (fd == null) fd = android.system.Os.memfd_create("alr-gralloc", 0);
                             android.system.Os.ftruncate(fd, aligned);
                             reply.writeInt(1); // non-null NativeHandle
                             int nhStart = reply.dataPosition();
@@ -1198,7 +1199,6 @@ public class MiniRuntime {
 
     static final String ALLOCATOR = "android.hardware.graphics.allocator.IAllocator/default";
 
-    // Android 16 ISurfaceComposer queries for the offscreen BufferQueue.
     /** A parcelable of a stable interface starts with its size, itself included. */
     private static int begin(Parcel p) {
         int at = p.dataPosition();
@@ -1214,6 +1214,7 @@ public class MiniRuntime {
     }
 
     private static final Binder DISPLAY_TOKEN = new Binder();
+    /** Android 16 ISurfaceComposer queries for the offscreen BufferQueue. */
     static Binder makeSurfaceComposer() {
         return new Binder() {
             final String descriptor = "android.gui.ISurfaceComposer";

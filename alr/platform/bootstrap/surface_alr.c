@@ -22,6 +22,12 @@ extern int AHardwareBuffer_unlock(void *, int *fence);
 extern void *ANativeWindow_fromSurface(JNIEnv *, jobject);
 extern void ANativeWindow_release(void *);
 extern int ANativeWindow_setBuffersGeometry(void *, int w, int h, int format);
+typedef struct { int version, numFds, numInts, data[]; } native_handle;
+extern const native_handle *AHardwareBuffer_getNativeHandle(const void *);
+extern int linkat(int, const char *, int, const char *, int), rename(const char *, const char *), unlink(const char *);
+extern int flock(int, int), snprintf(char *, unsigned long, const char *, ...);
+extern int *__errno(void);
+extern long syscall(long, ...);
 
 enum { CPU_READ_OFTEN = 3, YV12 = 0x32315659, YUV_420 = 0x23, P010 = 0x36 };
 #define EXPORT __attribute__((visibility("default")))
@@ -93,5 +99,57 @@ EXPORT int Java_alr_SurfaceFeed_yuvToRgba(JNIEnv *env, jobject cls, jobject hb, 
         }
     }
     AHardwareBuffer_unlock(b, 0);
+    return 0;
+}
+
+/* The file behind a buffer the allocator made in the frame directory (alr.FrameFile), -1 without. */
+static int frame_file(JNIEnv *env, jobject hb) {
+    const native_handle *h = AHardwareBuffer_getNativeHandle(AHardwareBuffer_fromHardwareBuffer(env, hb));
+    return h && h->numFds == 1 ? h->data[0] : -1;
+}
+
+/* struct statx: only the inode number, which has the same place on every architecture. */
+static u64 file_number(int fd) {
+#ifdef __x86_64__
+    enum { STATX = 332 };
+#else
+    enum { STATX = 291 };
+#endif
+    u64 st[32] = {0};
+    return syscall(STATX, fd, "", 0x1000 /* AT_EMPTY_PATH */, 0x100 /* STATX_INO */, st) ? 0 : st[4];
+}
+
+/* Publish a buffer as the frame: frame.rgba becomes another name of its file. The first name stays until
+ * FrameFile removes it, as a file that has lost its last name cannot get a new one. */
+EXPORT long Java_alr_FrameFile_link(JNIEnv *env, jobject cls, jobject hb, int w, int h) {
+    (void)cls;
+    static const char next[] = "/dev/alr-frames/frame.rgba.link";
+    Desc d;
+    AHardwareBuffer_describe(AHardwareBuffer_fromHardwareBuffer(env, hb), &d);
+    int fd = frame_file(env, hb);
+    if (fd < 0 || (int)d.width != w || (int)d.height != h || (int)d.stride != w || (d.format != 1 && d.format != 2)) return -1;
+    u64 number = file_number(fd);
+    if (!number) return -2;
+    char self[40], name[64];
+    snprintf(self, sizeof(self), "/proc/self/fd/%d", fd);
+    snprintf(name, sizeof(name), "/dev/alr-frames/buffer-%lu", number);
+    if (linkat(-100, name, -100, next, 0)) {
+        if (*__errno() == 17 /* EEXIST */) { unlink(next); if (linkat(-100, name, -100, next, 0)) return -3; }
+        else { /* its first time on screen; fails for memory from elsewhere */
+            if (linkat(-100, self, -100, name, 0x400 /* AT_SYMLINK_FOLLOW */)) return -4;
+            unlink(next);
+            if (linkat(-100, name, -100, next, 0)) return -5;
+        }
+    }
+    return rename(next, "/dev/alr-frames/frame.rgba") ? -6 : (long)number;
+}
+
+/* Whether the window still has a buffer on screen: it holds a shared lock then. */
+EXPORT unsigned char Java_alr_FrameFile_locked(JNIEnv *env, jobject cls, jobject hb) {
+    (void)cls;
+    int fd = frame_file(env, hb);
+    if (fd < 0) return 0;
+    if (flock(fd, 2 | 4 /* LOCK_EX | LOCK_NB */)) return 1;
+    flock(fd, 8 /* LOCK_UN */);
     return 0;
 }

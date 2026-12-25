@@ -1092,6 +1092,8 @@ struct FileSlot {
 }
 
 fn destroy_file_slot(slot: FileSlot) {
+    // The compositor has copies of this descriptor, which would keep the lock.
+    unsafe { libc::flock(slot.file.as_raw_fd(), libc::LOCK_UN); }
     slot.buffer.destroy();
     slot.pool.destroy();
     drop(slot.file);
@@ -1624,7 +1626,10 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 if let Ok(file) = File::options().read(true).write(true).open(path) {
                     let len = file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
                     let expected = frame.get().0 as usize * frame.get().1 as usize * 4;
-                    if len == expected {
+                    // A native buffer shown in place ends on a page boundary.
+                    if len >= expected && len - expected < 4096 {
+                        // FrameFile.java waits for this lock before the app draws into the buffer again.
+                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB); }
                         if let Ok(fd) = file.try_clone() {
                             let fd: OwnedFd = fd.into();
                             let pool = shm.create_pool(fd.as_fd(), expected as i32, &qh, ());

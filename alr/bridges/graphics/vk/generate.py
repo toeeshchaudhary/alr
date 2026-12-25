@@ -135,7 +135,7 @@ for i,c in enumerate(sorted(core),1):
     # semantics. Keep memory, device and instance teardown synchronous.
     release = c in {'vkDestroyBuffer', 'vkDestroyBufferView', 'vkDestroyImageView',
                     'vkDestroyFramebuffer', 'vkDestroySampler', 'vkFreeCommandBuffers'}
-    # ALR_VK_COALESCE=1: elide replies for additional void, output-free
+    # Unless ALR_VK_COALESCE=0: elide replies for additional void, output-free
     # commands whose return value is not consumed. Ordered by the pending
     # stream; host still logs/logs-failure and checks packet shape.
     # Descriptor updates can affect pending work under update-after-bind.
@@ -149,12 +149,14 @@ for i,c in enumerate(sorted(core),1):
         'vkBeginCommandBuffer', 'vkEndCommandBuffer', 'vkResetCommandBuffer', 'vkResetCommandPool',
         'vkBindBufferMemory', 'vkBindImageMemory', 'vkBindBufferMemory2', 'vkBindImageMemory2',
         'vkResetFences'}
+    submits = c in ('vkQueueSubmit', 'vkQueueSubmit2')
     if release: assert ret == 'void'
     if coalesce: assert ret == 'void'
     compiles = c in ('vkCreateGraphicsPipelines', 'vkCreateComputePipelines')
     if compiles: action = 'return compile_call()'
     elif deferred: action = 'record()'
     elif release: action = 'release_packet()'
+    elif submits: action = 'if(coalesce)submit_packet();else transact()'
     elif coalesce: action = 'if(coalesce)release_packet();else transact()'
     elif assume_ok: action = 'if(coalesce){release_packet();if(header.copy_back==NO_REPLY)header.result=0;}else transact()'
     else: action = 'transact()'
@@ -169,6 +171,13 @@ for i,c in enumerate(sorted(core),1):
         print(f'args_vkWaitForFences *a=begin({i},sizeof(*a));')
         print('VkFence f=(VkFence)fence; *a=(args_vkWaitForFences){device,1,&f,1,~0UL};')
         print('header.internal_submit=2; visit_vkWaitForFences(a); return (int)wait_call();}')
+    if c=='vkAllocateMemory':
+        # For the HAL: memory that is `file`. Returns 1 when it is, 0 when it is ordinary memory.
+        print('int alr_allocate_shared(void *device,const void *info,int file,uint64_t *memory,int *shared){')
+        print(f'args_vkAllocateMemory *a=begin({i},sizeof(*a));')
+        print('*a=(args_vkAllocateMemory){device,info,0,(VkDeviceMemory*)memory};')
+        print('header.map_offset=SHARED_FILE; shared_file=file; visit_vkAllocateMemory(a); transact();')
+        print('*shared=header.map_offset==SHARED_FILE; return (int)finish();}')
     if c=='vkQueueSubmit':
         # Only the HAL's private acquire and readback commands can bypass
         # host-write visibility checks. Keep application submissions unchanged.
@@ -232,7 +241,7 @@ for i,c in enumerate(sorted(core),1):
     if c=='vkGetPhysicalDeviceFeatures2':print('astc_features(a->physicalDevice,&a->pFeatures->features);')
     if c=='vkGetPhysicalDeviceFormatProperties':print('if(astc)astc_properties(a->pFormatProperties);')
     if c=='vkGetPhysicalDeviceFormatProperties2':print('if(astc)astc_properties(&a->pFormatProperties->formatProperties);')
-    if c=='vkDestroyDevice': print('if(a->device==direct.device){direct.device=NULL; direct.query=NULL;}')
+    if c=='vkDestroyDevice': print('forget_importer(a->device);')
     if c=='vkGetPhysicalDeviceMemoryProperties':print('memory_types(a->physicalDevice,a->pMemoryProperties);')
     if c=='vkGetPhysicalDeviceMemoryProperties2':print('memory_types(a->physicalDevice,&a->pMemoryProperties->memoryProperties);')
     if c=='vkGetBufferMemoryRequirements':print('buffer_types(a->pMemoryRequirements,buf_id);')
