@@ -13,7 +13,7 @@ impl Rng {
     fn of(&mut self, a: &[u32]) -> u32 { a[self.below(a.len() as u32) as usize] }
 }
 
-const REGS: [u32; 7] = [8, 0, 19, 9, 1, 2, 31];
+const REGS: [u32; 11] = [8, 0, 19, 9, 1, 2, 10, 20, 21, 11, 31];
 
 /// One instruction. `ptr[r]`: r still points into the buffer (31 = sp).
 fn insn(g: &mut Rng, ptr: &mut [bool; 32]) -> u32 {
@@ -96,7 +96,7 @@ fn overlapping_registers() {
     let mut mem = vec![0u64; 1 << 13];
     for round in 0..20_000 * scale {
         let mut ptr = [false; 32];
-        for r in [8, 0, 19, 9, 1, 2, 7, 31] { ptr[r] = true; }
+        for r in [8, 0, 19, 9, 1, 2, 7, 10, 20, 21, 11, 31] { ptr[r] = true; }
         let len = 4 + g.below(24) as usize;
         let at = code.len();
         for _ in 0..len { let w = insn(&mut g, &mut ptr); code.push(w); }
@@ -106,7 +106,7 @@ fn overlapping_registers() {
         let mut c = Cpu::default();
         for r in 0..31 { c.x[r] = (g.below(u32::MAX) as u64) << 33 ^ g.below(u32::MAX) as u64; }
         let mid = mem.as_ptr() as u64 + (mem.len() * 4) as u64;
-        for r in [8, 0, 19, 9, 1, 2, 7] { c.x[r] = mid + 16 * g.below(64) as u64; }
+        for r in [8, 0, 19, 9, 1, 2, 7, 10, 20, 21, 11] { c.x[r] = mid + 16 * g.below(64) as u64; }
         c.x[5] = g.below(64) as u64;
         c.sp = mid;
         c.nzcv = g.below(16) << 28;

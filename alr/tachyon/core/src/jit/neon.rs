@@ -51,17 +51,7 @@ fn round_mode(op: SimdFpTwoOp) -> Option<u8> {
 }
 
 impl Gen {
-    /// v[r], or its low half with zeros above for 64-bit forms.
-    fn vload(&mut self, x: Xmm, r: u8, q: bool) {
-        if q { self.c.movdqu_rm(x, Self::vmem(r)) } else { self.c.movq_xmm_m(x, Self::vlo(r)) }
-    }
-    fn vstore(&mut self, rd: u8, x: Xmm, q: bool) {
-        if !q {
-            self.c.movq_xmm_xmm(x, x);
-        }
-        self.c.movdqu_mr(Self::vmem(rd), x);
-    }
-    fn const128(&mut self, x: Xmm, tmp: Xmm, lo: u64, hi: u64) {
+    pub(super) fn const128(&mut self, x: Xmm, tmp: Xmm, lo: u64, hi: u64) {
         self.imm64(RAX, lo);
         self.c.movq_xmm_r64(x, R64(RAX));
         if hi == lo {
@@ -127,10 +117,6 @@ impl Gen {
             (0, false) => self.c.pmovzxbw_rr(x, x), (1, false) => self.c.pmovzxwd_rr(x, x), (_, false) => self.c.pmovzxdq_rr(x, x),
         }
     }
-    /// The 64-bit half a widening instruction reads: low, or high for the "2" forms.
-    fn vhalf(&mut self, x: Xmm, r: u8, upper: bool) {
-        self.c.movq_xmm_m(x, if upper { Self::vhi(r) } else { Self::vlo(r) });
-    }
     /// Truncate x's lanes (twice the size of `lane`) into its low 64 bits.
     fn narrow(&mut self, lane: u8, x: Xmm) {
         match lane {
@@ -141,17 +127,13 @@ impl Gen {
     }
     /// Store a narrowing result: low half (clearing the high one), or the high half for "2" forms.
     fn store_narrowed(&mut self, rd: u8, x: Xmm, upper: bool) {
-        if upper { self.c.movq_m_xmm(Self::vhi(rd), x) } else { self.vstore(rd, x, false) }
-    }
-    fn store_scalar_rax(&mut self, rd: u8) {
-        self.c.mov_mr(Self::vlo(rd), R64(RAX));
-        self.c.mov_mi(Self::vhi(rd), tachyon_x86emit::Width::Q, 0);
+        if upper { self.store_upper(rd, x) } else { self.vstore(rd, x, false) }
     }
     /// Every lane of x = element `index` of v[r].
-    fn splat(&mut self, x: Xmm, r: u8, elem: ElemSize, index: u8) {
+    pub(super) fn splat(&mut self, x: Xmm, r: u8, elem: ElemSize, index: u8) {
         match elem {
             ElemSize::H => {
-                self.c.movdqu_rm(x, Self::vmem(r));
+                self.vload(x, r, true);
                 let k = (index & 3) * 0x55;
                 if index < 4 {
                     self.c.pshuflw_rr_imm(x, x, k);
@@ -161,8 +143,8 @@ impl Gen {
                     self.c.punpckhqdq_rr(x, x);
                 }
             }
-            ElemSize::D => self.c.pshufd_rm_imm(x, Self::vmem(r), if index == 0 { 0x44 } else { 0xEE }),
-            _ => self.c.pshufd_rm_imm(x, Self::vmem(r), index * 0x55),
+            ElemSize::D => { self.vload(x, r, true); self.c.pshufd_rr_imm(x, x, if index == 0 { 0x44 } else { 0xEE }) }
+            _ => { self.vload(x, r, true); self.c.pshufd_rr_imm(x, x, index * 0x55) }
         }
     }
     /// Leave the fast path when a lane of x is NaN, or +-MIN_NORMAL when `tiny` (see fp_check_result).
@@ -354,7 +336,7 @@ impl Gen {
                 self.guard_fpcr(pc);
                 let (skip, done) = (self.c.new_label(), self.c.new_label());
                 self.cond_bool(cond);
-                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.test_rr(R32(COND), R32(COND));
                 self.c.jcc_label(X::E, skip);
                 self.fp_load(X0, ftype, rn);
                 self.fp_load(X1, ftype, rm);
@@ -393,7 +375,7 @@ impl Gen {
                     // An index into this register becomes 0x70..0x7f; pshufb gives 0 from 0x80 on.
                     self.c.movdqu_rr(X2, X1);
                     self.c.paddusb_rr(X2, X3);
-                    self.c.movdqu_rm(Xmm(5), Self::vmem((rn + i) & 31));
+                    self.vload(Xmm(5), (rn + i) & 31, true);
                     self.c.pshufb_rr(Xmm(5), X2);
                     self.c.por_rr(X0, Xmm(5));
                     self.c.psubb_rr(X1, X4);
@@ -404,7 +386,7 @@ impl Gen {
                     self.byte_mask(X2, 16 * (len as u32 + 1) - 1);
                     self.c.pminub_rr(X2, X1);
                     self.c.pcmpeqb_rr(X2, X1);
-                    self.c.movdqu_rm(X3, Self::vmem(rd));
+                    self.vload(X3, rd, true);
                     self.c.pandn_rr(X2, X3);
                     self.c.por_rr(X0, X2);
                 }
@@ -412,11 +394,11 @@ impl Gen {
                 Some(false)
             }
             Insn::Aes { op, rn, rd } if std::arch::is_x86_feature_detected!("aes") => {
-                self.c.movdqu_rm(X0, Self::vmem(rn));
+                self.vload(X0, rn, true);
                 self.c.pxor_rr(X1, X1);
                 match op {
                     AesOp::Aese | AesOp::Aesd => {
-                        self.c.movdqu_rm(X2, Self::vmem(rd));
+                        self.vload(X2, rd, true);
                         self.c.pxor_rr(X0, X2);
                         if op == AesOp::Aese { self.c.aesenclast_rr(X0, X1) } else { self.c.aesdeclast_rr(X0, X1) }
                     }
@@ -436,7 +418,7 @@ impl Gen {
                 if !right && op != Shl {
                     return None;
                 }
-                self.c.mov_rm(R64(RAX), Self::vlo(rn));
+                self.v_to_gpr(RAX, rn, true);
                 match op {
                     Shl => self.c.shl_ri(R64(RAX), shift),
                     Sshr | Ssra => self.c.sar_ri(R64(RAX), shift.min(63)),
@@ -444,7 +426,8 @@ impl Gen {
                     _ => self.c.shr_ri(R64(RAX), shift),
                 }
                 if matches!(op, Usra | Ssra) {
-                    self.c.add_rm(R64(RAX), Self::vlo(rd));
+                    self.v_to_gpr(RCX, rd, true);
+                    self.c.add_rr(R64(RAX), R64(RCX));
                 }
                 self.store_scalar_rax(rd);
                 Some(false)
@@ -452,10 +435,9 @@ impl Gen {
             Insn::SimdFpTwoReg { scalar: true, ftype: ftype @ (FpType::S | FpType::D), op: op @ (SimdFpTwoOp::Scvtf | SimdFpTwoOp::Ucvtf), rn, rd, .. } => {
                 let (d, unsigned) = (ftype == FpType::D, op == SimdFpTwoOp::Ucvtf);
                 self.fp_with_slow(pc, |g, slow| {
-                    match (d, unsigned) {
-                        (true, _) => g.c.mov_rm(R64(RCX), Self::vlo(rn)),
-                        (false, true) => g.c.mov_rm(R32(RCX), Self::vlo(rn)),
-                        (false, false) => g.c.movsxd_r64_m32(R64(RCX), Self::vlo(rn)),
+                    g.v_to_gpr(RCX, rn, d);
+                    if !d && !unsigned {
+                        g.c.movsxd_r64_r32(R64(RCX), R32(RCX));
                     }
                     if d && unsigned {
                         g.c.test_rr(R64(RCX), R64(RCX));
@@ -484,8 +466,7 @@ impl Gen {
                 let d = elem == ElemSize::D;
                 let ftype = if d { FpType::D } else { FpType::S };
                 self.fp_with_slow(pc, |g, slow| {
-                    let lane = Self::vlane(rm, index, elem);
-                    if d { g.c.movsd_rm(X2, lane) } else { g.c.movss_rm(X2, lane) }
+                    g.splat(X2, rm, elem, index);
                     if op == SimdByElementOp::Fmul {
                         g.fp_load(X0, ftype, rn);
                         if d { g.c.mulsd_rr(X0, X2) } else { g.c.mulss_rr(X0, X2) }
@@ -506,9 +487,9 @@ impl Gen {
             }
             Insn::AtomicMem { size: size @ (MemSize::W | MemSize::X), op: op @ (AtomicOp::Ldset | AtomicOp::Ldclr | AtomicOp::Ldeor), rs, rn, rt, .. } => {
                 let sf = size == MemSize::X;
-                self.ld(R8_, rs);
+                self.ld(RDI, rs);
                 if op == AtomicOp::Ldclr {
-                    self.c.not_r(R64(R8_));
+                    self.c.not_r(R64(RDI));
                 }
                 self.ld_sp(RCX, rn);
                 let m = Mem::base(R64(RCX));
@@ -517,9 +498,9 @@ impl Gen {
                 self.c.bind_label(again);
                 self.c.mov_rr(R64(RDX), R64(RAX));
                 match op {
-                    AtomicOp::Ldset => self.c.or_rr(R64(RDX), R64(R8_)),
-                    AtomicOp::Ldclr => self.c.and_rr(R64(RDX), R64(R8_)),
-                    _ => self.c.xor_rr(R64(RDX), R64(R8_)),
+                    AtomicOp::Ldset => self.c.or_rr(R64(RDX), R64(RDI)),
+                    AtomicOp::Ldclr => self.c.and_rr(R64(RDX), R64(RDI)),
+                    _ => self.c.xor_rr(R64(RDX), R64(RDI)),
                 }
                 if sf { self.c.lock_cmpxchg_mr(m, R64(RDX)) } else { self.c.lock_cmpxchg_mr(m, R32(RDX)) }
                 self.c.jcc_label(X::NE, again);
@@ -575,14 +556,14 @@ impl Gen {
                         continue;
                     }
                     if !replicate {
-                        self.c.movdqu_rm(X0, Self::vmem(reg));
+                        self.vload(X0, reg, true);
                         match elem {
                             ElemSize::B => self.c.pinsrb_xmm_m_imm(X0, m, index),
                             ElemSize::H => self.c.pinsrw_m_imm(X0, m, index),
                             ElemSize::S => self.c.pinsrd_xmm_m_imm(X0, m, index),
                             ElemSize::D => self.c.pinsrq_xmm_m_imm(X0, m, index),
                         }
-                        self.c.movdqu_mr(Self::vmem(reg), X0);
+                        self.vstore(reg, X0, true);
                         continue;
                     }
                     match elem {
@@ -616,8 +597,14 @@ impl Gen {
             }
             Insn::FpBinary { ftype: ftype @ (FpType::S | FpType::D), op: op @ (FpBinaryOp::Fmax | FpBinaryOp::Fmin | FpBinaryOp::Fmaxnm | FpBinaryOp::Fminnm), rm, rn, rd } => {
                 self.fp_with_slow(pc, |g, slow| {
-                    g.fp_load(X0, ftype, rn);
-                    g.fp_load(X1, ftype, rm);
+                    // Compares whole registers: what is above the scalars must not matter.
+                    for (x, r) in [(X0, rn), (X1, rm)] {
+                        g.vload(x, r, false);
+                        if ftype == FpType::S {
+                            g.c.psllq_ri(x, 32);
+                            g.c.psrlq_ri(x, 32);
+                        }
+                    }
                     g.min_max(ftype == FpType::D, matches!(op, FpBinaryOp::Fmax | FpBinaryOp::Fmaxnm), slow);
                     g.fp_store0(ftype, rd);
                 });
@@ -710,7 +697,7 @@ impl Gen {
         match op {
             Bit | Bif => {
                 // rd ^= (rd ^ rn) & (rm or ~rm)
-                self.c.movdqu_rm(X2, Self::vmem(rd));
+                self.vload(X2, rd, true);
                 self.c.pxor_rr(X0, X2);
                 if op == Bit {
                     self.c.pand_rr(X0, X1);
@@ -728,7 +715,7 @@ impl Gen {
             }
             Mla | Mls => {
                 if lane == 1 { self.c.pmullw_rr(X1, X0) } else { self.c.pmulld_rr(X1, X0) }
-                self.c.movdqu_rm(X0, Self::vmem(rd));
+                self.vload(X0, rd, true);
                 if op == Mla { self.add(lane, X0, X1) } else { self.sub(lane, X0, X1) }
             }
             Sqdmulh | Sqrdmulh => self.doubling_high(op == Sqrdmulh),
@@ -785,7 +772,7 @@ impl Gen {
                 self.min(lane, signed, X2, X1);
                 self.sub(lane, X0, X2);
                 if matches!(op, Saba | Uaba) {
-                    self.c.movdqu_rm(X1, Self::vmem(rd));
+                    self.vload(X1, rd, true);
                     self.add(lane, X0, X1);
                 }
             }
@@ -928,7 +915,7 @@ impl Gen {
                     _ => self.shift_right(lane, signed, X0, X1, sh),
                 }
                 if matches!(op, Ssra | Usra) {
-                    self.c.movdqu_rm(X1, Self::vmem(rd));
+                    self.vload(X1, rd, true);
                     self.add(lane, X0, X1);
                 }
                 self.vstore(rd, X0, q);
@@ -948,7 +935,7 @@ impl Gen {
                 self.c.pand_rr(X2, X1);
                 self.add(lane, X0, X2);
                 if matches!(op, Srsra | Ursra) {
-                    self.c.movdqu_rm(X1, Self::vmem(rd));
+                    self.vload(X1, rd, true);
                     self.add(lane, X0, X1);
                 }
                 self.vstore(rd, X0, q);
@@ -1045,7 +1032,7 @@ impl Gen {
     }
 
     /// x = the sign bit of every float lane, or everything but it.
-    fn sign_bits(&mut self, d: bool, x: Xmm, others: bool) {
+    pub(super) fn sign_bits(&mut self, d: bool, x: Xmm, others: bool) {
         self.ones(x);
         match (d, others) {
             (false, false) => self.c.pslld_ri(x, 31),
@@ -1265,10 +1252,9 @@ impl Gen {
             self.ld(RCX, rt2);
             self.ld(RDI, rt);
             // cmpxchg16b takes the new low half in RBX, which holds the Cpu.
-            self.c.mov_rr(R64(R8_), R64::RBX);
-            self.c.mov_rr(R64::RBX, R64(RDI));
+            self.c.xchg_rr(R64::RBX, R64(RDI));
             self.c.lock_cmpxchg16b(m);
-            self.c.mov_rr(R64::RBX, R64(R8_));
+            self.c.mov_rr(R64::RBX, R64(RDI));
         } else {
             self.ld(RDX, rt);
             self.c.mov_rr(R32(RDX), R32(RDX));
@@ -1414,7 +1400,7 @@ impl Gen {
                 self.shift_right(lane + 1, signed, X2, X1, bits);
                 self.add(lane + 1, X0, X2);
                 if matches!(op, Sadalp | Uadalp) {
-                    self.c.movdqu_rm(X1, Self::vmem(rd));
+                    self.vload(X1, rd, true);
                     self.add(lane + 1, X0, X1);
                 }
             }
@@ -1422,7 +1408,7 @@ impl Gen {
                 self.const128(X1, X1, 0x0101_0101_0101_0101, 0x0101_0101_0101_0101);
                 self.c.pmaddubsw_rr(X0, X1);
                 if op == Uadalp {
-                    self.c.movdqu_rm(X1, Self::vmem(rd));
+                    self.vload(X1, rd, true);
                     self.c.paddw_rr(X0, X1);
                 }
             }
@@ -1543,7 +1529,7 @@ impl Gen {
                 if op == Mul {
                     self.vstore(rd, X1, q);
                 } else {
-                    self.c.movdqu_rm(X0, Self::vmem(rd));
+                    self.vload(X0, rd, true);
                     if op == Mla { self.add(lane, X0, X1) } else { self.sub(lane, X0, X1) }
                     self.vstore(rd, X0, q);
                 }

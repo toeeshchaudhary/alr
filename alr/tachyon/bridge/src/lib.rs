@@ -330,6 +330,11 @@ pub fn load_library_str(
     if path.is_empty() {
         return Err("empty library path".to_string());
     }
+    // ART sends every library of a class loader here once its parent is a translated app's, also those of
+    // other packages, which can be the PC's own (Google services' TLS library). Nothing to translate there.
+    if sys::elf_machine(path) == Some(62) {
+        return sys::open_native(path).map_err(|e| format!("loadLibrary({path}): {e}"));
+    }
     let loader = current_loader();
     let handle = loader
         .load(path, flag, ns)
@@ -411,6 +416,9 @@ pub fn unload_library(handle: *mut c_void) -> Result<(), String> {
     if handle.is_null() {
         return Err("null library handle".to_string());
     }
+    if sys::is_native(handle) {
+        return Ok(());
+    }
     let loader = current_loader();
     loader
         .unload(handle)
@@ -452,6 +460,10 @@ pub fn get_trampoline_for_symbol(
     }
     if name.is_empty() {
         return Err("getTrampoline: empty symbol name".to_string());
+    }
+    if sys::is_native(handle) {
+        let f = sys::native_symbol(handle, name);
+        return if f.is_null() { Err(format!("getTrampoline: symbol '{name}' not found")) } else { Ok(f) };
     }
     let loader = current_loader();
     let entry = loader

@@ -220,7 +220,9 @@ pub fn start_stall_dumper() {
                         break;
                     }
                 }
-                crate::trace("[stall] tick");
+                let (flushes, blocks) = tachyon_core::jit::jit_counters();
+                crate::trace(&format!("[stall] tick: {blocks} blocks translated in {} ms, {flushes} cache flushes",
+                    tachyon_core::jit::translate_ns() / 1_000_000));
                 let Some(live) = tachyon_core::machine::try_live_cpus() else {
                     crate::trace("[stall] guest call registry is locked");
                     continue;

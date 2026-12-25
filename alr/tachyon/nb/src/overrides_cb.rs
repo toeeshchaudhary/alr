@@ -529,6 +529,7 @@ extern "C" fn deliver_signal(sig: c_int, info: *mut c_void, uc: *const u64) {
             info as u64,
             mask,
             crate::thread_tls(),
+            &*(uc.add(5) as *const [u64; 17]),
         )
     };
     if let Err(fault) = r {

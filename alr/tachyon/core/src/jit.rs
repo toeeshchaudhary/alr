@@ -1,8 +1,8 @@
 //! Block JIT: translates guest basic blocks to x86-64.
 //!
-//! Guest registers live in the [`Cpu`] struct (reachable through `rbx`), except the five that make up
-//! most of all uses, which stay in host registers while translated code runs (see [`PINS`]). Any instruction the JIT does not compile is
-//! executed by the interpreter from inside the block, so coverage can grow without ever
+//! Guest registers live in the [`Cpu`] struct (reachable through `rbx`), except the nine that make up
+//! most of all uses, which stay in host registers while translated code runs (see [`PINS`]), and vector
+//! registers within a block (see [`vregs`]). Any instruction the JIT does not compile is executed by the interpreter from inside the block, so coverage can grow without ever
 //! affecting correctness. Flags stay in the host flags while the next
 //! instruction can use them there, and reach `cpu.nzcv` only when something may read them.
 
@@ -19,13 +19,14 @@ use tachyon_rt::{CacheMap, CodeCache};
 use tachyon_x86emit::{Code, Cond as X, Label, Mem, Xmm, R16, R32, R64, R8};
 
 mod neon;
+mod vregs;
 /// Runs translated code from the given address on, until it leaves for guest code not translated
 /// yet; returns the guest address of that.
 type Enter = unsafe extern "C" fn(*mut Cpu, u64) -> u64;
 
 /// (guest register, host register). Host code sees them in the `Cpu`: whatever leaves translated code
-/// or calls out of it writes them back first. All of these survive a call by the host's convention.
-const PINS: [(u8, u8); 5] = [(8, 12), (0, 13), (19, 14), (9, 15), (SP_KEY, 5)];
+/// or calls out of it writes them back first, and reads them again after.
+const PINS: [(u8, u8); 9] = [(8, 12), (0, 13), (19, 14), (9, 15), (SP_KEY, 5), (10, 8), (1, 9), (20, 10), (21, 11)];
 
 fn pin(key: u8) -> Option<u8> {
     PINS.iter().find(|p| p.0 == key).map(|p| p.1)
@@ -36,10 +37,8 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
-const R8_: u8 = 8;
-const R9_: u8 = 9;
-const R10_: u8 = 10;
-const R11_: u8 = 11;
+/// Where `cond_bool` leaves its result.
+const COND: u8 = RDI;
 /// RBX points this far into the `Cpu`, the middle of what a one-byte displacement reaches.
 const BIAS: i32 = 128;
 const _: () = assert!(offset_of!(Cpu, x) == 0 && offset_of!(Cpu, sp) == 248);
@@ -101,6 +100,8 @@ const NO_RETURNS: Returns = Returns([[1, 0]; 16]); // no aligned address matches
 thread_local! {
     /// The CPU most recently entered on this thread (crash diagnostics only).
     static LAST_CPU: std::cell::Cell<*const Cpu> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// Where the blocks this thread runs are. Empty while it has none.
+    static BLOCKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// Fault raised by an interpreter fallback inside a block.
     static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
 }
@@ -131,6 +132,7 @@ pub fn fallback_report(top: usize) -> Vec<(u64, u32)> {
 
 static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TRANSLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRANSLATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (JIT cache flushes, blocks translated) since process start, across all JITs.
 pub fn jit_counters() -> (u64, u64) {
@@ -138,6 +140,11 @@ pub fn jit_counters() -> (u64, u64) {
         FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
         TRANSLATIONS.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Time spent translating, in ns, across all threads.
+pub fn translate_ns() -> u64 {
+    TRANSLATE_NS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static CODE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -185,7 +192,23 @@ pub fn invalidate_code_range(addr: u64, len: u64) -> bool {
 
 pub(crate) fn prepare_thread() {
     LAST_CPU.with(|_| ());
+    BLOCKS.with(|_| ());
     FAULT.with(|_| ());
+}
+
+/// The guest's general registers, `cpu` being what this thread runs, when a signal arrives with the host's
+/// registers as in `gregs` (in the order of `ucontext_t`). A garbage collector that stops threads with a
+/// signal looks for references in them.
+pub(crate) fn registers_at(cpu: &Cpu, gregs: &[u64; 17]) -> [u64; 31] {
+    let mut x = cpu.x;
+    let (from, to) = BLOCKS.with(|b| b.get());
+    // R8-R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP
+    if gregs[16] >= from && gregs[16] < to && gregs[11] == cpu as *const Cpu as u64 + BIAS as u64 {
+        for (key, h) in PINS {
+            if key != SP_KEY { x[key as usize] = gregs[h as usize - 8]; }
+        }
+    }
+    x
 }
 
 /// Whether translated code must return to the dispatcher (non-zero) after host code ran.
@@ -291,6 +314,8 @@ pub struct Jit {
     /// Interprets the instruction at the guest address in RAX (see `Gen::fallback`).
     step_stub: u64,
     enter: Enter,
+    /// Where blocks begin in the code cache, after the stubs; there, the `Cpu` is up to date.
+    first_block: u64,
     /// Guest address just past the most recently translated block.
     last_end: u64,
 }
@@ -319,6 +344,7 @@ struct Gen {
     pending: Option<HostFlags>,
     /// Where translation stops; everything is live there.
     stop: Option<u64>,
+    v: vregs::Vregs,
 }
 
 const SP_KEY: u8 = 32;
@@ -337,9 +363,10 @@ struct Exit {
 
 enum Cold {
     /// The fast path of the FP instruction at `pc` gave up: interpret it and go on at `done`.
-    Slow { slow: Label, done: Label, pc: u64 },
+    /// `before` and `after` are the vector registers in host registers there.
+    Slow { slow: Label, done: Label, pc: u64, before: vregs::Vregs, after: vregs::Vregs },
     /// FPCR is not 0: interpret the instruction at `pc` and leave the block, which assumes 0.
-    Fpcr { slow: Label, pc: u64 },
+    Fpcr { slow: Label, pc: u64, before: vregs::Vregs },
 }
 
 /// The displacement of a jump that waits for its target's address (writable, executable).
@@ -571,21 +598,21 @@ impl Gen {
         }
     }
 
-    /// Put the pending host flags into `cpu.nzcv`. Leaves the host flags unusable. Clobbers R8-R11.
+    /// Put the pending host flags into `cpu.nzcv`. Leaves the host flags unusable. Clobbers RAX, RCX, RDX, RDI.
     fn store_flags(&mut self, kind: HostFlags) {
         if kind == HostFlags::Fcmp {
             // x86 ZF/PF/CF -> ARM NZCV: eq 0110, lt 1000, gt 0010, unordered 0011.
-            self.c.mov_ri(R32(R8_), 0x6000_0000);
-            self.c.mov_ri(R32(R9_), 0x2000_0000);
-            self.c.cmov_rr(X::A, R32(R8_), R32(R9_));
-            self.c.mov_ri(R32(R9_), 0x8000_0000u32 as i32 as i64);
-            self.c.cmov_rr(X::B, R32(R8_), R32(R9_));
-            self.c.mov_ri(R32(R9_), 0x3000_0000);
-            self.c.cmov_rr(X::P, R32(R8_), R32(R9_));
-            self.c.mov_mr(cpu_mem(off_nzcv()), R32(R8_));
+            self.c.mov_ri(R32(RAX), 0x6000_0000);
+            self.c.mov_ri(R32(RCX), 0x2000_0000);
+            self.c.cmov_rr(X::A, R32(RAX), R32(RCX));
+            self.c.mov_ri(R32(RCX), 0x8000_0000u32 as i32 as i64);
+            self.c.cmov_rr(X::B, R32(RAX), R32(RCX));
+            self.c.mov_ri(R32(RCX), 0x3000_0000);
+            self.c.cmov_rr(X::P, R32(RAX), R32(RCX));
+            self.c.mov_mr(cpu_mem(off_nzcv()), R32(RAX));
             return;
         }
-        let (n, z, c, v) = (R8_, R9_, R10_, R11_);
+        let (n, z, c, v) = (RAX, RCX, RDX, RDI);
         self.c.setcc(X::S, R8(n));
         self.c.setcc(X::E, R8(z));
         self.c.setcc(if kind == HostFlags::Sub { X::AE } else { X::B }, R8(c));
@@ -608,15 +635,15 @@ impl Gen {
         }
     }
 
-    /// Evaluate an ARM condition into R10 (0 or 1). Clobbers R10, R11.
+    /// Evaluate an ARM condition into `COND` (0 or 1). Clobbers RSI.
     fn cond_bool(&mut self, cond: Cond) {
-        let (r10, r11) = (R32(R10_), R32(R11_));
-        self.c.mov_rm(r10, cpu_mem(off_nzcv()));
+        let (out, tmp) = (R32(COND), R32(RSI));
+        self.c.mov_rm(out, cpu_mem(off_nzcv()));
         let bit = |g: &mut Gen, n: u8, invert: bool| {
-            g.c.shr_ri(r10, n);
-            g.c.and_ri(r10, 1);
+            g.c.shr_ri(out, n);
+            g.c.and_ri(out, 1);
             if invert {
-                g.c.xor_ri(r10, 1);
+                g.c.xor_ri(out, 1);
             }
         };
         match cond {
@@ -630,43 +657,43 @@ impl Gen {
             Cond::Vc => bit(self, 28, true),
             Cond::Hi | Cond::Ls => {
                 // C && !Z
-                self.c.mov_rr(r11, r10);
-                self.c.shr_ri(r10, 29);
-                self.c.shr_ri(r11, 30);
-                self.c.not_r(r11);
-                self.c.and_rr(r10, r11);
-                self.c.and_ri(r10, 1);
+                self.c.mov_rr(tmp, out);
+                self.c.shr_ri(out, 29);
+                self.c.shr_ri(tmp, 30);
+                self.c.not_r(tmp);
+                self.c.and_rr(out, tmp);
+                self.c.and_ri(out, 1);
                 if cond == Cond::Ls {
-                    self.c.xor_ri(r10, 1);
+                    self.c.xor_ri(out, 1);
                 }
             }
             Cond::Ge | Cond::Lt => {
                 // N != V  (Lt)
-                self.c.mov_rr(r11, r10);
-                self.c.shr_ri(r10, 31);
-                self.c.shr_ri(r11, 28);
-                self.c.xor_rr(r10, r11);
-                self.c.and_ri(r10, 1);
+                self.c.mov_rr(tmp, out);
+                self.c.shr_ri(out, 31);
+                self.c.shr_ri(tmp, 28);
+                self.c.xor_rr(out, tmp);
+                self.c.and_ri(out, 1);
                 if cond == Cond::Ge {
-                    self.c.xor_ri(r10, 1);
+                    self.c.xor_ri(out, 1);
                 }
             }
             Cond::Gt | Cond::Le => {
                 // !Z && N == V  (Gt)
-                self.c.mov_rr(r11, r10);
-                self.c.shr_ri(r10, 31);
-                self.c.shr_ri(r11, 28);
-                self.c.xor_rr(r10, r11); // bit0 = N^V
-                self.c.mov_rm(r11, cpu_mem(off_nzcv()));
-                self.c.shr_ri(r11, 30); // bit0 = Z
-                self.c.or_rr(r10, r11); // bit0 = Z | (N^V)
-                self.c.and_ri(r10, 1);
+                self.c.mov_rr(tmp, out);
+                self.c.shr_ri(out, 31);
+                self.c.shr_ri(tmp, 28);
+                self.c.xor_rr(out, tmp); // bit0 = N^V
+                self.c.mov_rm(tmp, cpu_mem(off_nzcv()));
+                self.c.shr_ri(tmp, 30); // bit0 = Z
+                self.c.or_rr(out, tmp); // bit0 = Z | (N^V)
+                self.c.and_ri(out, 1);
                 if cond == Cond::Gt {
-                    self.c.xor_ri(r10, 1);
+                    self.c.xor_ri(out, 1);
                 }
             }
             Cond::Al | Cond::Nv => {
-                self.c.mov_ri(r10, 1);
+                self.c.mov_ri(out, 1);
             }
         }
     }
@@ -781,13 +808,16 @@ impl Gen {
     fn emit_cold(&mut self) {
         for cold in std::mem::take(&mut self.cold) {
             match cold {
-                Cold::Slow { slow, done, pc } => {
+                Cold::Slow { slow, done, pc, before, after } => {
                     self.c.bind_label(slow);
+                    self.v_write(&before);
                     self.fallback(pc);
+                    self.v_read(&after);
                     self.c.jmp_label(done);
                 }
-                Cold::Fpcr { slow, pc } => {
+                Cold::Fpcr { slow, pc, before } => {
                     self.c.bind_label(slow);
+                    self.v_write(&before);
                     self.fallback(pc);
                     self.imm64(RAX, pc + 4);
                     if self.stop.is_some() { self.epilogue_with_rax() } else { self.indirect_exit() }
@@ -1009,7 +1039,7 @@ impl Gen {
                     SelectOp::Csneg => w1!(self, sf, neg_r, RCX),
                 }
                 self.cond_bool(cond);
-                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.test_rr(R32(COND), R32(COND));
                 if sf { self.c.cmov_rr(X::E, R64(RDX), R64(RCX)) } else { self.c.cmov_rr(X::E, R32(RDX), R32(RCX)) }
                 self.st(RDX, rd);
                 Some(false)
@@ -1210,13 +1240,8 @@ impl Gen {
                 let d = ftype == FpType::D;
                 self.fp_with_slow(pc, |g, slow| {
                     let (x0, x1, x2) = (Xmm(0), Xmm(1), Xmm(2));
-                    if q {
-                        g.c.movdqu_rm(x0, Self::vmem(rn));
-                        g.c.movdqu_rm(x1, Self::vmem(rm));
-                    } else {
-                        g.c.movq_xmm_m(x0, Self::vlo(rn));
-                        g.c.movq_xmm_m(x1, Self::vlo(rm));
-                    }
+                    g.vload(x0, rn, q);
+                    g.vload(x1, rm, q);
                     match (op, d) {
                         (SimdThreeFpOp::Fadd, false) => g.c.addps_rr(x0, x1),
                         (SimdThreeFpOp::Fadd, true) => g.c.addpd_rr(x0, x1),
@@ -1233,34 +1258,29 @@ impl Gen {
                     if d { g.c.movmskpd_r32(R32(RAX), x2) } else { g.c.movmskps_r32(R32(RAX), x2) }
                     g.c.test_rr(R32(RAX), R32(RAX));
                     g.c.jcc_label(X::NE, slow);
-                    g.c.movdqu_mr(Self::vmem(rd), x0);
+                    g.vstore(rd, x0, true);
                 });
                 Some(false)
             }
             Insn::FpSelect { ftype, cond, rm, rn, rd } if matches!(ftype, FpType::S | FpType::D) && self.pending.is_some() => {
                 let x = self.pending?.cond(cond)?;
                 for (dst, r) in [(RDX, rn), (RCX, rm)] {
-                    if ftype == FpType::D { self.c.mov_rm(R64(dst), Self::vlo(r)) } else { self.c.mov_rm(R32(dst), Self::vlo(r)) }
+                    self.v_to_gpr(dst, r, ftype == FpType::D);
                 }
                 self.c.cmov_rr(x.invert(), R64(RDX), R64(RCX));
-                self.c.mov_mr(Self::vlo(rd), R64(RDX));
-                self.c.mov_mi(Self::vhi(rd), tachyon_x86emit::Width::Q, 0);
+                self.c.mov_rr(R64(RAX), R64(RDX));
+                self.store_scalar_rax(rd);
                 Some(false)
             }
             Insn::FpSelect { ftype, cond, rm, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
                 // FCSEL: pure data movement, no FP exceptions. Result is the scalar, upper bits zeroed.
-                if ftype == FpType::D {
-                    self.c.mov_rm(R64(RDX), Self::vlo(rn));
-                    self.c.mov_rm(R64(RCX), Self::vlo(rm));
-                } else {
-                    self.c.mov_rm(R32(RDX), Self::vlo(rn));
-                    self.c.mov_rm(R32(RCX), Self::vlo(rm));
-                }
+                self.v_to_gpr(RDX, rn, ftype == FpType::D);
+                self.v_to_gpr(RCX, rm, ftype == FpType::D);
                 self.cond_bool(cond);
-                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.test_rr(R32(COND), R32(COND));
                 self.c.cmov_rr(X::E, R64(RDX), R64(RCX));
-                self.c.mov_mr(Self::vlo(rd), R64(RDX));
-                self.c.mov_mi(Self::vhi(rd), tachyon_x86emit::Width::Q, 0);
+                self.c.mov_rr(R64(RAX), R64(RDX));
+                self.store_scalar_rax(rd);
                 Some(false)
             }
             Insn::SimdScalarPair { ftype, op: SimdScalarPairOp::Faddp, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
@@ -1269,10 +1289,11 @@ impl Gen {
                     g.fp_load(Xmm(0), ftype, rn); // element 0
                     // Element 1 into lane 0 of xmm1.
                     if d {
-                        g.c.movsd_rm(Xmm(1), Self::vhi(rn));
+                        g.vhalf(Xmm(1), rn, true);
                         g.c.addsd_rr(Xmm(0), Xmm(1));
                     } else {
-                        g.c.movss_rm(Xmm(1), cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32 + 4));
+                        g.vload(Xmm(1), rn, false);
+                        g.c.pshufd_rr_imm(Xmm(1), Xmm(1), 0x55);
                         g.c.addss_rr(Xmm(0), Xmm(1));
                     }
                     g.fp_check_result(ftype, slow, false);
@@ -1286,25 +1307,18 @@ impl Gen {
                 let d = elem == ElemSize::D;
                 self.fp_with_slow(pc, |g, slow| {
                     let (x0, x1, x2) = (Xmm(0), Xmm(1), Xmm(2));
-                    if q {
-                        g.c.movdqu_rm(x0, Self::vmem(rn));
-                    } else {
-                        g.c.movq_xmm_m(x0, Self::vlo(rn));
-                    }
-                    // Broadcast the selected lane of Vm.
-                    let imm = if d { if index == 0 { 0x44 } else { 0xEE } } else { index * 0x55 };
-                    g.c.pshufd_rm_imm(x1, Self::vmem(rm), imm);
-                    if d { g.c.mulpd_rr(x0, x1) } else { g.c.mulps_rr(x0, x1) }
+                    g.vload(x0, rn, q);
+                    g.splat(x1, rm, elem, index);
                     if !q {
-                        // The broadcast made the dead upper lanes non-zero (0 * -x = -0): clear them.
-                        g.c.movq_xmm_xmm(x0, x0);
+                        g.c.movq_xmm_xmm(x1, x1); // nothing to multiply the unused lanes by: 0 * infinity is invalid
                     }
+                    if d { g.c.mulpd_rr(x0, x1) } else { g.c.mulps_rr(x0, x1) }
                     g.c.movdqu_rr(x2, x0);
                     if d { g.c.cmppd_rr_imm(x2, x0, 3) } else { g.c.cmpps_rr_imm(x2, x0, 3) }
                     if d { g.c.movmskpd_r32(R32(RAX), x2) } else { g.c.movmskps_r32(R32(RAX), x2) }
                     g.c.test_rr(R32(RAX), R32(RAX));
                     g.c.jcc_label(X::NE, slow);
-                    g.c.movdqu_mr(Self::vmem(rd), x0);
+                    g.vstore(rd, x0, true);
                 });
                 Some(false)
             }
@@ -1468,7 +1482,7 @@ impl Gen {
                     self.c.jcc_label(x.invert(), skip);
                 } else {
                     self.cond_bool(cond);
-                    self.c.test_rr(R32(R10_), R32(R10_));
+                    self.c.test_rr(R32(COND), R32(COND));
                     self.c.jcc_label(X::E, skip);
                 }
                 self.ld(RAX, rn);
@@ -1513,32 +1527,22 @@ impl Gen {
             Insn::FpMovGpr { ftype, to_gpr, rn, rd } if matches!(ftype, FpType::S | FpType::D) => {
                 let d = ftype == FpType::D;
                 if to_gpr {
-                    let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32);
-                    if d {
-                        self.c.mov_rm(R64(RAX), lo);
-                    } else {
-                        self.c.mov_rm(R32(RAX), lo); // zero-extends
-                    }
-                    self.st(RAX, rd);
+                    let to = self.dst(RAX, rd);
+                    self.v_to_gpr(to, rn, d);
+                    self.st(to, rd);
                 } else {
-                    let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                    let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
                     self.ld(RAX, rn);
                     if !d {
                         self.c.mov_rr(R32(RAX), R32(RAX));
                     }
-                    self.c.mov_mr(lo, R64(RAX));
-                    self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                    self.store_scalar_rax(rd);
                 }
                 Some(false)
             }
             Insn::FpMovImm { ftype, imm8, rd } if matches!(ftype, FpType::S | FpType::D) => {
                 let v = crate::fpu::expand_imm(ftype, imm8);
-                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
                 self.imm64(RAX, v);
-                self.c.mov_mr(lo, R64(RAX));
-                self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                self.store_scalar_rax(rd);
                 Some(false)
             }
             Insn::SimdPermute { q: true, size, op, rm, rn, rd }
@@ -1550,8 +1554,8 @@ impl Gen {
             {
                 let hi = matches!(op, SimdPermuteOp::Zip2 | SimdPermuteOp::Uzp2 | SimdPermuteOp::Trn2);
                 let (x0, x1) = (Xmm(0), Xmm(1));
-                self.c.movdqu_rm(x0, Self::vmem(rn));
-                self.c.movdqu_rm(x1, Self::vmem(rm));
+                self.vload(x0, rn, true);
+                self.vload(x1, rm, true);
                 match (size, hi) {
                     (0, false) => self.c.punpcklbw_rr(x0, x1),
                     (0, true) => self.c.punpckhbw_rr(x0, x1),
@@ -1562,7 +1566,7 @@ impl Gen {
                     (_, false) => self.c.punpcklqdq_rr(x0, x1),
                     (_, true) => self.c.punpckhqdq_rr(x0, x1),
                 }
-                self.c.movdqu_mr(Self::vmem(rd), x0);
+                self.vstore(rd, x0, true);
                 Some(false)
             }
             Insn::SimdPermute { q: true, size: 2, op, rm, rn, rd }
@@ -1571,25 +1575,21 @@ impl Gen {
                 // 32-bit lanes: uzp1 = [n0 n2 m0 m2], uzp2 = [n1 n3 m1 m3]; trn1/trn2 are those with the
                 // middle two lanes swapped ([n0 m0 n2 m2] / [n1 m1 n3 m3]).
                 let (x0, x1) = (Xmm(0), Xmm(1));
-                self.c.movdqu_rm(x0, Self::vmem(rn));
-                self.c.movdqu_rm(x1, Self::vmem(rm));
+                self.vload(x0, rn, true);
+                self.vload(x1, rm, true);
                 let odd = matches!(op, SimdPermuteOp::Uzp2 | SimdPermuteOp::Trn2);
                 self.c.shufps_rr_imm(x0, x1, if odd { 0b11_01_11_01 } else { 0b10_00_10_00 });
                 if matches!(op, SimdPermuteOp::Trn1 | SimdPermuteOp::Trn2) {
                     self.c.pshufd_rr_imm(x0, x0, 0b11_01_10_00);
                 }
-                self.c.movdqu_mr(Self::vmem(rd), x0);
+                self.vstore(rd, x0, true);
                 Some(false)
             }
             Insn::SimdScalarAddp { rn, rd } => {
-                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32);
-                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rn as i32 + 8);
-                let dlo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                let dhi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
-                self.c.mov_rm(R64(RAX), lo);
-                self.c.add_rm(R64(RAX), hi);
-                self.c.mov_mr(dlo, R64(RAX));
-                self.c.mov_mi(dhi, tachyon_x86emit::Width::Q, 0);
+                self.vload(Xmm(0), rn, true);
+                self.c.pshufd_rr_imm(Xmm(1), Xmm(0), 0xEE);
+                self.c.paddq_rr(Xmm(0), Xmm(1));
+                self.vstore(rd, Xmm(0), false);
                 Some(false)
             }
             Insn::SimdModifiedImm { q, op, cmode, o2, imm8, rd } => {
@@ -1605,7 +1605,7 @@ impl Gen {
                 let (a, b) = (run(0), run(u128::MAX));
                 if a != b {
                     // ORR and BIC change some bits and keep the others.
-                    self.c.movdqu_rm(Xmm(0), Self::vmem(rd));
+                    self.vload(Xmm(0), rd, true);
                     for (k, and) in [(b, true), (a, false)] {
                         self.imm64(RAX, k as u64);
                         self.c.movq_xmm_r64(Xmm(1), R64(RAX));
@@ -1614,23 +1614,16 @@ impl Gen {
                         self.c.punpcklqdq_rr(Xmm(1), Xmm(2));
                         if and { self.c.pand_rr(Xmm(0), Xmm(1)) } else { self.c.por_rr(Xmm(0), Xmm(1)) }
                     }
-                    self.c.movdqu_mr(Self::vmem(rd), Xmm(0));
+                    self.vstore(rd, Xmm(0), true);
                     return Some(false);
                 }
-                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
-                self.imm64(RAX, a as u64);
-                self.c.mov_mr(lo, R64(RAX));
-                self.imm64(RAX, (a >> 64) as u64);
-                self.c.mov_mr(hi, R64(RAX));
+                self.const128(Xmm(0), Xmm(1), a as u64, (a >> 64) as u64);
+                self.vstore(rd, Xmm(0), true);
                 Some(false)
             }
             Insn::SimdScalarDup { elem, index, rn, rd } => {
                 self.vlane_load(rn, index, elem);
-                let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
-                self.c.mov_mr(lo, R64(RAX));
-                self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                self.store_scalar_rax(rd);
                 Some(false)
             }
             Insn::SimdCopy { q, op, elem, index, src_index, rn, rd } => {
@@ -1641,14 +1634,16 @@ impl Gen {
                         self.st(RAX, rd);
                     }
                     C::Smov => {
-                        let m = Self::vlane(rn, index, elem);
+                        if elem == ElemSize::D || (elem, q) == (ElemSize::S, false) {
+                            return None;
+                        }
+                        self.vlane_load(rn, index, elem);
                         match (elem, q) {
-                            (ElemSize::B, false) => self.c.movsx_r32_m8(R32(RAX), m),
-                            (ElemSize::H, false) => self.c.movsx_r32_m16(R32(RAX), m),
-                            (ElemSize::B, true) => self.c.movsx_r64_m8(R64(RAX), m),
-                            (ElemSize::H, true) => self.c.movsx_r64_m16(R64(RAX), m),
-                            (ElemSize::S, true) => self.c.movsxd_r64_m32(R64(RAX), m),
-                            _ => return None,
+                            (ElemSize::B, false) => self.c.movsx_r32_r8(R32(RAX), R8(RAX)),
+                            (ElemSize::H, false) => self.c.movsx_r32_r16(R32(RAX), R16(RAX)),
+                            (ElemSize::B, true) => self.c.movsx_r64_r8(R64(RAX), R8(RAX)),
+                            (ElemSize::H, true) => self.c.movsx_r64_r16(R64(RAX), R16(RAX)),
+                            _ => self.c.movsxd_r64_r32(R64(RAX), R32(RAX)),
                         }
                         self.st(RAX, rd);
                     }
@@ -1682,14 +1677,11 @@ impl Gen {
                             self.imm64(RDX, pattern);
                             self.c.imul_rr(R64(RAX), R64(RDX));
                         }
-                        let lo = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32);
-                        let hi = cpu_mem(offset_of!(Cpu, v) as i32 + 16 * rd as i32 + 8);
-                        self.c.mov_mr(lo, R64(RAX));
+                        self.c.movq_xmm_r64(Xmm(0), R64(RAX));
                         if q {
-                            self.c.mov_mr(hi, R64(RAX));
-                        } else {
-                            self.c.mov_mi(hi, tachyon_x86emit::Width::Q, 0);
+                            self.c.punpcklqdq_rr(Xmm(0), Xmm(0));
                         }
+                        self.vstore(rd, Xmm(0), q);
                     }
                 }
                 Some(false)
@@ -1708,7 +1700,7 @@ impl Gen {
             }
             Insn::BranchCond { cond, offset } => {
                 self.cond_bool(cond);
-                self.c.test_rr(R32(R10_), R32(R10_));
+                self.c.test_rr(R32(COND), R32(COND));
                 self.branch(X::NE, pc, offset);
                 Some(true)
             }
@@ -1804,8 +1796,8 @@ impl Gen {
         if !ok {
             return None;
         }
-        self.c.movdqu_rm(x0, Self::vmem(rn));
-        self.c.movdqu_rm(x1, Self::vmem(rm));
+        self.vload(x0, rn, true);
+        self.vload(x1, rm, true);
         let mut res = x0;
         match op {
             SimdThreeOp::And => self.c.pand_rr(x0, x1),
@@ -1821,7 +1813,7 @@ impl Gen {
                 self.c.por_rr(x0, x1);
             }
             SimdThreeOp::Bsl => {
-                self.c.movdqu_rm(x2, Self::vmem(rd));
+                self.vload(x2, rd, true);
                 self.c.pand_rr(x0, x2);
                 self.c.pandn_rr(x2, x1);
                 self.c.por_rr(x0, x2);
@@ -1871,10 +1863,7 @@ impl Gen {
             SimdThreeOp::Umin => match lane { 0 => self.c.pminub_rr(x0, x1), 1 => self.c.pminuw_rr(x0, x1), _ => self.c.pminud_rr(x0, x1) },
             _ => unreachable!(),
         }
-        if !wide {
-            self.c.movq_xmm_xmm(res, res); // zero the upper 64 bits
-        }
-        self.c.movdqu_mr(Self::vmem(rd), res);
+        self.vstore(rd, res, wide);
         Some(false)
     }
 
@@ -1898,7 +1887,7 @@ impl Gen {
         let slow = self.c.new_label();
         self.c.cmp_mi(cpu_mem(offset_of!(Cpu, fpcr) as i32), tachyon_x86emit::Width::D, 0);
         self.c.jcc_label(X::NE, slow);
-        self.cold.push(Cold::Fpcr { slow, pc });
+        self.cold.push(Cold::Fpcr { slow, pc, before: self.v });
     }
 
     fn vlo(r: u8) -> Mem {
@@ -1906,22 +1895,6 @@ impl Gen {
     }
     fn vhi(r: u8) -> Mem {
         cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32 + 8)
-    }
-
-    fn fp_load(&mut self, x: Xmm, ft: FpType, r: u8) {
-        if ft == FpType::D { self.c.movsd_rm(x, Self::vlo(r)) } else { self.c.movss_rm(x, Self::vlo(r)) }
-    }
-
-    /// Store xmm0's scalar to v[rd], zeroing the rest of the register. Clobbers xmm1.
-    fn fp_store0(&mut self, ft: FpType, rd: u8) {
-        if ft == FpType::D {
-            self.c.movq_xmm_xmm(Xmm(0), Xmm(0));
-            self.c.movdqu_mr(Self::vmem(rd), Xmm(0));
-        } else {
-            self.c.pxor_rr(Xmm(1), Xmm(1));
-            self.c.movss_rr(Xmm(1), Xmm(0));
-            self.c.movdqu_mr(Self::vmem(rd), Xmm(1));
-        }
     }
 
     /// Result checks for the fast path: NaN -> `slow`; with `tiny_guard` also +-MIN_NORMAL (cvtsd2ss
@@ -1954,9 +1927,10 @@ impl Gen {
         let slow = self.c.new_label();
         let done = self.c.new_label();
         self.guard_fpcr(pc);
+        let before = self.v;
         body(self, slow);
         self.c.bind_label(done);
-        self.cold.push(Cold::Slow { slow, done, pc });
+        self.cold.push(Cold::Slow { slow, done, pc, before, after: self.v });
     }
 
     fn fp_scalar(&mut self, insn: &Insn, pc: u64) -> Option<bool> {
@@ -1968,16 +1942,16 @@ impl Gen {
                 let d = ftype == FpType::D;
                 self.fp_with_slow(pc, |g, slow| {
                     g.fp_load(Xmm(0), ftype, rn);
-                    g.fp_load(Xmm(1), ftype, rm);
+                    let m = g.fp_src(Xmm(1), ftype, rm);
                     match (op, d) {
-                        (FpBinaryOp::Fadd, true) => g.c.addsd_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fadd, false) => g.c.addss_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fsub, true) => g.c.subsd_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fsub, false) => g.c.subss_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fmul, true) => g.c.mulsd_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fmul, false) => g.c.mulss_rr(Xmm(0), Xmm(1)),
-                        (FpBinaryOp::Fdiv, true) => g.c.divsd_rr(Xmm(0), Xmm(1)),
-                        _ => g.c.divss_rr(Xmm(0), Xmm(1)),
+                        (FpBinaryOp::Fadd, true) => g.c.addsd_rr(Xmm(0), m),
+                        (FpBinaryOp::Fadd, false) => g.c.addss_rr(Xmm(0), m),
+                        (FpBinaryOp::Fsub, true) => g.c.subsd_rr(Xmm(0), m),
+                        (FpBinaryOp::Fsub, false) => g.c.subss_rr(Xmm(0), m),
+                        (FpBinaryOp::Fmul, true) => g.c.mulsd_rr(Xmm(0), m),
+                        (FpBinaryOp::Fmul, false) => g.c.mulss_rr(Xmm(0), m),
+                        (FpBinaryOp::Fdiv, true) => g.c.divsd_rr(Xmm(0), m),
+                        _ => g.c.divss_rr(Xmm(0), m),
                     }
                     g.fp_check_result(ftype, slow, false);
                     g.fp_store0(ftype, rd);
@@ -1998,25 +1972,12 @@ impl Gen {
                     }
                     FpUnaryOp::Fmov | FpUnaryOp::Fabs | FpUnaryOp::Fneg => {
                         // Pure bit manipulation: no FPCR dependence, no flags.
-                        if d {
-                            self.c.mov_rm(R64(RCX), Self::vlo(rn));
-                        } else {
-                            self.c.mov_rm(R32(RCX), Self::vlo(rn));
+                        self.fp_load(Xmm(0), ftype, rn);
+                        if op != FpUnaryOp::Fmov {
+                            self.sign_bits(d, Xmm(1), op == FpUnaryOp::Fabs);
+                            if op == FpUnaryOp::Fabs { self.c.pand_rr(Xmm(0), Xmm(1)) } else { self.c.pxor_rr(Xmm(0), Xmm(1)) }
                         }
-                        match op {
-                            FpUnaryOp::Fabs => {
-                                self.c.mov_ri(R64(RAX), if d { i64::MAX } else { 0x7FFF_FFFF });
-                                self.c.and_rr(R64(RCX), R64(RAX));
-                            }
-                            FpUnaryOp::Fneg => {
-                                self.c.mov_ri(R64(RAX), if d { i64::MIN } else { 0x8000_0000 });
-                                self.c.xor_rr(R64(RCX), R64(RAX));
-                            }
-                            _ => {}
-                        }
-                        self.c.xor_rr(R32(RDX), R32(RDX));
-                        self.c.mov_mr(Self::vlo(rd), R64(RCX));
-                        self.c.mov_mr(Self::vhi(rd), R64(RDX));
+                        self.fp_store0(ftype, rd);
                         Some(false)
                     }
                     _ => None,
@@ -2119,53 +2080,6 @@ impl Gen {
         };
         cpu_mem(offset_of!(Cpu, v) as i32 + 16 * r as i32 + index as i32 * e)
     }
-    /// RAX = zero-extended lane.
-    fn vlane_load(&mut self, r: u8, index: u8, elem: ElemSize) {
-        let m = Self::vlane(r, index, elem);
-        match elem {
-            ElemSize::B => self.c.movzx_r32_m8(R32(RAX), m),
-            ElemSize::H => self.c.movzx_r32_m16(R32(RAX), m),
-            ElemSize::S => self.c.mov_rm(R32(RAX), m),
-            ElemSize::D => self.c.mov_rm(R64(RAX), m),
-        }
-    }
-    /// lane = RAX (low element bytes).
-    fn vlane_store(&mut self, r: u8, index: u8, elem: ElemSize) {
-        let m = Self::vlane(r, index, elem);
-        match elem {
-            ElemSize::B => self.c.mov_mr(m, R8(RAX)),
-            ElemSize::H => self.c.mov_mr(m, R16(RAX)),
-            ElemSize::S => self.c.mov_mr(m, R32(RAX)),
-            ElemSize::D => self.c.mov_mr(m, R64(RAX)),
-        }
-    }
-
-    /// Move an FP/SIMD register to/from memory at `m`. Narrow loads zero the rest of the
-    /// 128-bit register. Clobbers RDX, xmm0.
-    fn fp_xfer(&mut self, size: MemSize, load: bool, m: Mem, rt: u8) {
-        let x = Xmm(0);
-        // Whole registers at once: a register written in two halves cannot be forwarded to the
-        // 128-bit load of the next vector instruction.
-        if load {
-            match size {
-                MemSize::B => { self.c.movzx_r32_m8(R32(RDX), m); self.c.movd_xmm_r32(x, R32(RDX)); }
-                MemSize::H => { self.c.movzx_r32_m16(R32(RDX), m); self.c.movd_xmm_r32(x, R32(RDX)); }
-                MemSize::W => self.c.movd_xmm_m(x, m),
-                MemSize::Q => self.c.movdqu_rm(x, m),
-                _ => self.c.movq_xmm_m(x, m),
-            }
-            self.c.movdqu_mr(Self::vmem(rt), x);
-        } else {
-            match size {
-                MemSize::B => { self.c.movzx_r32_m8(R32(RDX), Self::vlo(rt)); self.c.mov_mr(m, R8(RDX)); }
-                MemSize::H => { self.c.movzx_r32_m16(R32(RDX), Self::vlo(rt)); self.c.mov_mr(m, R16(RDX)); }
-                MemSize::W => { self.c.mov_rm(R32(RDX), Self::vlo(rt)); self.c.mov_mr(m, R32(RDX)); }
-                MemSize::Q => { self.c.movdqu_rm(x, Self::vmem(rt)); self.c.movdqu_mr(m, x); }
-                _ => { self.c.mov_rm(R64(RDX), Self::vlo(rt)); self.c.mov_mr(m, R64(RDX)); }
-            }
-        }
-    }
-
     /// A host register with xn or sp as an address, RSI if it has to be loaded.
     fn base(&mut self, rn: u8) -> u8 {
         match pin(if rn == 31 { SP_KEY } else { rn }) {
@@ -2347,6 +2261,7 @@ impl Jit {
             leave_stub: 0,
             step_stub: 0,
             enter: not_yet,
+            first_block: 0,
             last_end: 0,
         };
         jit.emit_stubs();
@@ -2369,6 +2284,7 @@ impl Jit {
             avx2: self.avx2,
             pending: None,
             stop,
+            v: Default::default(),
         }
     }
 
@@ -2399,7 +2315,7 @@ impl Jit {
         let mut g = self.gen(None);
         g.indirect_exit();
         self.lookup_stub = self.install(g, None).1 as u64;
-        self.emit_host_stub();
+        self.first_block = self.emit_host_stub();
     }
 
     fn emit_step_stub(&mut self) {
@@ -2425,7 +2341,8 @@ impl Jit {
 
     /// Code that calls the host function whose address is in RAX and goes on in the guest where it
     /// returns to, without passing through the dispatcher.
-    fn emit_host_stub(&mut self) {
+    /// Returns where it ends.
+    fn emit_host_stub(&mut self) -> u64 {
         let mut g = self.gen(None);
         g.c.mov_mr(cpu_mem(off_pc()), R64::RAX);
         g.write_pins();
@@ -2441,7 +2358,9 @@ impl Jit {
         g.return_exit();
         g.c.bind_label(exit);
         g.leave();
+        let len = g.c.len() as u64;
         self.host_stub = self.install(g, None).1 as u64;
+        self.host_stub + len
     }
 
     /// Copy finished code into the cache: its writable and its executable address. What starts at
@@ -2528,8 +2447,10 @@ impl Jit {
             return f;
         }
         let _hold = crate::hold::Hold::new();
+        let began = std::time::Instant::now();
         let (f, truncated, sites) = self.translate_block(pc, stop);
         note_translated(pc, self.last_end);
+        TRANSLATE_NS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if !truncated {
             self.blocks.insert(pc, f);
             self.remember(pc, f);
@@ -2579,6 +2500,7 @@ impl Jit {
             if !direct {
                 g.settle_flags(pc, pc >> 12);
             }
+            g.v_before(&insn);
             match g.translate(&insn, pc) {
                 Some(term) => {
                     if term {
@@ -2590,6 +2512,8 @@ impl Jit {
                     if matches!(insn, Insn::MsrReg { .. }) {
                         g.fpcr_ok = false;
                     }
+                    g.v_leave();
+                    g.settle_flags(pc, pc >> 12); // the instruction may have been expected to use them where they are
                     g.fallback(pc);
                     // An instruction that may redirect control ends the block after running.
                     if matches!(insn, Insn::Eret | Insn::Undefined(_)) {
@@ -2603,6 +2527,7 @@ impl Jit {
             pc += 4 * (1 + std::mem::take(&mut g.skip));
         }
         if !ended {
+            g.v_leave();
             g.settle_flags(pc, (pc - 4) >> 12);
             g.goto(pc);
         }
@@ -2648,6 +2573,7 @@ impl Jit {
     pub fn step_block(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
         LAST_CPU.with(|c| c.set(cpu as *const Cpu));
         let f = self.block(cpu.pc, None);
+        BLOCKS.with(|b| b.set((self.first_block, self.cache.rx_ptr(self.cache.capacity()) as u64)));
         self.lend_returns(cpu);
         let next = unsafe { (self.enter)(cpu, f) };
         cpu.pc = next;

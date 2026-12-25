@@ -221,7 +221,7 @@ const FPSIMD_MAGIC: u32 = 0x4650_8001;
 /// there are not applied on return.
 ///
 /// # Safety
-/// `info` must be null or a siginfo_t (same layout on both architectures); `entry` guest code.
+/// `gregs` is what the host's registers were, from the host's ucontext. `info` must be null or a siginfo_t (same layout on both architectures); `entry` guest code.
 pub unsafe fn run_signal_handler(
     is_guest: fn(u64) -> bool,
     entry: u64,
@@ -229,6 +229,7 @@ pub unsafe fn run_signal_handler(
     info: u64,
     sigmask: u64,
     tpidr_el0: u64,
+    gregs: &[u64; 17],
 ) -> Result<(), Fault> {
     let outer = RUNNING.with(|r| r.get());
     let mut own_tls = None;
@@ -249,7 +250,7 @@ pub unsafe fn run_signal_handler(
     std::ptr::write((uc + UC_SIGMASK) as *mut u64, sigmask);
     if !outer.is_null() {
         let mc = uc + UC_MCONTEXT;
-        std::ptr::write((mc + 8) as *mut [u64; 31], (*outer).x);
+        std::ptr::write((mc + 8) as *mut [u64; 31], crate::jit::registers_at(&*outer, gregs));
         std::ptr::write((mc + 256) as *mut u64, (*outer).sp);
         std::ptr::write((mc + 264) as *mut u64, (*outer).pc);
         std::ptr::write((mc + 272) as *mut u64, (*outer).nzcv as u64);

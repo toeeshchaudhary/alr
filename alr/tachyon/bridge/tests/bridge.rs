@@ -1247,3 +1247,17 @@ fn real_android16_ld_android_so_if_present() {
     assert!(perms_at(a).starts_with("r-x"), "perms={}", perms_at(a));
     loader.unload(h).unwrap();
 }
+
+/// A library built for the PC is opened as it is, and its functions need no trampoline.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn native_library_is_not_translated() {
+    let Some(path) = ["/usr/lib/libz.so.1", "/lib/x86_64-linux-gnu/libz.so.1", "/usr/lib64/libz.so.1"]
+        .into_iter().find(|p| std::path::Path::new(p).exists()) else { return };
+    let h = tachyon_bridge::load_library_str(path, 0, std::ptr::null_mut()).unwrap();
+    let f = tachyon_bridge::get_trampoline_for_symbol(h, "zlibCompileFlags", "J", 1, 1).unwrap();
+    let flags: extern "C" fn() -> std::ffi::c_ulong = unsafe { std::mem::transmute(f) };
+    assert_ne!(flags(), 0);
+    assert!(tachyon_bridge::get_trampoline_for_symbol(h, "no_such_function", "V", 1, 1).is_err());
+    tachyon_bridge::unload_library(h).unwrap();
+}

@@ -30,6 +30,7 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
+    fn dlerror() -> *const std::ffi::c_char;
 }
 
 /// `RTLD_DEFAULT` on glibc/bionic.
@@ -123,6 +124,32 @@ pub fn host_dlopen(name: &str) -> bool {
         v.push(h as usize);
     }
     true
+}
+
+static NATIVE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Open a library built for this computer that ART handed to the bridge. The handle stays open.
+pub fn open_native(path: &str) -> Result<*mut c_void, String> {
+    let cpath = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let h = unsafe { dlopen(cpath.as_ptr(), 2) }; // RTLD_NOW
+    if h.is_null() {
+        let e = unsafe { dlerror() };
+        if e.is_null() { return Err("dlopen failed".into()); }
+        return Err(unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned());
+    }
+    let mut v = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&(h as usize)) { v.push(h as usize); }
+    Ok(h)
+}
+
+pub fn is_native(handle: *mut c_void) -> bool {
+    NATIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize))
+}
+
+/// A symbol of an `open_native` library; null if it has none by that name.
+pub fn native_symbol(handle: *mut c_void, name: &str) -> *mut c_void {
+    let Ok(name) = std::ffi::CString::new(name) else { return std::ptr::null_mut() };
+    unsafe { dlsym(handle, name.as_ptr()) }
 }
 
 /// e_machine of an ELF file, if it is one.

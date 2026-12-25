@@ -29,7 +29,7 @@ fn resolve(name: &'static str) -> usize {
     let mut p = host_sym(name);
     if p == 0 {
         let sym = CString::new(name).unwrap_or_default();
-        for lib in [c"libaaudio.so", c"libandroid.so", c"libmediandk.so", c"libbinder_ndk.so", c"libEGL.so", c"libGLESv2.so", c"libz.so"] {
+        for lib in [c"libaaudio.so", c"libandroid.so", c"libmediandk.so", c"libbinder_ndk.so", c"libEGL.so", c"libGLESv2.so", c"libz.so", c"libOpenSLES.so"] {
             let h = unsafe { dlopen(lib.as_ptr(), 2 /* RTLD_NOW */) };
             if !h.is_null() {
                 p = unsafe { dlsym(h, sym.as_ptr()) } as usize;
@@ -113,6 +113,19 @@ extern "C" fn codec_async_callback(codec: u64, callbacks: *const CodecCallbacks,
     unsafe { f(codec, CodecCallbacks(guest.0.map(|p| thunk_for(p, "AMediaCodec callback"))), user) }
 }
 
+/// OpenSL ES takes its callbacks through tables of functions, which nothing here sees: the library makes them
+/// callable itself, with the function it is given before the first of its objects exists.
+extern "C" fn create_sound_engine(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    extern "C" fn callable(f: u64) -> u64 {
+        if crate::is_guest_code(f) { thunk_for(f, "OpenSL ES callback") } else { f }
+    }
+    let hook = resolve("alr_sl_callable") as *mut extern "C" fn(u64) -> u64;
+    if !hook.is_null() {
+        unsafe { hook.write(callable) };
+    }
+    forward("slCreateEngine", &[], [a, b, c, d, e, f])
+}
+
 /// The host's `z_stream`, whose layout is the guest's: an app may bring its own allocator. zlib replaces a missing one
 /// with its own, and either may still be there when the stream is set up again, so only guest code gets a thunk.
 fn zlib_init(name: &'static str, strm: u64, args: [u64; 7]) -> i32 {
@@ -154,6 +167,7 @@ pub fn lookup(name: &str) -> Option<u64> {
         "AImageReader_setImageListener" => Some(image_listener as *const () as usize),
         "AImageReader_setBufferRemovedListener" => Some(buffer_removed_listener as *const () as usize),
         "AMediaCodec_setAsyncNotifyCallback" => Some(codec_async_callback as *const () as usize),
+        "slCreateEngine" if cfg!(not(target_os = "android")) || resolve("slCreateEngine") != 0 => Some(create_sound_engine as *const () as usize),
         _ => ndk_callbacks! { name;
             "inflateBack" => [1, 3];
             "AAudioStreamBuilder_setDataCallback" => [1];

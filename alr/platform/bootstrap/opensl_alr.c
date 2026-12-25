@@ -65,6 +65,9 @@ struct Object {
     slBufferQueueCallback callback;
     void *context;
 };
+/* Set by the translator of ARM applications: makes a function of theirs one that this library can call. */
+__attribute__((visibility("default"))) void *(*alr_sl_callable)(void *);
+#define CALLABLE(f) (alr_sl_callable ? (__typeof__(f))alr_sl_callable((void *)(f)) : (f))
 #define OWNER(itf) (((const Interface *)(itf))->owner)
 #define LOCK(p) pthread_mutex_lock(&(p)->lock)
 #define UNLOCK(p) pthread_mutex_unlock(&(p)->lock)
@@ -180,6 +183,7 @@ static SLresult queue_state(SLBufferQueueItf itf, SLBufferQueueState *out) {
 }
 static SLresult register_cb(SLBufferQueueItf itf, slBufferQueueCallback cb, void *ctx) {
     Object *p = OWNER(itf);
+    cb = CALLABLE(cb);
     LOCK(p);
     p->callback = cb;
     p->context = ctx;
@@ -283,7 +287,7 @@ static SLresult object_state(SLObjectItf itf, SLuint32 *out) {
     return SL_RESULT_SUCCESS;
 }
 static SLresult object_cb(SLObjectItf itf, slObjectCallback cb, void *ctx) {
-    OWNER(itf)->object_cb = cb;
+    OWNER(itf)->object_cb = CALLABLE(cb);
     OWNER(itf)->object_ctx = ctx;
     return SL_RESULT_SUCCESS;
 }

@@ -1589,7 +1589,8 @@ impl ElfLoader {
                         // library (liblog, libandroid, libEGL, ...): open it natively and let
                         // guest imports resolve to the host implementation.
                         if sys::elf_machine(&dep_path).is_some_and(|m| m != EM_AARCH64) {
-                            let _ = sys::host_dlopen(&dep_path) || sys::host_dlopen(dep);
+                            // By name first: the search path has ALR's replacements before the platform's.
+                            let _ = sys::host_dlopen(dep) || sys::host_dlopen(&dep_path);
                             continue;
                         }
                         let h = self.load_inner(inner, &dep_path, ns, depth + 1)?;
