@@ -12,7 +12,7 @@ alr run net.gsantner.markor     # opens in a window
 ```
 
 [What runs](#what-runs) · [Set up](#set-up) · [Use](#use) · [Google Play](#google-play) · [Settings](#settings) ·
-[When something breaks](#when-something-breaks) · [How it works](#how-it-works) · [Limits](#limits)
+[When something breaks](#when-something-breaks) · [How it works](#how-it-works) · [Limits](#limits) · [To do](#to-do)
 
 > **Version 0.1, under development.** Built and tested on one computer: Arch Linux, Hyprland, Ryzen 3 3300X, GTX 1060.
 > Other GPUs and distributions should work but have not been tried. Reports are welcome.
@@ -264,6 +264,18 @@ calls to your GPU driver as your user. Only run apps you would also run on your 
 - **Play Integrity and anti-cheat.** ALR does not pretend to be a certified phone. Apps that insist on one refuse to run,
   and online games may ban accounts.
 - **Wayland and x86-64** are what it is developed on. ARM64 computers are untested.
+
+## To do
+
+Planned, not built yet, in no fixed order:
+
+- [ ] **Simple setup and install**, in the style of `pacman`: one short command to install ALR and keep it up to date
+- [ ] **Flatpak and other package managers**
+- [ ] **A proper graphical app** to install and manage all your Android apps
+- [ ] **Phone model emulation**, for games that only offer 120 or 240 fps on certain phones
+- [ ] **More speed**
+- [ ] **A game mode**, only for games
+- [ ] **Sensors a PC does not have**, such as a gyroscope, through hardware that does
 
 ## Development
 
