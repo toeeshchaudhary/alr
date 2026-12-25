@@ -1619,7 +1619,7 @@ public class MiniRuntime {
                         if (found == null && cn != null && isWebViewPackage(cn.getPackageName())) {
                             found = webViewService(cn.getClassName());
                         } else if (found == null) {
-                            found = ServiceBinding.service(cn);
+                            found = ServiceBinding.service(cn, data.readLong());
                         }
                         if (found != null && found.packageName.equals(pkg)) {
                             found = new android.content.pm.ServiceInfo(found);
@@ -1631,7 +1631,7 @@ public class MiniRuntime {
                     }
                     if (receiverInfoTxn >= 0 && code == receiverInfoTxn) {
                         android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
-                        ActivityInfo found = ServiceBinding.receiver(cn);
+                        ActivityInfo found = ServiceBinding.receiver(cn, data.readLong());
                         reply.writeNoException();
                         reply.writeTypedObject(found, 0);
                         return true;
@@ -2130,6 +2130,16 @@ public class MiniRuntime {
             p.applicationInfo = providerApp;
             hostedProviders.put(pkg + "/" + p.name, p);
         }
+        // As on a phone, a name belongs to the first provider in the manifest that claims it.
+        java.util.Set<String> taken = new java.util.HashSet<>();
+        parsedProviders.removeIf(p -> {
+            if (p.authority == null) return false;
+            StringBuilder own = new StringBuilder();
+            for (String a : p.authority.split(";")) if (taken.add(a)) own.append(own.length() == 0 ? "" : ";").append(a);
+            if (own.length() == 0) Log.w(TAG, "provider " + p.name + " skipped, its name is taken: " + p.authority);
+            p.authority = own.toString();
+            return own.length() == 0;
+        });
         for (ProviderInfo p : parsedProviders) {
             p.applicationInfo = providerApp;
             p.processName = provider != null ? provider : appInfo.processName;

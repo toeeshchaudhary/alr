@@ -152,6 +152,7 @@ final class Packages {
     }
 
     static PackageInfo info(String name) {
+        if (ON && Desktop.PKG.equals(name)) return Desktop.info();
         Entry e = entry(name);
         return e == null ? null : info(e);
     }
@@ -197,12 +198,18 @@ final class Packages {
     private static List<ResolveInfo> launchers(Intent intent) {
         List<ResolveInfo> out = new ArrayList<>();
         ActivityInfo desktop = Desktop.handler(intent);
-        if (desktop != null) out.add(resolved(desktop));
+        if (desktop != null) out.add(resolved(desktop, intent));
+        ComponentName named = intent == null ? null : intent.getComponent();
+        if (named != null && named.getPackageName().equals(SystemStubs.pkg)) { // a screen of its own, by name
+            ActivityInfo own = SystemStubs.activityInfo(named);
+            if (own != null) out.add(resolved(own, intent));
+            return out;
+        }
         if (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction()) || !intent.hasCategory(Intent.CATEGORY_LAUNCHER)) return out;
         String only = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
         if (only == null || only.equals(SystemStubs.pkg)) {
             ActivityInfo own = SystemStubs.activityInfo(new ComponentName(SystemStubs.pkg, SystemStubs.act));
-            if (own != null) out.add(resolved(own));
+            if (own != null) out.add(resolved(own, intent));
         }
         for (Entry e : entries()) {
             if (e.launcher.isEmpty() || only != null && !only.equals(e.name)) continue;
@@ -217,14 +224,25 @@ final class Packages {
                 a.applicationInfo = pi.applicationInfo;
             }
             a.exported = a.enabled = true;
-            out.add(resolved(a));
+            out.add(resolved(a, intent));
         }
         return out;
     }
 
-    private static ResolveInfo resolved(ActivityInfo a) {
+    private static ResolveInfo resolved(ActivityInfo a, Intent asked) {
         ResolveInfo r = new ResolveInfo();
         r.activityInfo = a;
+        // What it was found by. Apps look here for a browser: one that takes any http and https address.
+        r.filter = new android.content.IntentFilter();
+        if (asked.getAction() != null) r.filter.addAction(asked.getAction());
+        if (asked.getCategories() != null) for (String c : asked.getCategories()) r.filter.addCategory(c);
+        String scheme = asked.getScheme();
+        if ("http".equals(scheme) || "https".equals(scheme)) {
+            r.filter.addDataScheme("http");
+            r.filter.addDataScheme("https");
+            r.filter.addCategory(Intent.CATEGORY_DEFAULT);
+            r.filter.addCategory(Intent.CATEGORY_BROWSABLE);
+        } else if (scheme != null) r.filter.addDataScheme(scheme);
         r.isDefault = true;
         r.match = android.content.IntentFilter.MATCH_CATEGORY_EMPTY;
         return r;

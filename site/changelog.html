@@ -13,6 +13,9 @@
 <section class="day"><h2>26 December 2026</h2><div><h3>Apps</h3><ul>
  <li>ARM games that use Android's older sound system, OpenSL ES, no longer crash at start. The ARM versions of Luanti and Mindustry run now, as fast as their PC versions.</li>
  <li>YouTube no longer closes itself a few seconds after it opens. ALR tried to translate a part of Google's services that was already made for the PC.</li>
+ <li>120 more F-Droid apps, each opened twice: 116 start, draw and stay up. Two of the other four have a fault of their own, one needs live wallpapers and one needs Bluetooth.</li>
+ <li>Seafile, Linphone and Meditation Assistant failed when opened a second time. They work now. Apps that sign in through a browser find the desktop's.</li>
+ <li>Games made with Godot 4 and apps that use the camera library CameraX no longer crash over how their settings are listed. Apps that ask for a microphone are told there is none instead of being closed.</li>
 </ul><h3>Speed</h3><ul>
  <li>Games wait far less for the graphics card. Shattered Pixel Dungeon, with no limit on its frame rate, went from about 195 frames a second to about 910. Mindustry went from about 50 to about 260, though it varies a lot. Games that limit themselves, such as Luanti, stay at their limit.</li>
  <li>App screens are now drawn on the graphics card by default. 276 F-Droid apps were tried again with it, and the same 267 pass. <code>alr config gpu_ui=false</code> goes back.</li>

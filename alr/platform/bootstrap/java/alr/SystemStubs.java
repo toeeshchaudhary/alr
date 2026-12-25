@@ -867,6 +867,10 @@ final class SystemStubs {
                     reply.writeNoException();
                     reply.writeInt(2); // RINGER_MODE_NORMAL
                     return true;
+                case "getNativeInterface": // AudioRecord aborts without one
+                    reply.writeNoException();
+                    reply.writeStrongBinder(service("audio.native", "android.media.IAudioManagerNative", null));
+                    return true;
                 default:
                     return false;
             }
@@ -950,7 +954,6 @@ final class SystemStubs {
         {"overlay", "android.content.om.IOverlayManager"},
         {"graphicsstats", "android.view.IGraphicsStats"},
         {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
-        {"phone", "com.android.internal.telephony.ITelephony"},
         {"location", "android.location.ILocationManager"},
         {"deviceidle", "android.os.IDeviceIdleController"},
         {"usagestats", "android.app.usage.IUsageStatsManager"},
@@ -1018,6 +1021,16 @@ final class SystemStubs {
             if (!m.equals("getApplicationRestrictions")) return false;
             reply.writeNoException();
             reply.writeTypedObject(new android.os.Bundle(), 1);
+            return true;
+        });
+    }
+
+    /** A phone without a SIM card. Text that is not known is empty, never null. */
+    private static Binder phone() {
+        return service("phone", "com.android.internal.telephony.ITelephony", (m, data, reply) -> {
+            if (!m.equals("getNetworkCountryIsoForPhone")) return false;
+            reply.writeNoException();
+            reply.writeString("");
             return true;
         });
     }
@@ -1090,6 +1103,7 @@ final class SystemStubs {
         add.invoke(null, "locale", locales());
         add.invoke(null, "restrictions", restrictions());
         add.invoke(null, "auth", auth());
+        add.invoke(null, "phone", phone());
         add.invoke(null, "batteryproperties", battery());
         // Apps are told that they are on Wi-Fi, so there has to be a connection, if one without a name or address.
         add.invoke(null, "wifi", service("wifi", "android.net.wifi.IWifiManager", (m, data, reply) -> {

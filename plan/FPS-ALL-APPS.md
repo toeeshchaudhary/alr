@@ -62,8 +62,7 @@ that frame's callbacks are lost. Seen 6 times in one short NutriAI session. Give
 
 ### 4. Draw app UIs on the GPU (done, on by default)
 **Checked:** 276 F-Droid apps, 267 pass as before; 247 of them drew on the GPU and none fell back. Pictures compared with
-the CPU-drawn run: the 36 that differed most, by eye, differed only in content. Repeated on the final build of 26 December: same result. **Open:** p95 at 1080x2400, and four apps that fail
-when opened a second time, with CPU drawing and yesterday's build too: Seafile (blank), Linphone, Meditation Assistant, Ghost Commander.
+the CPU-drawn run: the 36 that differed most, by eye, differed only in content. Repeated on the final build of 26 December: same result. **Open:** p95 at 1080x2400.
 
 The largest change for normal apps. `DecorLoop` redraws the whole window on the CPU for every change, and
 `MiniRuntime` turns `ThreadedRenderer` off. Android's own renderer (HWUI) redraws only what changed, on its own

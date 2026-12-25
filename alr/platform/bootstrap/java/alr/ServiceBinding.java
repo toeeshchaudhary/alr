@@ -308,6 +308,21 @@ final class ServiceBinding {
         return cn == null ? null : lookup(new Intent().setComponent(cn), callerPackage());
     }
 
+    /** For PackageManager: with MATCH_DISABLED_COMPONENTS also what is switched off. CameraX keeps its settings there. */
+    static ServiceInfo service(ComponentName cn, long flags) {
+        ServiceInfo found = service(cn);
+        return found != null || !disabledToo(cn, flags) ? found : (ServiceInfo) component("service", cn.getPackageName(), cn.getClassName());
+    }
+
+    static ActivityInfo receiver(ComponentName cn, long flags) {
+        ActivityInfo found = receiver(cn);
+        return found != null || !disabledToo(cn, flags) ? found : (ActivityInfo) component("receiver", cn.getPackageName(), cn.getClassName());
+    }
+
+    private static boolean disabledToo(ComponentName cn, long flags) {
+        return cn != null && (flags & PackageManager.MATCH_DISABLED_COMPONENTS) != 0 && cn.getPackageName().equals(callerPackage());
+    }
+
     static ActivityInfo receiver(ComponentName cn) {
         List<ComponentInfo> found = cn == null ? List.of()
                 : find("receiver", new Intent().setComponent(cn), callerPackage());

@@ -285,13 +285,28 @@ final class Desktop {
         a.name = PKG + (link ? ".Browser" : files ? ".Files" : ".Share");
         a.nonLocalizedLabel = link ? "Desktop browser" : files ? "Files" : "Desktop";
         a.exported = a.enabled = true;
-        ApplicationInfo app = a.applicationInfo = new ApplicationInfo();
+        a.applicationInfo = application();
+        return a;
+    }
+
+    private static ApplicationInfo application() {
+        ApplicationInfo app = new ApplicationInfo();
         app.packageName = PKG;
         app.nonLocalizedLabel = "Desktop";
         app.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_INSTALLED;
         app.enabled = true;
         app.targetSdkVersion = 36;
-        return a;
+        return app;
+    }
+
+    /** The desktop as a package: apps look up the browser they were told about before they open a page in it. */
+    static android.content.pm.PackageInfo info() {
+        android.content.pm.PackageInfo p = new android.content.pm.PackageInfo();
+        p.packageName = PKG;
+        p.versionName = "1";
+        p.applicationInfo = application();
+        p.signatures = new android.content.pm.Signature[0]; // signed by nobody
+        return p;
     }
 
     private static boolean elsewhere(Intent i) {
