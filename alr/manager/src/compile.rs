@@ -26,8 +26,15 @@ pub fn enabled(sysroot: &Path) -> bool {
         && sysroot.join("data/classpath.env").is_file()
 }
 
-/// Names what was compiled and for what: the files and the boot image, by size and time.
-fn key(sysroot: &Path, files: &[PathBuf]) -> Result<String, String> {
+/// The names an app's files are staged under. Splits are called what the installer calls them on a phone
+/// (split_config.x86_64.apk): apps look for their libraries by that name.
+pub fn staged_names(set: &alr_apk::model::PackageSet) -> Vec<String> {
+    std::iter::once("app.apk".into())
+        .chain(set.splits.iter().map(|s| format!("split_{}.apk", s.split.as_deref().unwrap_or_default()))).collect()
+}
+
+/// Names what was compiled and for what: the files and the boot image, by size and time, and the names of splits.
+fn key(sysroot: &Path, files: &[PathBuf], names: &[String]) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update(VERSION.to_le_bytes());
     let boot = ["system/framework/x86_64/boot.art", "system/framework/x86_64/boot.oat", "data/classpath.env"].map(|p| sysroot.join(p));
@@ -35,12 +42,13 @@ fn key(sysroot: &Path, files: &[PathBuf]) -> Result<String, String> {
         let m = fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
         for v in [m.size() as i64, m.mtime(), m.mtime_nsec()] { h.update(v.to_le_bytes()); }
     }
+    for name in names.iter().skip(1) { h.update(name.as_bytes()); h.update([0]); }
     Ok(h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Copy the compiled code for `files` beside the staged APKs. False: there is none yet.
-pub fn stage(sysroot: &Path, cache: &Path, files: &[PathBuf], fwdir: &Path) -> bool {
-    let Ok(key) = key(sysroot, files) else { return false };
+pub fn stage(sysroot: &Path, cache: &Path, files: &[PathBuf], names: &[String], fwdir: &Path) -> bool {
+    let Ok(key) = key(sysroot, files, names) else { return false };
     let from = cache.join("oat").join(key);
     let to = fwdir.join("oat/x86_64");
     let Ok(entries) = fs::read_dir(&from) else { return false };
@@ -50,7 +58,7 @@ pub fn stage(sysroot: &Path, cache: &Path, files: &[PathBuf], fwdir: &Path) -> b
 
 /// Compile `files`, staged under `names`, into `cache`/oat/<key>. Nothing to do when that is there.
 fn build(sysroot: &Path, cache: &Path, files: &[PathBuf], names: &[String], legacy_http: bool, background: bool) -> Result<(), String> {
-    let key = key(sysroot, files)?;
+    let key = key(sysroot, files, names)?;
     let done = cache.join("oat").join(&key);
     if done.is_dir() { return Ok(()); }
     let lock = fs::File::create(cache.join("oat.lock")).map_err(|e| format!("lock {}: {e}", cache.display()))?;
@@ -136,8 +144,7 @@ pub fn app_files(root: &Path, package: &str) -> Result<(Vec<PathBuf>, Vec<String
     let apks: Vec<PathBuf> = rec.apk_files.iter().map(|n| app_dir(root, package).join("apks").join(n)).collect();
     let set = alr_apk::model::analyze_package(&apks, &crate::host_arch())?;
     let files: Vec<PathBuf> = set.all_apks().map(|a| PathBuf::from(&a.path)).collect();
-    let names = (0..files.len()).map(|i| if i == 0 { "app.apk".into() } else { format!("split-{}.apk", i - 1) }).collect();
-    Ok((files, names))
+    Ok((files, staged_names(&set)))
 }
 
 /// `alr __compile PACKAGE`
@@ -161,11 +168,11 @@ pub fn in_background(package: &str) {
 pub fn runtime(sysroot: &Path, jar: &Path, fwdir: &Path) {
     if !enabled(sysroot) { return; }
     let cache = bootstrap_cache_dir();
-    let files = [jar.to_path_buf()];
-    if let Err(e) = build(sysroot, &cache, &files, &["mini.jar".into()], false, false) {
+    let (files, names) = ([jar.to_path_buf()], ["mini.jar".to_string()]);
+    if let Err(e) = build(sysroot, &cache, &files, &names, false, false) {
         eprintln!("alr: the runtime starts uncompiled: {e}");
         return;
     }
-    stage(sysroot, &cache, &files, fwdir);
+    stage(sysroot, &cache, &files, &names, fwdir);
 }
 

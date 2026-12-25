@@ -357,7 +357,7 @@ public class MiniRuntime {
         if (names == null) return;
         String[] dirs = new String[names.length];
         for (int i = 0; i < names.length; i++) {
-            dirs[i] = "/data/alr-framework/split-" + i + ".apk";
+            dirs[i] = "/data/alr-framework/split_" + names[i] + ".apk";
         }
         setField(appInfo, "splitNames", names);
         setField(appInfo, "splitSourceDirs", dirs);
@@ -1316,6 +1316,35 @@ public class MiniRuntime {
         };
     }
 
+    private static final String TOKENS = "alr.tokens";
+
+    /** Hands out activity tokens, like the system server: ActivityThread takes one made in the app itself for an
+     *  embedded activity of old and then ignores Activity.recreate(). */
+    private static Binder makeTokenService() {
+        return new Binder() {
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                if (code != FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                reply.writeStrongBinder(new Binder());
+                return true;
+            }
+        };
+    }
+
+    private static IBinder newActivityToken() {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            IBinder tokens = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, TOKENS);
+            if (tokens != null && tokens.transact(IBinder.FIRST_CALL_TRANSACTION, data, reply, 0)) {
+                IBinder token = reply.readStrongBinder();
+                if (token != null) return token;
+            }
+        } catch (Exception e) { Log.w(TAG, "activity token: " + e); }
+        finally { data.recycle(); reply.recycle(); }
+        Log.w(TAG, "no activity token from the system process: this activity cannot be recreated");
+        return new Binder();
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && "--graphics-service".equals(args[0])) {
             Class<?> sm = Class.forName("android.os.ServiceManager");
@@ -1328,6 +1357,7 @@ public class MiniRuntime {
             add.invoke(null, "SurfaceFlingerAIDL", makeSurfaceComposer());
             add.invoke(null, "SurfaceFlinger", makeLegacyComposer());
             add.invoke(null, ALLOCATOR, makeAllocatorService());
+            add.invoke(null, TOKENS, makeTokenService());
             Log.i(TAG, "graphics service ready");
             new java.util.concurrent.CountDownLatch(1).await();
             return;
@@ -2130,6 +2160,7 @@ public class MiniRuntime {
             p.applicationInfo = providerApp;
             hostedProviders.put(pkg + "/" + p.name, p);
         }
+        final ApplicationInfo lookupApp = providerApp;
         // As on a phone, a name belongs to the first provider in the manifest that claims it.
         java.util.Set<String> taken = new java.util.HashSet<>();
         parsedProviders.removeIf(p -> {
@@ -2137,8 +2168,13 @@ public class MiniRuntime {
             StringBuilder own = new StringBuilder();
             for (String a : p.authority.split(";")) if (taken.add(a)) own.append(own.length() == 0 ? "" : ";").append(a);
             if (own.length() == 0) Log.w(TAG, "provider " + p.name + " skipped, its name is taken: " + p.authority);
+            if (own.length() == 0) { // not started, but the app can still look it up (androidx.startup does)
+                p.applicationInfo = lookupApp;
+                hostedProviders.put(pkg + "/" + p.name, p);
+                return true;
+            }
             p.authority = own.toString();
-            return own.length() == 0;
+            return false;
         });
         for (ProviderInfo p : parsedProviders) {
             p.applicationInfo = providerApp;
@@ -2298,7 +2334,7 @@ public class MiniRuntime {
         intent.setClassName(pkg, act);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
-        IBinder token = new Binder();
+        IBinder token = newActivityToken();
         BackStack.push(token, resultTo, who, request);
         IBinder assist = new Binder();
         IBinder shareable = new Binder();

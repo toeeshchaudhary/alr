@@ -3275,6 +3275,20 @@ fn frame_directories_are_private_and_follow_sysroot_identity() {
 
 /// `alr framework activity <apk> [--activity <class>]`: boot real ActivityThread via
 /// MiniRuntime and launch the APK's launcher Activity with real framework.jar.
+/// Why an app died, from its log: the innermost cause of the last crash in it, else its last errors.
+fn crash_reason(logs: &[String]) -> String {
+    let cut = |s: &str| s.chars().take(400).collect::<String>();
+    let crash = logs.iter().rev().find(|l| ["FATAL EXCEPTION", "MiniRuntime failed", "Fatal signal"].iter().any(|k| l.contains(k)));
+    if let Some(line) = crash {
+        let cause = line.rfind("Caused by: ").map_or(line.as_str(), |i| &line[i + "Caused by: ".len()..]);
+        // The exception and the first place it came from.
+        return cut(&cause.splitn(3, " at ").take(2).map(str::trim).collect::<Vec<_>>().join(" at "));
+    }
+    let errors: Vec<_> = logs.iter().rev().filter(|l| l.split_whitespace().nth(1) == Some("E")
+        && !l.contains("fsetxattr failed") && !l.contains("cutils-trace")).take(3).map(|l| cut(l)).collect();
+    if errors.is_empty() { "nothing in its log says why".into() } else { errors.into_iter().rev().collect::<Vec<_>>().join("\n  ") }
+}
+
 fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed: Option<&AppRecord>) -> Result<(), String> {
     let mut audio = false;
     let mut host_network = false;
@@ -3401,13 +3415,13 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     for entry in fs::read_dir(&fwdir).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n|
-            n.strip_prefix("split-").and_then(|n| n.strip_suffix(".apk"))
-                .is_some_and(|n| n.parse::<usize>().is_ok())) {
+            (n.starts_with("split_") || n.starts_with("split-")) && n.ends_with(".apk")) {
             fs::remove_file(path).map_err(|e| e.to_string())?;
         }
     }
-    for (index, split) in set.splits.iter().enumerate() {
-        fs::copy(&split.path, fwdir.join(format!("split-{index}.apk")))
+    let staged = compile::staged_names(&set);
+    for (split, name) in set.splits.iter().zip(&staged[1..]) {
+        fs::copy(&split.path, fwdir.join(name))
             .map_err(|e| format!("stage split {}: {e}", split.path))?;
     }
     fs::copy(apk, fwdir.join("app.apk")).map_err(|e| format!("copy apk: {e}"))?;
@@ -3420,7 +3434,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     if installed.is_some() && compile::enabled(sysroot) {
         let files: Vec<PathBuf> = set.all_apks().map(|a| PathBuf::from(&a.path)).collect();
         // Installed before there was a compiler, or the framework changed: ready for the next launch.
-        if !compile::stage(sysroot, &app_dir(&alr_root(), &pkg), &files, &fwdir) { compile::in_background(&pkg); }
+        if !compile::stage(sysroot, &app_dir(&alr_root(), &pkg), &files, &staged, &fwdir) { compile::in_background(&pkg); }
     }
     // Extract the APK's native libs for the sysroot's ABI so LoadedApk.findLibrary finds them.
     // ALR_NATIVE_ABI=arm64-v8a on an x86-64 sysroot extracts the app's ARM64 libraries for the
@@ -3999,7 +4013,8 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
     let _ = fs::remove_file(&sockpath);
     let _ = fs::write(sysroot.join("data/fw-logs.txt"), logs.join("\n"));
     let (stdout, stderr, iso) = res.map_err(|e| {
-        format!("app_process64 probe failed: {e}; logd tail: {}", logs.join(" | "))
+        let log = std::env::var("ALR_REGISTRY_LOG").unwrap_or_else(|_| sysroot.join("data/fw-logs.txt").display().to_string());
+        format!("the app stopped: {}\n  {e}\n  full log: {log}", crash_reason(&logs))
     })?;
     let custom = custom_jar.is_some();
     let probe_lines: Vec<&String> = logs
@@ -4650,6 +4665,16 @@ fn qemu_cpu_defaults_to_a76_and_respects_overrides() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_is_told_in_one_line() {
+        let log = |l: &[&str]| crash_reason(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(log(&["1 E x early", "1 E ALRMini MiniRuntime failed (pid 16) a.B  at c.d(E:1) Caused by: f.G  at h.i(J:2)  ... 4 more \
+Caused by: java.lang.NullPointerException: no entry  at k.l(M:3)  at n.o(P:4)  ... 19 more", "1 I Process Sending signal"]),
+            "java.lang.NullPointerException: no entry at k.l(M:3)");
+        assert_eq!(log(&["1 E libc fsetxattr failed to set", "1 I a fine", "1 E b broke"]), "1 E b broke");
+        assert_eq!(log(&["1 I a fine"]), "nothing in its log says why");
+    }
 
     #[test]
     fn log_packets_become_lines() {

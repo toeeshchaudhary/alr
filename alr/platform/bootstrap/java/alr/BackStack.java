@@ -37,6 +37,7 @@ final class BackStack {
 
     static synchronized void push(IBinder token, IBinder resultTo, String who, int request) {
         stack.add(new Entry(token, resultTo, who, request));
+        hearRecreate();
         for (Entry e : stack) if (e.finished) destroyLater(e); // was kept as the last one
     }
 
@@ -218,8 +219,85 @@ final class BackStack {
      */
     static void start(Activity a) throws Exception {
         perform(a, "performStart", new Class<?>[] {String.class}, "alr");
-        new Instrumentation().callActivityOnPostCreate(a, null);
+        Entry e = find(a);
+        Object record = e == null ? null : record(e.token);
+        android.os.Bundle saved = record == null ? null : (android.os.Bundle) field(record, "state").get(record); // only after recreate()
+        if (saved != null) new Instrumentation().callActivityOnRestoreInstanceState(a, saved);
+        new Instrumentation().callActivityOnPostCreate(a, saved);
         resume(a);
+        if (saved != null) field(record, "state").set(record, null);
+    }
+
+    private static boolean hearing;
+
+    /** Activity.recreate() is a message to ActivityThread's handler, whose own answer needs an activity it started. */
+    private static void hearRecreate() {
+        if (hearing) return;
+        hearing = true;
+        try {
+            Object handler = field(thread(), "mH").get(thread());
+            int recreate = handler.getClass().getField("RELAUNCH_ACTIVITY").getInt(null);
+            Field callback = android.os.Handler.class.getDeclaredField("mCallback");
+            callback.setAccessible(true);
+            callback.set(handler, (android.os.Handler.Callback) m -> {
+                if (m.what != recreate) return false;
+                recreate((IBinder) m.obj);
+                return true;
+            });
+        } catch (Throwable t) { Log.w(TAG, "recreate() will do nothing: " + t); }
+    }
+
+    /** The activity goes, with its state saved, and a new one takes its place; show() starts that as any other. */
+    private static void recreate(IBinder token) {
+        try {
+            Entry e;
+            synchronized (BackStack.class) { e = find(token); }
+            Object record = record(token);
+            Activity a = activity(record);
+            if (e == null || e.finished || a == null || a.isFinishing()) return;
+            if (a instanceof android.app.NativeActivity) { // its window and input belong to the running one
+                Log.i(TAG, "recreate() ignored for " + a.getClass().getName());
+                return;
+            }
+            if (!e.started && top() == token) show(a); // asked for in onCreate: a phone starts it first
+            if (e.finished) return;
+            pause(e);
+            field(record, "paused").setBoolean(record, true);
+            field(record, "stopped").setBoolean(record, !e.started);
+            field(record, "mPreserveWindow").setBoolean(record, false);
+            if (e.started) field(record, "state").set(record, null); // else it still has what was saved before
+            View decor = a.getWindow().peekDecorView();
+            if (decor != null) SurfaceFeed.forget(decor);
+            e.started = e.resumed = false;
+            for (Method m : thread().getClass().getDeclaredMethods()) {
+                if (!m.getName().equals("handleRelaunchActivityInner")) continue;
+                m.setAccessible(true);
+                m.invoke(thread(), record, null, null, Class.forName("android.app.servertransaction.PendingTransactionActions")
+                        .getConstructor().newInstance(), false, field(record, "overrideConfig").get(record),
+                        field(record, "mActivityWindowInfo").get(record), "recreate");
+                break;
+            }
+            detach(decor);
+            Log.i(TAG, "activity recreated: " + a.getClass().getName());
+            DecorLoop.request();
+        } catch (Throwable t) {
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause; // the app's own, as on a phone
+            Log.e(TAG, "activity recreate failed", cause);
+        }
+    }
+
+    private static Field field(Object of, String name) throws NoSuchFieldException {
+        Field f = of.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
+    }
+
+    private static void detach(View decor) throws Exception {
+        if (decor == null || !decor.isAttachedToWindow()) return; // by MiniRuntime.attachDecor
+        Method detach = View.class.getDeclaredMethod("dispatchDetachedFromWindow");
+        detach.setAccessible(true);
+        detach.invoke(decor);
     }
 
     private static void destroy(Entry e) {
@@ -243,11 +321,7 @@ final class BackStack {
                 m.invoke(thread(), record, true, false, "finish");
                 break;
             }
-            if (decor != null && decor.isAttachedToWindow()) { // by MiniRuntime.attachDecor
-                Method detach = View.class.getDeclaredMethod("dispatchDetachedFromWindow");
-                detach.setAccessible(true);
-                detach.invoke(decor);
-            }
+            detach(decor);
             Log.i(TAG, "activity finished: " + a.getClass().getName());
         } catch (Throwable t) { Log.e(TAG, "activity destroy failed", t); }
     }

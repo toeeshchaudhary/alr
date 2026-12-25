@@ -483,9 +483,9 @@ final class SystemStubs {
     static void deliver(Intent intent, IBinder resultTo, int code, String resultData, Bundle extras, String caller) {
         ServiceBinding.broadcast(intent, caller, code, resultData, extras);
         List<IBinder> targets = new ArrayList<>();
-        String only = intent.getPackage() != null ? intent.getPackage()
-                : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
-        for (Registered r : receivers.values()) {
+        String only = intent.getPackage();
+        // One sent to a component by name is for that component alone.
+        if (intent.getComponent() == null) for (Registered r : receivers.values()) {
             if (only != null && !only.equals(r.owner)) continue;
             if (r.filter.match(intent.getAction(), intent.getType(), intent.getScheme(), intent.getData(),
                     intent.getCategories(), "ALR") >= 0) targets.add(r.receiver);
