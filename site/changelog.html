@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ALR changelog</title>
+<meta name="description" content="What changed in ALR, day by day.">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#ff4b1f">
+<link rel="icon" href="icon.svg?2"><link rel="preload" href="font/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css?14">
+</head><body class="log">
+<!-- Newest day first. Every commit adds its line here, in the same commit: see CLAUDE.md. -->
+<nav><a class="logo" href="./"><svg viewBox="8 0 2593 688" role="img" aria-label="ALR"><g id="alr"><path d="M8 688 341 0H613L946 688H681L629 562H315L263 688Z"/><rect class="card" x="374" y="116" width="206" height="350" rx="34" transform="rotate(14 477 291)"/><path transform="translate(1000)" d="M0 688V0H247V499H693V688Z"/><path transform="translate(1757)" d="M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z"/></g></svg></a><a href="./">Home</a><a href="https://github.com/toeeshchaudhary/alr">GitHub</a></nav>
+<main>
+<header><h1>Changelog</h1><p>ALR is version 0.1 and changes most days. Numbers come from one computer: Ryzen 3 3300X, GTX 1060.</p></header>
+<section class="day"><h2>25 December 2026</h2><div><h3>Site</h3><ul>
+ <li>This changelog.</li>
+</ul></div></section>
+<section class="day"><h2>23 December 2026</h2><div><p class="sum">Google Play, and 267 of 276 F-Droid apps</p><h3>Apps</h3><ul>
+ <li>Google Play signs in, searches, downloads and installs. Tried with one free app so far.</li>
+ <li>267 of 276 F-Droid apps start and draw, up from 236 earlier the same day.</li>
+ <li>F-Droid from the terminal: <code>alr search</code>, <code>show</code>, <code>install</code> and <code>update</code>. F-Droid's own app can install too, after ALR asks you.</li>
+ <li>YouTube plays video with sound. Google stops playback after about 40 seconds.</li>
+ <li>Apps can open and save files through the desktop's dialog, share, open links, post notifications, and run alarms and jobs.</li>
+ <li>ALR asks when an app wants notifications or media access, and remembers a yes.</li>
+ <li>Windows turn when an app asks for it and keep the shape of the picture.</li>
+</ul><h3>Speed</h3><ul>
+ <li>Zenless Zone Zero went from about 30 to 45 fps in its open world, at 1080p on highest settings.</li>
+ <li>Showing a frame no longer waits for the GPU.</li>
+ <li>Games no longer freeze for up to two seconds while they save.</li>
+ <li>Windows are drawn when they change, up to 60 times a second, and sit nearly idle otherwise.</li>
+ <li>Phone texture formats are decoded on the GPU.</li>
+ <li>Tachyon keeps more of the phone's registers in real ones and reuses the code of finished threads.</li>
+</ul><h3>Setup</h3><ul>
+ <li><code>scripts/setup.sh</code> does the whole setup.</li>
+ <li><code>alr config</code> changes settings for every app or for one.</li>
+</ul><h3>Site</h3><ul>
+ <li>This site went online, with a new logo.</li>
+</ul></div></section>
+<section class="day"><h2>22 December 2026</h2><div><p class="sum">Zenless Zone Zero reaches its open world</p><h3>Apps</h3><ul>
+ <li>The first big ARM-only game gets through its login and into the world.</li>
+ <li>Code that an app writes and then runs is translated too.</li>
+ <li>Dialogs and popups are drawn and take input. WebView pages work inside apps.</li>
+ <li>Saved logins survive a restart.</li>
+</ul><h3>Desktop</h3><ul>
+ <li>Keyboard, mouse and gamepad mapping, with an editor on F1 and F2.</li>
+ <li>A frame rate overlay, when MangoHud is installed.</li>
+ <li>Sounds playing at the same time are mixed.</li>
+</ul><h3>Speed</h3><ul>
+ <li>Shaders compile next to the game instead of holding it up.</li>
+</ul></div></section>
+<section class="day"><h2>21 December 2026</h2><div><p class="sum">ARM apps in translation</p><h3>Apps</h3><ul>
+ <li>Eleven F-Droid apps and Torch Client became the first fixed set of real apps ALR is tested with.</li>
+ <li>Java apps take touch and keyboard input in a live window, in the shape of a phone.</li>
+ <li>Groundwork for Google services, through microG.</li>
+</ul><h3>Speed</h3><ul>
+ <li>Tachyon turns many more ARM instructions straight into x86, and is checked against QEMU.</li>
+</ul></div></section>
+<section class="day"><h2>17 to 20 December 2026</h2><div><p class="sum">From nothing to a window</p><h3>Apps</h3><ul>
+ <li>ALR's first commit, on 17 December.</li>
+ <li>APK signatures are checked before anything is installed.</li>
+ <li>Apps run on the real Android 16 runtime, then on its real framework, each in a sandbox of its own.</li>
+ <li>The first F-Droid app opens in a Wayland window, on 18 December.</li>
+</ul></div></section>
+</main>
+<footer><div><p>Version 0.1, under development. Apache 2.0. ALR is not affiliated with Google or with the makers of the apps named here.</p><a href="./">Home</a><a href="https://github.com/toeeshchaudhary/alr/commits/main">Every commit</a><a href="https://github.com/toeeshchaudhary/alr/issues">Report a problem</a></div></footer>
+</body></html>

@@ -23,3 +23,6 @@ dist/
 
 # Generated from the Java CPU benchmark fixture
 /scripts/dbtbench/out/
+
+# Local instructions for coding agents
+/CLAUDE.md

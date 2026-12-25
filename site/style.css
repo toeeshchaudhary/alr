@@ -85,3 +85,9 @@ footer div{display:flex;flex-wrap:wrap;gap:14px 34px;font-weight:650;font-size:1
 .go .hold{grid-template-columns:minmax(0,1fr);gap:2.5svh;align-content:center}.kit{order:-1;height:36svh;justify-self:end}.go .side{margin-top:0}.go h2{position:absolute;top:92px;font-size:11vw;width:min-content;letter-spacing:-.05em}.go.run .hold{padding-block:84px 14px;align-content:space-between}
 .word{font-size:min(9.6cqw,4.9svh)}.term{padding-left:14px;gap:10px;min-height:58px}.term code{font-size:13.5px;line-height:1.35;white-space:normal;overflow-wrap:anywhere;padding:8px 0}.term i{width:66px;font-size:15px}.note{font-size:15px;line-height:1.35;padding:8px 0 10px}.all{margin-top:1.4svh}}
 @media(max-width:860px) and (max-height:760px){.gl header{padding-top:78px}.gl h1{font-size:13vw}.gl .say{margin-top:10px}.gl .say p{font-size:15.5px;line-height:1.35;background:var(--hot);box-shadow:0 0 0 8px var(--hot);max-width:none}.kit{height:31svh}}
+
+/* changelog.html */
+.log{background:#fff}.log header{height:auto;background:var(--hot);padding:clamp(110px,17svh,190px) var(--x) clamp(34px,4vw,60px)}.log h1{font-size:min(11.5vw,190px);margin-left:-.04em}.log header p{margin-top:28px;font-size:19px;font-weight:550}
+.day{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:20px 5vw;padding:clamp(40px,5vw,84px) var(--x);border-bottom:1px solid #cdc3bf}.day h2{font-size:clamp(28px,3vw,52px);line-height:1}.day>div{max-width:68ch}
+.sum{font-weight:750;font-size:clamp(20px,1.7vw,27px);line-height:1.25;margin-bottom:30px}.day h3{font-size:19px;letter-spacing:-.02em;line-height:1.2;margin:30px 0 10px}.day h3:first-child,.sum+h3{margin-top:0}.day ul{margin:0;padding-left:1.1em}.day li{margin:7px 0}.day li::marker{color:var(--hot)}.day code{font-size:.9em}
+@media(max-width:860px){.day{grid-template-columns:minmax(0,1fr)}}
