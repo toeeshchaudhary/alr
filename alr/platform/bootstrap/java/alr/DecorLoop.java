@@ -42,7 +42,9 @@ final class DecorLoop {
     private static Bitmap bitmap;
     private static int[] shown, spare; // pixels of the last frame written; null when that was not a decor frame
     private static ByteBuffer file;
-    private static final boolean HEADLESS = "1".equals(System.getenv("ALR_FORCE_INTERACTIVE"));
+    // ALR_NO_PICTURE=1: no frame.png after the first, which takes 50 ms and would spoil a measurement.
+    private static final boolean HEADLESS = "1".equals(System.getenv("ALR_FORCE_INTERACTIVE"))
+            && !"1".equals(System.getenv("ALR_NO_PICTURE"));
     private static long lastPng;
     private static boolean pictured; // the picture shows the current frame
     private static int dumps;

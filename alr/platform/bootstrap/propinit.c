@@ -20,7 +20,12 @@ static void add(const char* n, unsigned nl, const char* v, unsigned vl) {
     }
 }
 static void addz(const char* n, const char* v) { add(n, slen(n), v, slen(v)); }
-static void load_props(const char* path) {
+static int has_prefix(const char* s, const char* prefix) {
+    while (*prefix && *s == *prefix) { s++; prefix++; }
+    return !*prefix;
+}
+// `only`: load just the names that start with it; 0 loads all.
+static void load_props(const char* path, const char* only) {
     void* f = fopen(path, "re");
     if (!f) { char b[200]; int k = snprintf(b, sizeof b, "no %s\n", path); write(logfd, b, k); return; }
     char line[1024];
@@ -32,6 +37,7 @@ static void load_props(const char* path) {
         for (unsigned i = 0; i < len; i++) if (line[i] == '=') { eq = &line[i]; break; }
         if (!eq) continue;
         *eq = 0;
+        if (only && !has_prefix(line, only)) continue;
         char* val = eq + 1;
         add(line, slen(line), val, slen(val));
     }
@@ -82,10 +88,12 @@ int JNI_OnLoad(JavaVM_* vm, void* reserved) {
     // Let Choreographer schedule callbacks on the Looper timer instead.
     addz("debug.choreographer.vsync", "false");
     // everything from the image's build.prop files
-    load_props("/system/build.prop");
-    load_props("/vendor/build.prop");
-    load_props("/product/build.prop");
-    load_props("/system_ext/build.prop");
+    load_props("/system/build.prop", 0);
+    load_props("/vendor/build.prop", 0);
+    // How ART must run to match the image's precompiled framework: which garbage collector. The rest of
+    // these files is the emulator's identity and features ALR does not have.
+    load_props("/product/etc/build.prop", "ro.dalvik.");
+    load_props("/system_ext/etc/build.prop", "ro.dalvik.");
     addz("sys.boot_completed", "1");
     close(logfd);
     return 0x00010006;

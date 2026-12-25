@@ -45,7 +45,12 @@ static void addz(const char* n, const char* v) {
     if (r != 0) slog2("addfail", n, r);
 }
 #include "identity.h"
-static void load_props(const char* path) {
+static int has_prefix(const char* s, const char* prefix) {
+    while (*prefix && *s == *prefix) { s++; prefix++; }
+    return !*prefix;
+}
+// `only`: load just the names that start with it; 0 loads all.
+static void load_props(const char* path, const char* only) {
     void* f = fopen(path, "re");
     if (!f) { slog("no "); slog(path); slog("\n"); return; }
     char line[1024];
@@ -57,6 +62,7 @@ static void load_props(const char* path) {
         for (unsigned i = 0; i < len; i++) if (line[i] == '=') { eq = &line[i]; break; }
         if (!eq) continue;
         *eq = 0;
+        if (only && !has_prefix(line, only)) continue;
         addz(line, eq + 1);
     }
     fclose(f);
@@ -122,8 +128,12 @@ int JNI_OnLoad(void* vm, void* reserved) {
     addz("ro.hardware.gralloc", "ranchu");
     // PropServ recreates the property area on every framework launch.
     addz("debug.choreographer.vsync", "false");
-    load_props("/system/build.prop");
-    load_props("/vendor/build.prop");
+    load_props("/system/build.prop", 0);
+    load_props("/vendor/build.prop", 0);
+    // How ART must run to match the image's precompiled framework: which garbage collector. The rest of
+    // these files is the emulator's identity and features ALR does not have.
+    load_props("/product/etc/build.prop", "ro.dalvik.");
+    load_props("/system_ext/etc/build.prop", "ro.dalvik.");
     addz("sys.boot_completed", "1");
     unlink("/dev/socket/property_service");
     int s = socket(1, 1, 0);

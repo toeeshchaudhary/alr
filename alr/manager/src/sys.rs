@@ -38,6 +38,7 @@ const PR_SET_SECCOMP: c_int = 22;
 const SECCOMP_MODE_FILTER: c_ulong = 2;
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
@@ -410,7 +411,7 @@ const BLOCKED_X86_64: &[(&str, u32)] = &[
     ("ptrace", 101), ("kexec_load", 246), ("reboot", 169), ("swapon", 167),
     ("swapoff", 168), ("init_module", 175), ("finit_module", 313), ("delete_module", 176),
     ("add_key", 248), ("request_key", 249), ("keyctl", 250), ("bpf", 321),
-    ("perf_event_open", 298), ("userfaultfd", 323), ("pivot_root", 155), ("chroot", 161),
+    ("perf_event_open", 298), ("pivot_root", 155), ("chroot", 161),
     ("acct", 163), ("settimeofday", 164), ("clock_settime", 227), ("sethostname", 170),
     ("setdomainname", 171), ("syslog", 103), ("kcmp", 312), ("process_vm_readv", 310),
     ("process_vm_writev", 311), ("io_uring_setup", 425), ("personality", 135),
@@ -422,12 +423,18 @@ const BLOCKED_AARCH64: &[(&str, u32)] = &[
     ("ptrace", 117), ("kexec_load", 104), ("reboot", 142), ("swapon", 224),
     ("swapoff", 225), ("init_module", 105), ("finit_module", 273), ("delete_module", 106),
     ("add_key", 217), ("request_key", 218), ("keyctl", 219), ("bpf", 280),
-    ("perf_event_open", 241), ("userfaultfd", 282), ("pivot_root", 41), ("chroot", 51),
+    ("perf_event_open", 241), ("pivot_root", 41), ("chroot", 51),
     ("acct", 89), ("settimeofday", 170), ("clock_settime", 112), ("sethostname", 161),
     ("setdomainname", 162), ("syslog", 116), ("kcmp", 272), ("process_vm_readv", 270),
     ("process_vm_writev", 271), ("io_uring_setup", 425), ("personality", 92),
     ("quotactl", 60),
 ];
+
+/// ART's compacting collector, the one Android's precompiled framework is built for, moves objects with
+/// userfaultfd. It is allowed only with UFFD_USER_MODE_ONLY: without that flag it can also hold up the
+/// kernel's own accesses, which exploits use.
+const USERFAULTFD: u32 = if cfg!(target_arch = "aarch64") { 282 } else { 323 };
+const UFFD_USER_MODE_ONLY: u32 = 1;
 
 fn blocked_table() -> &'static [(&'static str, u32)] {
     if cfg!(target_arch = "aarch64") {
@@ -487,9 +494,14 @@ pub fn apply_limits_and_seccomp() -> SandboxLimits {
         }
         let table = blocked_table();
         let n = table.len();
-        let mut prog: Vec<SockFilter> = Vec::with_capacity(n + 3);
+        let mut prog: Vec<SockFilter> = Vec::with_capacity(n + 8);
         // load seccomp_data.nr
         prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 });
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 4, k: USERFAULTFD });
+        prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 16 }); // seccomp_data.args[0], low half
+        prog.push(SockFilter { code: BPF_JMP_JSET_K, jt: 0, jf: 1, k: UFFD_USER_MODE_ONLY });
+        prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+        prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | 1 }); // EPERM
         for (i, (_name, nr)) in table.iter().enumerate() {
             // jump to the final RET_ERRNO when this syscall matches
             let jt = (n - i) as u8;
@@ -1056,6 +1068,28 @@ mod tests {
     #[test]
     fn kernel_binderfs_detection_does_not_panic() {
         let _ = kernel_supports_binderfs();
+    }
+
+    #[test]
+    fn userfaultfd_is_allowed_in_user_mode_only() {
+        // In a child: the filter and the limits stay with a process for good.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let filtered = apply_limits_and_seccomp().seccomp_filter;
+            let call = |flags: libc::c_int| unsafe {
+                *libc::__errno_location() = 0;
+                (libc::syscall(USERFAULTFD as libc::c_long, flags | libc::O_CLOEXEC), *libc::__errno_location())
+            };
+            let (whole, denied) = call(0);
+            let (user, errno) = call(UFFD_USER_MODE_ONLY as libc::c_int);
+            let ptrace = unsafe { libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0) }; // the rest of the list still works
+            let ok = filtered && whole == -1 && denied == libc::EPERM && ptrace == -1
+                && (user >= 0 || errno == libc::ENOSYS); // a kernel without it
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
     }
 
     #[test]

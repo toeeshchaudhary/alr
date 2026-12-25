@@ -10,7 +10,12 @@
 <nav><a class="logo" href="./"><svg viewBox="8 0 2593 688" role="img" aria-label="ALR"><g id="alr"><path d="M8 688 341 0H613L946 688H681L629 562H315L263 688Z"/><rect class="card" x="374" y="116" width="206" height="350" rx="34" transform="rotate(14 477 291)"/><path transform="translate(1000)" d="M0 688V0H247V499H693V688Z"/><path transform="translate(1757)" d="M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z"/></g></svg></a><a href="./">Home</a><a href="https://github.com/toeeshchaudhary/alr">GitHub</a></nav>
 <main>
 <header><h1>Changelog</h1><p>ALR is version 0.1 and changes most days. Numbers come from one computer: Ryzen 3 3300X, GTX 1060.</p></header>
-<section class="day"><h2>25 December 2026</h2><div><h3>Site</h3><ul>
+<section class="day"><h2>25 December 2026</h2><div><h3>Apps</h3><ul>
+ <li>Apps start in about half the time. ALR now uses the framework code that Android ships already compiled, instead of working it out again at every launch. In five F-Droid apps the first picture came after 1.2 seconds instead of 2.2, and each redraw took about a quarter less time.</li>
+ <li>The sandbox lets apps use one more system call, <code>userfaultfd</code>, because that code needs it. Only its restricted form is allowed.</li>
+</ul><h3>Tools</h3><ul>
+ <li>A frame benchmark makes the same swipes in every app and reports launch time, draw time and frame pacing, so speed work can aim at all apps instead of one.</li>
+</ul><h3>Site</h3><ul>
  <li>This changelog.</li>
 </ul></div></section>
 <section class="day"><h2>23 December 2026</h2><div><p class="sum">Google Play, and 267 of 276 F-Droid apps</p><h3>Apps</h3><ul>
