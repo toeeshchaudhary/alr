@@ -34,9 +34,10 @@ alr run net.gsantner.markor     # opens in a window
 
 ![Zenless Zone Zero in ALR, open world at 1080p](site/img/zzz.webp)
 
-On 23 December 2026, 267 of 276 apps from F-Droid's categories started, drew and stayed up through some seconds of
-swipes and taps. The nine others need a camera, a flash, sound (off in the test) or another app, have no screen of their
-own, or lack a class they use. Not every feature of each app has been tried.
+On 26 December 2026, 378 of 396 apps from F-Droid started, drew and stayed up through some seconds of swipes and taps.
+Ten others close themselves, most because the test refuses them a permission such as the camera. Eight stop: they need
+a flash or Bluetooth, have no screen of their own, lack a class they use, or got closed by one of the test's taps.
+Not every feature of each app has been tried.
 
 ## Set up
 

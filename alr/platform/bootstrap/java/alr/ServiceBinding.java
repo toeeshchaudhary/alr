@@ -492,6 +492,14 @@ final class ServiceBinding {
         }
     }
 
+    /** Whether a service of the app runs on its own: the app has something to do without a window. */
+    static boolean working() {
+        synchronized (RECORDS) {
+            for (Record r : RECORDS.values()) if (r.started && SystemStubs.pkg.equals(r.info.packageName)) return true;
+        }
+        return false;
+    }
+
     /** stopService(), or stopSelf(startId): then only the latest start stops the service. */
     private static boolean stop(ServiceInfo info, int startId) {
         if (info == null) return false;

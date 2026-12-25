@@ -263,6 +263,8 @@ public class MiniRuntime {
         return main;
     }
     /** Manifest providers of every hosted package, keyed "package/class" (served to PackageManager.getProviderInfo). */
+    /** Those whose authority belongs to another one: only found by their class. */
+    private static final java.util.Map<String, ProviderInfo> shadowedProviders = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.Map<String, ProviderInfo> hostedProviders =
             new java.util.concurrent.ConcurrentHashMap<>();
     /** The app's providers that belong in its other processes. */
@@ -862,6 +864,14 @@ public class MiniRuntime {
         if (VENDING_PACKAGE.equals(requested)) return vendingPackageInfo();
         if (isWebViewPackage(requested)) return webViewPackageInfo();
         return Packages.info(requested);
+    }
+
+    /** Whether WebView's own code is asking. It wants to know about the app it is in, by the name the app's context
+     *  gives, and does without checks: browsers pass themselves off as another one there. */
+    private static boolean forWebView() {
+        for (StackTraceElement e : new Throwable().getStackTrace())
+            if (e.getClassName().startsWith("org.chromium.base.")) return true;
+        return false;
     }
 
     static ApplicationInfo applicationInfoFor(String requested, String pkg, String apk) {
@@ -1638,7 +1648,8 @@ public class MiniRuntime {
                     }
                     if (providerInfoTxn >= 0 && code == providerInfoTxn) {
                         android.content.ComponentName cn = data.readTypedObject(android.content.ComponentName.CREATOR);
-                        ProviderInfo found = cn == null ? null : hostedProviders.get(cn.getPackageName() + "/" + cn.getClassName());
+                        String key = cn == null ? "" : cn.getPackageName() + "/" + cn.getClassName();
+                        ProviderInfo found = hostedProviders.getOrDefault(key, shadowedProviders.get(key));
                         reply.writeNoException();
                         reply.writeTypedObject(found, 0);
                         return true;
@@ -1677,6 +1688,11 @@ public class MiniRuntime {
                         data.readLong();
                         data.readInt();
                         PackageInfo pi = packageInfoFor(requested, pkg, apk);
+                        if (pi == null && forWebView()) { // the app's context goes by another name there
+                            pi = makeHostedPackageInfo(pkg, apk);
+                            pi.packageName = requested;
+                        }
+                        if (pi == null) Log.i(TAG, "no package " + requested);
                         reply.writeNoException();
                         reply.writeTypedObject(pi, 0);
                         return true;
@@ -2170,7 +2186,7 @@ public class MiniRuntime {
             if (own.length() == 0) Log.w(TAG, "provider " + p.name + " skipped, its name is taken: " + p.authority);
             if (own.length() == 0) { // not started, but the app can still look it up (androidx.startup does)
                 p.applicationInfo = lookupApp;
-                hostedProviders.put(pkg + "/" + p.name, p);
+                shadowedProviders.put(pkg + "/" + p.name, p);
                 return true;
             }
             p.authority = own.toString();
@@ -2255,6 +2271,12 @@ public class MiniRuntime {
         String cls = target == null || target.getComponent() == null ? ServiceBinding.ownActivity(target) : target.getComponent().getClassName();
         if (cls != null && cls.startsWith(".")) cls = launchPkg + cls;
         if (cls != null && !cls.contains(".")) cls = launchPkg + "." + cls;
+        if (LiveWallpaper.asked(target)) {
+            cls = LiveWallpaper.ACTIVITY;
+            ActivityInfo ai = new ActivityInfo();
+            ai.theme = android.R.style.Theme_Black_NoTitleBar_Fullscreen;
+            hostedActivities.putIfAbsent(cls, ai);
+        }
         if (cls != null && hostedActivities.containsKey(cls)) {
             Log.i(TAG, "startActivity -> " + cls);
             if (cls.contains("Crash") && target.getExtras() != null) {

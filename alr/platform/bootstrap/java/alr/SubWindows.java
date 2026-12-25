@@ -68,7 +68,7 @@ final class SubWindows {
 
     /** Whether there are windows over `decor`, or were at the last frame. */
     static boolean any(View decor) {
-        return !windows.isEmpty() || !find(decor).isEmpty();
+        return Toasts.drawn() || !windows.isEmpty() || !find(decor).isEmpty();
     }
 
     /** Find and lay out the windows over `decor` in a w x h frame. */
@@ -230,6 +230,7 @@ final class SubWindows {
             win.root.draw(canvas);
             canvas.restoreToCount(save);
         }
+        Toasts.draw(canvas, canvas.getWidth(), canvas.getHeight());
     }
 
     private static Win focusTarget() {

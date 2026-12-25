@@ -917,7 +917,7 @@ final class SystemStubs {
                     return true;
                 }
                 default:
-                    return Desktop.notificationCall(m, data, reply);
+                    return Toasts.call(m, data, reply) || Desktop.notificationCall(m, data, reply);
             }
         });
     }

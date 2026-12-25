@@ -23,19 +23,49 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * AccountManager. The accounts live in microG's own data, which ALR attaches only to microG's sign-in screen and
- * to Google's Play Store (ALR_ACCOUNTS says where). Every other app is told that there are none.
- * Tokens come from microG's authenticator; nothing here talks to Google or logs a secret.
+ * AccountManager. Google's accounts live in microG's own data, which ALR attaches only to microG's sign-in screen and
+ * to Google's Play Store (ALR_ACCOUNTS says where). Every other app is told that there are none, and has only the
+ * accounts of the kinds it brings an authenticator for, in its own data.
+ * Tokens come from the authenticators; nothing here talks to Google or logs a secret.
  */
 final class Accounts implements SystemStubs.Handler {
     private static final String TAG = "ALRAccounts", GOOGLE = "com.google";
     private static final String DIR = System.getenv("ALR_ACCOUNTS");
     private static final int VISIBLE = 1;
 
-    private final JSONArray accounts = load();
-    private final List<IBinder> waiting = new ArrayList<>();
-    private IBinder authenticator;
-    private boolean binding;
+    private JSONArray accounts;
+
+    /** An authenticator service, bound when first needed. */
+    private static final class Service {
+        final ComponentName name;
+        final boolean own;
+        IBinder binder;
+        boolean binding;
+        Service(ComponentName name, boolean own) { this.name = name; this.own = own; }
+    }
+    private final Service google = new Service(new ComponentName(MiniRuntime.GMS_PACKAGE, "org.microg.gms.auth.loginservice.GoogleLoginService"), false);
+    private Map<String, Service> own;
+
+    /** The kinds of account the app has authenticators for. */
+    private synchronized Map<String, Service> own() {
+        if (own != null) return own;
+        Map<String, Service> found = new HashMap<>();
+        if (DIR == null) for (android.content.pm.ServiceInfo s : MiniRuntime.hostedServices.values()) {
+            int xml = s.metaData == null ? 0 : s.metaData.getInt(AccountManager.AUTHENTICATOR_META_DATA_NAME);
+            if (xml == 0) continue;
+            android.content.res.Resources res = app().getResources();
+            try (android.content.res.XmlResourceParser x = res.getXml(xml)) {
+                while (x.next() != org.xmlpull.v1.XmlPullParser.START_TAG) if (x.getEventType() == org.xmlpull.v1.XmlPullParser.END_DOCUMENT) break;
+                android.content.res.TypedArray a = res.obtainAttributes(x, new int[] {android.R.attr.accountType});
+                String type = a.getString(0);
+                a.recycle();
+                if (type != null && !type.equals(GOOGLE)) found.put(type, new Service(new ComponentName(s.packageName, s.name), true));
+            } catch (Exception e) { Log.w(TAG, "authenticator " + s.name + ": " + e); }
+        }
+        return own = found;
+    }
+
+    private Service service(String type) { return DIR != null ? google : own().get(type); }
 
     /** Does this app get to the user's accounts? */
     static boolean here() { return DIR != null; }
@@ -52,27 +82,40 @@ final class Accounts implements SystemStubs.Handler {
 
     // ------------------------------------------------------------------ the store
 
-    private static File file() { return new File(DIR, "alr-accounts.json"); }
+    private static File dir() { return DIR != null ? new File(DIR) : app().getFilesDir().getParentFile(); }
+    private static android.content.Context app() {
+        try {
+            android.content.Context c = Packages.context();
+            if (c != null) return c;
+        } catch (Exception ignored) {}
+        throw new IllegalStateException("the app is not there yet");
+    }
+    private static File file() { return new File(dir(), "alr-accounts.json"); }
+
+    private synchronized JSONArray accounts() {
+        if (accounts == null) accounts = DIR == null && own().isEmpty() ? new JSONArray() : load();
+        return accounts;
+    }
 
     private static JSONArray load() {
-        if (DIR != null && file().isFile()) try {
+        if (file().isFile()) try {
             return new JSONArray(new String(Files.readAllBytes(file().toPath()), StandardCharsets.UTF_8));
         } catch (Exception e) { Log.e(TAG, "cannot read the accounts: " + e.getClass().getName()); }
         return new JSONArray();
     }
 
     private void save() throws Exception {
-        File draft = new File(DIR, "alr-accounts.new");
+        File draft = new File(dir(), "alr-accounts.new");
         Files.deleteIfExists(draft.toPath());
         Files.createFile(draft.toPath(), java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                 java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
-        Files.write(draft.toPath(), accounts.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(draft.toPath(), accounts().toString().getBytes(StandardCharsets.UTF_8));
         Files.move(draft.toPath(), file().toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private JSONObject find(Account a) {
-        for (int i = 0; a != null && i < accounts.length(); i++) {
-            JSONObject o = accounts.optJSONObject(i);
+        for (int i = 0; a != null && i < accounts().length(); i++) {
+            JSONObject o = accounts().optJSONObject(i);
             if (o.optString("name").equals(a.name) && o.optString("type").equals(a.type)) return o;
         }
         return null;
@@ -80,8 +123,8 @@ final class Accounts implements SystemStubs.Handler {
 
     private Account[] list(String type) {
         List<Account> all = new ArrayList<>();
-        for (int i = 0; i < accounts.length(); i++) {
-            JSONObject o = accounts.optJSONObject(i);
+        for (int i = 0; i < accounts().length(); i++) {
+            JSONObject o = accounts().optJSONObject(i);
             if (type == null || type.equals(o.optString("type"))) all.add(new Account(o.optString("name"), o.optString("type")));
         }
         return all.toArray(new Account[0]);
@@ -93,10 +136,10 @@ final class Accounts implements SystemStubs.Handler {
     }
 
     private boolean add(Account a, String password, Bundle data) throws Exception {
-        if (DIR == null || a == null || find(a) != null) return false;
+        if (a == null || service(a.type) == null || find(a) != null) return false;
         JSONObject o = new JSONObject().put("name", a.name).put("type", a.type).put("password", password);
         if (data != null) for (String k : data.keySet()) part(o, "data").put(k, data.getString(k));
-        accounts.put(o);
+        accounts().put(o);
         save();
         Log.i(TAG, "account added");
         changed();
@@ -104,8 +147,8 @@ final class Accounts implements SystemStubs.Handler {
     }
 
     private boolean remove(Account a) throws Exception {
-        for (int i = 0; a != null && i < accounts.length(); i++) if (accounts.optJSONObject(i) == find(a)) {
-            accounts.remove(i);
+        for (int i = 0; a != null && i < accounts().length(); i++) if (accounts().optJSONObject(i) == find(a)) {
+            accounts().remove(i);
             save();
             changed();
             return true;
@@ -118,12 +161,12 @@ final class Accounts implements SystemStubs.Handler {
             try { Packages.context().sendBroadcast(new Intent(action)); } catch (Exception e) { Log.w(TAG, "no broadcast: " + e); }
     }
 
-    // ------------------------------------------------------------------ microG's authenticator
+    // ------------------------------------------------------------------ the authenticators
 
     private interface Ask { void with(Object authenticator, Object response) throws Exception; }
 
     /** Have the authenticator do something and tell `response`, an IAccountManagerResponse. */
-    private void ask(IBinder response, Ask ask) {
+    private void ask(String type, IBinder response, Ask ask) {
         IBinder relay = SystemStubs.service("account response", "android.accounts.IAccountAuthenticatorResponse", (m, data, reply) -> {
             if (m.equals("onResult")) answer(response, data.readTypedObject(Bundle.CREATOR));
             else if (m.equals("onError")) fail(response, data.readInt(), data.readString());
@@ -132,11 +175,17 @@ final class Accounts implements SystemStubs.Handler {
         });
         new Thread(() -> {
             try {
-                IBinder a = connect();
-                if (a == null) { fail(response, AccountManager.ERROR_CODE_UNSUPPORTED_OPERATION, "no Google services here"); return; }
-                ask.with(as("android.accounts.IAccountAuthenticator", a), as("android.accounts.IAccountAuthenticatorResponse", relay));
+                Service s = service(type);
+                IBinder a = s == null ? null : connect(s);
+                if (a == null) { fail(response, AccountManager.ERROR_CODE_UNSUPPORTED_OPERATION, "nothing here for this kind of account"); return; }
+                // It answers only the system, which is who asks on a phone.
+                long self = Binder.clearCallingIdentity();
+                if (s.own) Binder.restoreCallingIdentity((long) android.os.Process.SYSTEM_UID << 32 | self & 0xffffffffL);
+                try {
+                    ask.with(as("android.accounts.IAccountAuthenticator", a), as("android.accounts.IAccountAuthenticatorResponse", relay));
+                } finally { Binder.restoreCallingIdentity(self); }
             } catch (Exception e) {
-                Log.w(TAG, "authenticator: " + e);
+                Log.w(TAG, "authenticator: " + (e.getCause() != null ? e.getCause() : e));
                 fail(response, AccountManager.ERROR_CODE_REMOTE_EXCEPTION, String.valueOf(e.getMessage()));
             }
         }, "alr-account").start();
@@ -146,24 +195,24 @@ final class Accounts implements SystemStubs.Handler {
         return Class.forName(iface + "$Stub").getMethod("asInterface", IBinder.class).invoke(null, b);
     }
 
-    private IBinder connect() throws InterruptedException {
-        synchronized (waiting) {
-            if (authenticator != null && authenticator.isBinderAlive()) return authenticator;
-            authenticator = null;
-            if (!binding) {
-                binding = ServiceBinding.bindGoogle(new Intent("android.accounts.AccountAuthenticator").setComponent(new ComponentName(
-                        MiniRuntime.GMS_PACKAGE, "org.microg.gms.auth.loginservice.GoogleLoginService")),
-                        SystemStubs.service("account connection", "android.app.IServiceConnection", (m, data, reply) -> {
-                            if (!m.equals("connected")) return false;
-                            data.readTypedObject(ComponentName.CREATOR);
-                            synchronized (waiting) { authenticator = data.readStrongBinder(); waiting.notifyAll(); }
-                            return true;
-                        }));
-                if (!binding) return null;
+    private static IBinder connect(Service s) throws InterruptedException {
+        synchronized (s) {
+            if (s.binder != null && s.binder.isBinderAlive()) return s.binder;
+            s.binder = null;
+            if (!s.binding) {
+                Intent i = new Intent(AccountManager.ACTION_AUTHENTICATOR_INTENT).setComponent(s.name);
+                IBinder connection = SystemStubs.service("account connection", "android.app.IServiceConnection", (m, data, reply) -> {
+                    if (!m.equals("connected")) return false;
+                    data.readTypedObject(ComponentName.CREATOR);
+                    synchronized (s) { s.binder = data.readStrongBinder(); s.notifyAll(); }
+                    return true;
+                });
+                s.binding = s.own ? ServiceBinding.bindOwn(i, connection) : ServiceBinding.bindGoogle(i, connection);
+                if (!s.binding) return null;
             }
-            for (long end = System.currentTimeMillis() + 30_000; authenticator == null && System.currentTimeMillis() < end;)
-                waiting.wait(1000);
-            return authenticator;
+            for (long end = System.currentTimeMillis() + 30_000; s.binder == null && System.currentTimeMillis() < end;)
+                s.wait(1000);
+            return s.binder;
         }
     }
 
@@ -231,10 +280,12 @@ final class Accounts implements SystemStubs.Handler {
                 return true;
             }
             case "getAuthenticatorTypes": {
-                Object[] types = (Object[]) java.lang.reflect.Array.newInstance(type("android.accounts.AuthenticatorDescription"), DIR == null ? 0 : 1);
-                if (DIR != null) types[0] = new android.accounts.AuthenticatorDescription(GOOGLE, MiniRuntime.GMS_PACKAGE, 0, 0, 0, 0, true);
+                List<android.accounts.AuthenticatorDescription> types = new ArrayList<>();
+                if (DIR != null) types.add(new android.accounts.AuthenticatorDescription(GOOGLE, MiniRuntime.GMS_PACKAGE, 0, 0, 0, 0, true));
+                else for (Map.Entry<String, Service> o : own().entrySet())
+                    types.add(new android.accounts.AuthenticatorDescription(o.getKey(), o.getValue().name.getPackageName(), 0, 0, 0, 0, false));
                 out.writeNoException();
-                out.writeTypedArray((android.os.Parcelable[]) types, 1);
+                out.writeTypedArray(types.toArray(new android.accounts.AuthenticatorDescription[0]), 1);
                 return true;
             }
             case "getPassword": case "getUserData": case "peekAuthToken": {
@@ -261,12 +312,12 @@ final class Accounts implements SystemStubs.Handler {
             }
             case "invalidateAuthToken": {
                 String type = in.readString(), token = in.readString();
-                for (int i = 0; i < accounts.length(); i++) {
-                    JSONObject o = accounts.getJSONObject(i), tokens = o.optJSONObject("tokens");
+                for (int i = 0; i < accounts().length(); i++) {
+                    JSONObject o = accounts().getJSONObject(i), tokens = o.optJSONObject("tokens");
                     if (tokens == null || !o.optString("type").equals(type)) continue;
                     for (Iterator<String> k = tokens.keys(); k.hasNext();) if (tokens.optString(k.next()).equals(token)) k.remove();
                 }
-                if (DIR != null) save();
+                if (accounts().length() > 0) save();
                 out.writeNoException();
                 return true;
             }
@@ -319,7 +370,7 @@ final class Accounts implements SystemStubs.Handler {
                 Account a = in.readTypedObject(Account.CREATOR);
                 String[] features = in.createStringArray();
                 out.writeNoException();
-                ask(response, (auth, r) -> auth.getClass().getMethod("hasFeatures", RESPONSE, Account.class, String[].class).invoke(auth, r, a, features));
+                ask(a == null ? null : a.type, response, (auth, r) -> auth.getClass().getMethod("hasFeatures", RESPONSE, Account.class, String[].class).invoke(auth, r, a, features));
                 return true;
             }
             case "getAuthToken": {
@@ -329,10 +380,16 @@ final class Accounts implements SystemStubs.Handler {
                 in.readBoolean(); // notifyOnAuthFailure
                 in.readBoolean(); // expectActivityLaunch
                 Bundle options = caller(in.readTypedObject(Bundle.CREATOR), uid, pid);
-                boolean known = find(a) != null;
+                JSONObject known = find(a), tokens = known == null || DIR != null ? null : known.optJSONObject("tokens");
                 out.writeNoException();
-                if (!known) fail(response, AccountManager.ERROR_CODE_BAD_ARGUMENTS, "no such account");
-                else ask(response, (auth, r) -> auth.getClass().getMethod("getAuthToken", RESPONSE, Account.class, String.class, Bundle.class)
+                if (known == null) fail(response, AccountManager.ERROR_CODE_BAD_ARGUMENTS, "no such account");
+                else if (tokens != null && !tokens.optString(type).isEmpty()) {
+                    Bundle b = new Bundle();
+                    b.putString(AccountManager.KEY_ACCOUNT_NAME, a.name);
+                    b.putString(AccountManager.KEY_ACCOUNT_TYPE, a.type);
+                    b.putString(AccountManager.KEY_AUTHTOKEN, tokens.optString(type));
+                    answer(response, b);
+                } else ask(a.type, response, (auth, r) -> auth.getClass().getMethod("getAuthToken", RESPONSE, Account.class, String.class, Bundle.class)
                         .invoke(auth, r, a, type, options));
                 return true;
             }
@@ -345,6 +402,17 @@ final class Accounts implements SystemStubs.Handler {
             case "addAccount": case "addAccountAsUser": case "startAddAccountSession": {
                 // Signing in has a window of its own.
                 IBinder response = in.readStrongBinder();
+                String type = in.readString();
+                if (own().containsKey(type) && !m.equals("startAddAccountSession")) { // the app shows its own screen for it
+                    String token = in.readString();
+                    String[] features = in.createStringArray();
+                    in.readBoolean(); // expectActivityLaunch
+                    Bundle options = caller(in.readTypedObject(Bundle.CREATOR), uid, pid);
+                    out.writeNoException();
+                    ask(type, response, (auth, r) -> auth.getClass().getMethod("addAccount", RESPONSE, String.class, String.class, String[].class, Bundle.class)
+                            .invoke(auth, r, type, token, features, options));
+                    return true;
+                }
                 out.writeNoException();
                 fail(response, here() ? AccountManager.ERROR_CODE_CANCELED : AccountManager.ERROR_CODE_UNSUPPORTED_OPERATION, "no accounts to add here");
                 if (here()) Packages.signIn();

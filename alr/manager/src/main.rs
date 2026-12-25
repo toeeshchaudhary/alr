@@ -4016,6 +4016,9 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
         let log = std::env::var("ALR_REGISTRY_LOG").unwrap_or_else(|_| sysroot.join("data/fw-logs.txt").display().to_string());
         format!("the app stopped: {}\n  {e}\n  full log: {log}", crash_reason(&logs))
     })?;
+    if let Some(why) = logs.iter().rev().find_map(|l| l.split_once("ALRMini the app closed itself")) {
+        eprintln!("alr: the app closed itself{}", why.1);
+    }
     let custom = custom_jar.is_some();
     let probe_lines: Vec<&String> = logs
         .iter()

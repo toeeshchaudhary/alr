@@ -105,7 +105,14 @@ final class DecorLoop {
         try {
             Activity a = activity();
             if (a == null) return;
-            if (BackStack.show(a)) MiniRuntime.loadPostLaunchProbe(a);
+            LiveWallpaper.fill(a);
+            if (BackStack.show(a)) {
+                MiniRuntime.loadPostLaunchProbe(a);
+                // What the app posted while starting comes before its first frame, as on a phone. Some replace a
+                // SurfaceView there, and would not expect it to have a surface already.
+                handler.post(() -> run(true));
+                return;
+            }
             long t = System.nanoTime();
             boolean written = draw(a, full, asked);
             if (STATS) count(System.nanoTime() - t, written, full);

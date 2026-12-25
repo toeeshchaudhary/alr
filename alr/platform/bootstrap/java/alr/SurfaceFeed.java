@@ -48,6 +48,7 @@ final class SurfaceFeed {
     private static native int rowBytes(android.hardware.HardwareBuffer b);
     private static native ByteBuffer lock(android.hardware.HardwareBuffer b);
     private static native void unlock(android.hardware.HardwareBuffer b);
+    private static native int rgbToRgba(android.hardware.HardwareBuffer b, ByteBuffer out, int w, int h);
     private static native int yuvToRgba(android.hardware.HardwareBuffer b, ByteBuffer out, int w, int h);
 
     private static final class Feed {
@@ -340,7 +341,7 @@ final class SurfaceFeed {
         }
     }
 
-    private static ByteBuffer video; // direct, RGBA of the last video frame; frame thread only
+    private static ByteBuffer video; // direct, RGBA of the last frame that was in another format; frame thread only
     private static ByteBuffer out; // direct, frame-sized; frame thread only
 
     /** The next frame, once the GPU has finished it. Not acquireLatestImage(): that gives a finished frame
@@ -394,15 +395,16 @@ final class SurfaceFeed {
                 iw = hw.getWidth();
                 ih = hw.getHeight();
                 int format = hw.getFormat();
-                if (format == 0x23 || format == 0x36 || format == 0x32315659) {
+                boolean yuv = format == 0x23 || format == 0x36 || format == 0x32315659;
+                if (yuv || format == 3 || format == 4 || format == 0x2b) {
                     Rect crop = img.getCropRect(); // decoders pad to whole blocks
-                    if (crop.right > 0 && crop.bottom > 0) {
+                    if (yuv && crop.right > 0 && crop.bottom > 0) {
                         iw = Math.min(iw, crop.right);
                         ih = Math.min(ih, crop.bottom);
                     }
                     if (video == null || video.capacity() != iw * ih * 4) video = ByteBuffer.allocateDirect(iw * ih * 4);
-                    int r = yuvToRgba(hw, video, iw, ih);
-                    if (r != 0) throw new IllegalStateException("cannot read video frame: " + r);
+                    int r = yuv ? yuvToRgba(hw, video, iw, ih) : rgbToRgba(hw, video, iw, ih);
+                    if (r != 0) throw new IllegalStateException("cannot read a frame of format " + format + ": " + r);
                     buf = video;
                     stride = iw * 4;
                 } else if (plain && iw == fw && ih == fh && f.files.show(hw, fw, fh)) {

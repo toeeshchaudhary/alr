@@ -29,7 +29,7 @@ extern int flock(int, int), snprintf(char *, unsigned long, const char *, ...);
 extern int *__errno(void);
 extern long syscall(long, ...);
 
-enum { CPU_READ_OFTEN = 3, YV12 = 0x32315659, YUV_420 = 0x23, P010 = 0x36 };
+enum { CPU_READ_OFTEN = 3, YV12 = 0x32315659, YUV_420 = 0x23, P010 = 0x36, RGB_888 = 3, RGB_565 = 4, RGBA_1010102 = 0x2b };
 #define EXPORT __attribute__((visibility("default")))
 
 /* The buffers a producer gets when it does not choose; a size of 0x0 leaves that to the consumer. */
@@ -96,6 +96,43 @@ EXPORT int Java_alr_SurfaceFeed_yuvToRgba(JNIEnv *env, jobject cls, jobject hb, 
             int c = 298 * (yp[x * ys] - 16) + 128, u = up[x / 2 * us] - 128, v = vp[x / 2 * vs] - 128;
             to[x] = 0xff000000u | clamp8((c + bu * u) >> 8) << 16
                     | clamp8((c - gu * u - gv * v) >> 8) << 8 | clamp8((c + rv * v) >> 8);
+        }
+    }
+    AHardwareBuffer_unlock(b, 0);
+    return 0;
+}
+
+/* The same for an RGB buffer that is not 32-bit with 8 per colour: 16-bit is what OpenGL gives an app that asks for
+ * no more. */
+EXPORT int Java_alr_SurfaceFeed_rgbToRgba(JNIEnv *env, jobject cls, jobject hb, jobject out, int w, int h) {
+    (void)cls;
+    void *b = AHardwareBuffer_fromHardwareBuffer(env, hb), *p = 0;
+    void *(*address)(JNIEnv *, jobject) = (void *(*)(JNIEnv *, jobject))(*env)[230];
+    long (*capacity)(JNIEnv *, jobject) = (long (*)(JNIEnv *, jobject))(*env)[231];
+    u32 *to = address(env, out);
+    Desc d;
+    AHardwareBuffer_describe(b, &d);
+    if (!to || w <= 0 || h <= 0 || (u32)w > d.width || (u32)h > d.height
+            || capacity(env, out) < (long)w * h * 4) return -1;
+    if (d.format != RGB_565 && d.format != RGB_888 && d.format != RGBA_1010102) return -2;
+    int r = AHardwareBuffer_lock(b, CPU_READ_OFTEN, -1, 0, &p);
+    if (r) return r;
+    for (int y = 0; y < h; y++, to += w) {
+        if (d.format == RGB_565) {
+            const u16 *from = (const u16 *)p + (u64)y * d.stride;
+            for (int x = 0; x < w; x++) {
+                u32 v = from[x], red = v >> 11, green = v >> 5 & 63, blue = v & 31;
+                to[x] = 0xff000000u | (blue << 3 | blue >> 2) << 16 | (green << 2 | green >> 4) << 8 | (red << 3 | red >> 2);
+            }
+        } else if (d.format == RGB_888) {
+            const u8 *from = (const u8 *)p + (u64)y * d.stride * 3;
+            for (int x = 0; x < w; x++, from += 3) to[x] = 0xff000000u | (u32)from[2] << 16 | (u32)from[1] << 8 | from[0];
+        } else {
+            const u32 *from = (const u32 *)p + (u64)y * d.stride;
+            for (int x = 0; x < w; x++) {
+                u32 v = from[x];
+                to[x] = (v >> 30) * 0x55000000u | (v >> 22 & 255) << 16 | (v >> 12 & 255) << 8 | (v >> 2 & 255);
+            }
         }
     }
     AHardwareBuffer_unlock(b, 0);

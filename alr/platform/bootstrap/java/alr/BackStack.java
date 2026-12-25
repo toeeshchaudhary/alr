@@ -16,8 +16,8 @@ import java.util.Map;
 /**
  * The activity task manager's back stack: which activity is on screen, and what happens when one
  * finishes. A finished activity is destroyed, its result goes to the activity that asked for it, and
- * the one below is on screen again. The last activity stays: there is no launcher to return to, and
- * a splash activity may finish before the next one has been started. ALR_CLOSE_WHEN_DONE ends the app instead.
+ * the one below is on screen again. The last activity stays for a while, as a splash activity may finish before
+ * the next one has been started. Then the app ends, unless a service of it goes on: a phone would show the launcher.
  */
 final class BackStack {
     private static final String TAG = "ALRMini";
@@ -141,9 +141,20 @@ final class BackStack {
         e.finished = true;
         if (e.resultTo != null && e.request >= 0) MiniRuntime.mainHandler().post(() -> deliver(e, code, data));
         if (topEntry() != e) destroyLater(e);
-        else if (System.getenv("ALR_CLOSE_WHEN_DONE") != null) // started for this one screen
-            MiniRuntime.mainHandler().postDelayed(() -> { if (top() == token) System.exit(0); }, 1500);
+        else closeLater(token, System.getenv("ALR_CLOSE_WHEN_DONE") != null ? 1500 : 5000); // the former: started for this one screen
         return true;
+    }
+
+    private static void closeLater(IBinder token, long ms) {
+        MiniRuntime.mainHandler().postDelayed(() -> {
+            if (top() != token) return;
+            if (Toasts.any() || ServiceBinding.working()) {
+                closeLater(token, 1000);
+                return;
+            }
+            Log.i(TAG, "the app closed itself" + (Toasts.last() == null ? "" : ": " + Toasts.last().replace('\n', ' ')));
+            System.exit(0);
+        }, ms);
     }
 
     /** An activity ALR does not have was asked for a result: answer as if the user had gone straight back. */
