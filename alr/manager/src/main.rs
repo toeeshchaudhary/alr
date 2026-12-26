@@ -16,6 +16,7 @@ mod handoff;
 mod microg;
 mod play;
 mod packages;
+mod phones;
 mod dns;
 mod fdroid;
 mod sys;
@@ -3342,9 +3343,17 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     let wayland_available = std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
     // Default: present a window whenever a Wayland compositor is available; --no-window opts out.
     let open_window = window_flag.unwrap_or(wayland_available);
-    // Phones have 60 to 120 Hz. Drawing more often than that costs power for little, so it has to be asked for.
+    let phone = match std::env::var("ALR_PHONE").ok().filter(|v| !v.is_empty()) {
+        Some(v) => Some(phones::identity(&v).map_err(|e| format!("phone = {v}: expected {e}"))?),
+        None => None,
+    };
+    if let Some(p) = &phone {
+        let own = std::env::var("ALR_PROPS").map(|v| v + ";").unwrap_or_default(); // the first one counts
+        std::env::set_var("ALR_PROPS", own + &p.props);
+    }
+    // Phones have 60 to 120 Hz, some for games more. Drawing more often than that costs power for little, so it has to be asked for.
     if open_window && std::env::var("ALR_DISPLAY_REFRESH").map_or(true, |v| v.is_empty()) {
-        if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", hz.clamp(30, 120).to_string()); }
+        if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", hz.clamp(30, phone.and_then(|p| p.hz).unwrap_or(120)).to_string()); }
     }
     let chosen = std::env::var("ALR_FRAME_SIZE").ok();
     // Without a chosen size the app's manifest decides which way up it starts (java/alr/Rotation.java).

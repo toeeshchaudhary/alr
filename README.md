@@ -182,9 +182,10 @@ mangohud = true
 |---|---|---|
 | `size` | phone | Screen in pixels. Empty: 720x1600, turned the way the app wants |
 | `density` | from the width | Screen density in dpi |
-| `refresh` | the monitor's, at most `120` | Display refresh rate in Hz |
+| `refresh` | the monitor's, at most `120` (`165` with a `phone` that has it) | Display refresh rate in Hz |
 | `gpu_ui` | `true` | Draw app screens on the GPU, as a phone does; `false` draws them on the CPU |
 | `compile` | `true` | Compile an app's Java code once, after installing it |
+| `phone` | `ALR Phone` | Phone the app believes it runs on, for games that offer high frame rates only on phones they know. `alr config com.example.game phone=rog-phone-8`; a wrong name lists the known ones, `MAKER/MODEL/DEVICE` makes your own. Some games forbid this. It does not get past Play Integrity |
 | `rotate` | `true` | Turn the screen when the app asks for it |
 | `gpu` | `true` | Draw with the computer's Vulkan driver |
 | `audio` | `true` | Play sound |
@@ -290,7 +291,7 @@ Planned, not built yet, in no fixed order:
 - [ ] **Simple setup and install**, in the style of `pacman`: one short command to install ALR and keep it up to date
 - [ ] **Flatpak and other package managers**
 - [ ] **A proper graphical app** to install and manage all your Android apps
-- [ ] **Phone model emulation**, for games that only offer 120 or 240 fps on certain phones
+- [ ] **Phone model emulation, the rest**: the `phone` setting names a phone; games that go by the graphics chip still see the real one
 - [ ] **More speed**
 - [ ] **A game mode**, only for games
 - [ ] **Sensors a PC does not have**, such as a gyroscope, through hardware that does

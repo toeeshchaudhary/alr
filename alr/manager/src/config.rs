@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-pub enum Kind { Bool, Number(i64, i64), Size, Text }
+pub enum Kind { Bool, Number(i64, i64), Size, Text, Phone }
 
 pub struct Setting {
     pub name: &'static str,
@@ -33,6 +33,7 @@ pub const SETTINGS: &[Setting] = &[
     s("size", "ALR_FRAME_SIZE", Kind::Size, "", "screen in pixels, WIDTHxHEIGHT; empty: a phone, turned the way the app wants"),
     s("density", "ALR_FRAME_DENSITY", Kind::Number(80, 640), "", "screen density in dpi; empty: that of a 360 dp wide phone"),
     s("refresh", "ALR_DISPLAY_REFRESH", Kind::Number(30, 360), "", "display refresh rate in Hz; empty: the monitor's, at most 120"),
+    s("phone", "ALR_PHONE", Kind::Phone, "", "phone the app believes it runs on, for games that ask; empty: ALR Phone"),
     s("rotate", "ALR_AUTO_ROTATE", Kind::Bool, "true", "turn the screen when the app asks for it"),
     s("gpu", "ALR_HOST_VULKAN", Kind::Bool, "true", "draw with this computer's Vulkan driver"),
     s("gpu_ui", "ALR_GPU_UI", Kind::Bool, "true", "draw app screens on the GPU too, as a phone does"),
@@ -108,10 +109,12 @@ fn check(name: &str, value: &str) -> Result<(), String> {
         Kind::Size => value.split_once('x').is_some_and(|(w, h)|
             w.parse().is_ok_and(|w: i32| (320..=2048).contains(&w)) && h.parse().is_ok_and(|h: i32| (240..=2048).contains(&h))),
         Kind::Text => true,
+        Kind::Phone => crate::phones::identity(value).is_ok(),
     };
     if ok { return Ok(()); }
     Err(format!("{name} = {value}: expected {}", match setting.kind {
         Kind::Bool => "true or false".into(),
+        Kind::Phone => crate::phones::identity(value).err().unwrap_or_default(),
         Kind::Number(low, high) => format!("a number from {low} to {high}"),
         _ => "WIDTHxHEIGHT, from 320x240 to 2048x2048".to_string(),
     }))

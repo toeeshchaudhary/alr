@@ -1202,6 +1202,7 @@ public class MiniRuntime {
         Object arr = java.lang.reflect.Array.newInstance(modeCls, modes.size());
         for (int i = 0; i < modes.size(); i++) java.lang.reflect.Array.set(arr, i, modes.get(i));
         setField(info, "supportedModes", arr);
+        setField(info, "appsSupportedModes", arr); // what Display.getSupportedModes() returns
         setField(info, "modeId", 1);
         setField(info, "defaultModeId", 1);
         return info;
