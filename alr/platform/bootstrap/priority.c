@@ -211,3 +211,5 @@ int close(int fd) {
     }
     return real(fd);
 }
+
+#include "images.h"
