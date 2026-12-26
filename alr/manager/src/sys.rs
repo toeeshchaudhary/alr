@@ -83,6 +83,7 @@ extern "C" {
     fn syscall(num: c_long, ...) -> c_long;
     fn prctl(option: c_int, ...) -> c_int;
     fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
+    fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
     fn mount(
         src: *const c_char,
         target: *const c_char,
@@ -471,20 +472,31 @@ impl SandboxLimits {
 /// game (150+ threads), Play Services and WebView's processes share it, and a failed pthread_create is fatal.
 const MAX_THREADS: u64 = 4096;
 
+/// Files one process may have open: what Android's init.rc gives every app. Pictures in notifications, frames
+/// and fences are all open files, so apps go past 1024 in bursts, and the failure is often fatal to them.
+const MAX_FILES: u64 = 32768;
+
+/// `MAX_FILES`, or the host's own hard limit where that is lower: asking for more than it fails.
+fn file_limit() -> u64 {
+    let mut lim = RLimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } == 0 { MAX_FILES.min(lim.rlim_max) } else { MAX_FILES }
+}
+
 /// Install rlimits and a seccomp-bpf deny-list filter (default allow; host-control
 /// syscalls return EPERM). Returns evidence for isolation.json / logs.
 pub fn apply_limits_and_seccomp() -> SandboxLimits {
     let mut out = SandboxLimits::default();
     // `ALR_DEBUG_CORE=1`: leave core dumps on, to see where native code crashed.
     let core = if std::env::var_os("ALR_DEBUG_CORE").is_some_and(|v| v == "1") { 4 << 30 } else { 0u64 };
+    let files = file_limit();
     unsafe {
-        for (res, val) in [(RLIMIT_CORE, core), (RLIMIT_NOFILE, 1024), (RLIMIT_NPROC, MAX_THREADS)] {
+        for (res, val) in [(RLIMIT_CORE, core), (RLIMIT_NOFILE, files), (RLIMIT_NPROC, MAX_THREADS)] {
             let lim = RLimit { rlim_cur: val, rlim_max: val };
             if setrlimit(res, &lim) != 0 && out.error.is_none() {
                 out.error = Some(format!("setrlimit({res}): {}", last_err()));
             }
         }
-        out.rlimit_nofile = 1024;
+        out.rlimit_nofile = files;
         out.rlimit_nproc = MAX_THREADS;
         out.rlimit_core = core;
 

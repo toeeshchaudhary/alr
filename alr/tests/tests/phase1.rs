@@ -437,7 +437,7 @@ fn isolated_run_uses_namespaces() {
     // sandbox hardening: seccomp-bpf deny-list + rlimits
     assert_eq!(iso["seccomp_filter"], "true");
     assert!(iso["seccomp_denied_syscalls"].as_str().unwrap().parse::<u64>().unwrap() >= 30);
-    assert_eq!(iso["rlimit_nofile"], "1024");
+    assert_eq!(iso["rlimit_nofile"], "32768");
     let blocked = iso["blocked_syscalls"].as_str().unwrap();
     assert!(blocked.contains("mount") && blocked.contains("ptrace") && blocked.contains("bpf"));
     // cgroup v2 caps when a delegated subtree exists
@@ -447,7 +447,7 @@ fn isolated_run_uses_namespaces() {
     // sandbox hardening: seccomp-bpf deny-list + rlimits
     assert_eq!(iso["seccomp_filter"], "true");
     assert!(iso["seccomp_denied_syscalls"].as_str().unwrap().parse::<u64>().unwrap() >= 30);
-    assert_eq!(iso["rlimit_nofile"], "1024");
+    assert_eq!(iso["rlimit_nofile"], "32768");
     let blocked = iso["blocked_syscalls"].as_str().unwrap();
     assert!(blocked.contains("mount") && blocked.contains("ptrace") && blocked.contains("bpf"));
 }
