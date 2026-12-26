@@ -239,12 +239,20 @@ final class SubWindows {
         return null;
     }
 
+    /** The window above the activity that has the focus, or null. */
+    static View focusRoot() {
+        Win win = focusTarget();
+        return win == null ? null : win.root;
+    }
+
+    /** Whether the window that took the last key had a use for it. */
+    static boolean keyHandled;
+
     /** True when a window took the key; the activity must not see it then. */
     static boolean key(KeyEvent event) {
         Win win = focusTarget();
-        if (win == null) return false;
-        win.root.dispatchKeyEvent(event);
-        return true;
+        keyHandled = win != null && win.root.dispatchKeyEvent(event);
+        return win != null;
     }
 
     /** True when a window took the touch. The window touched first keeps the whole gesture. */

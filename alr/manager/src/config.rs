@@ -41,6 +41,7 @@ pub const SETTINGS: &[Setting] = &[
     s("memory", "ALR_MEMORY_MIB", Kind::Number(256, 8192), "4096", "memory the app may use, in MiB"),
     s("translate", "ALR_TRANSLATE", Kind::Bool, "true", "run ARM64-only apps through Tachyon on x86-64"),
     s("compile", "ALR_COMPILE", Kind::Bool, "true", "compile an app's Java code once, after installing it"),
+    s("gestures", "ALR_GESTURES", Kind::Bool, "true", "swipe from the side edges for back, up from the bottom for home (F1)"),
     s("mangohud", "ALR_MANGOHUD", Kind::Bool, "false", "start with the frame rate overlay shown (F1), when MangoHud is installed"),
     s("log_hud", "ALR_LOG_HUD", Kind::Bool, "false", "start with the app's log shown over its picture (F3)"),
     s("google", "ALR_GOOGLE", Kind::Bool, "true", "Google sign-in and services, through microG, for apps made for them"),

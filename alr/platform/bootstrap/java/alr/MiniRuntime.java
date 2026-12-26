@@ -2387,6 +2387,7 @@ public class MiniRuntime {
         final int T_GET_DISPLAY_ID = (Integer) getStatic(accStub, "TRANSACTION_getDisplayId");
         final int T_FINISH = (Integer) getStatic(accStub, "TRANSACTION_finishActivity");
         final int T_FINISH_AFFINITY = (Integer) getStatic(accStub, "TRANSACTION_finishActivityAffinity");
+        final int T_BACK = (Integer) getStatic(accStub, "TRANSACTION_onBackPressed");
         final int T_CALLER = (Integer) getStatic(accStub, "TRANSACTION_getCallingActivity");
         final int T_CALLER_PACKAGE = (Integer) getStatic(accStub, "TRANSACTION_getCallingPackage");
         final int T_GET_ORIENTATION = (Integer) getStatic(accStub, "TRANSACTION_getRequestedOrientation");
@@ -2409,6 +2410,12 @@ public class MiniRuntime {
                     reply.writeNoException();
                     if (code == T_CALLER) reply.writeTypedObject(caller, 0);
                     else reply.writeString(caller == null ? null : caller.getPackageName());
+                    return true;
+                }
+                if (code == T_BACK) {
+                    data.enforceInterface("android.app.IActivityClientController");
+                    Navigation.pressed(data.readStrongBinder(), data.readStrongBinder());
+                    if (reply != null) reply.writeNoException();
                     return true;
                 }
                 if (code == T_ORIENTATION) {
@@ -3254,7 +3261,7 @@ public class MiniRuntime {
             final RandomAccessFile input = new RandomAccessFile("/dev/alr-frames/input.events", "r");
             final java.util.Map<Integer, HeldKey> down = new java.util.HashMap<>();
             final boolean trace = System.getenv("ALR_INPUT_TRACE") != null;
-            final boolean[] capsLock = {false};
+            final boolean[] capsLock = {false}, escaped = {false};
             Runnable[] pump = new Runnable[1];
             boolean[] more = {false};
             pump[0] = () -> {
@@ -3273,6 +3280,7 @@ public class MiniRuntime {
                         long now = android.os.SystemClock.uptimeMillis();
                         if (trace) Log.i(TAG, "java input kind=" + kind + " action=" + action + " a=" + a + " b=" + b);
                         if (kind == HostInput.PAD_PRESENT) { HostInput.pad(kind, action, a, b, now); continue; }
+                        if (kind == Navigation.RECORD) { Navigation.record(action, act); continue; }
                         if (act == null) continue;
                         if (kind == 2) {
                             android.view.MotionEvent ev = HostInput.touch(action, a, b, now);
@@ -3306,7 +3314,9 @@ public class MiniRuntime {
                             android.view.KeyEvent ev = new android.view.KeyEvent(start, now,
                                     pressed ? android.view.KeyEvent.ACTION_DOWN : android.view.KeyEvent.ACTION_UP,
                                     code, repeat, meta, -1, scan, 0, android.view.InputDevice.SOURCE_KEYBOARD);
-                            if (!SubWindows.key(ev)) act.dispatchKeyEvent(ev);
+                            boolean handled = SubWindows.key(ev) ? SubWindows.keyHandled : act.dispatchKeyEvent(ev);
+                            if (pressed) escaped[0] = handled;
+                            else Navigation.escape(ev, handled || escaped[0], act);
                         }
                     }
                 } catch (Throwable t) {
@@ -3369,9 +3379,12 @@ public class MiniRuntime {
         send.setAccessible(true);
         final Object callback = java.lang.reflect.Proxy.newProxyInstance(callbackType.getClassLoader(),
                 new Class<?>[]{callbackType}, (proxy, method, args) -> {
-                    if (method.getName().equals("onFinishedInputEvent")
-                            && args[0] instanceof android.view.MotionEvent) {
-                        ((android.view.MotionEvent) args[0]).recycle();
+                    if (!method.getName().equals("onFinishedInputEvent")) return null;
+                    if (args[0] instanceof android.view.MotionEvent) ((android.view.MotionEvent) args[0]).recycle();
+                    else if (args[0] instanceof android.view.KeyEvent && Boolean.FALSE.equals(args[1])) {
+                        // Native code had no use for it: the activity's turn, as on a phone.
+                        android.view.KeyEvent key = (android.view.KeyEvent) args[0];
+                        if (key.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) activity.dispatchKeyEvent(key);
                     }
                     return null;
                 });
@@ -3487,6 +3500,10 @@ public class MiniRuntime {
                                 try { motion.recycle(); } catch (Throwable ignored) {}
                                 throw t;
                             }
+                            continue;
+                        }
+                        if (kind == Navigation.RECORD) {
+                            if (action == 0) for (int n = 0; n < 2; n++) sendEvent(Navigation.key(n, now));
                             continue;
                         }
                         if (kind >= HostInput.PAD_KEY) {

@@ -115,6 +115,7 @@ final class DecorLoop {
             }
             long t = System.nanoTime();
             boolean written = draw(a, full, asked);
+            if (full && live) Navigation.tellEdges(a, a.getWindow().getDecorView());
             if (STATS) count(System.nanoTime() - t, written, full);
             if (SubWindows.animating(a.getWindow().getDecorView())) request();
         } catch (Throwable t) {

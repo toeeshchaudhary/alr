@@ -3,6 +3,7 @@
 //!
 //! Drawing records where every clickable thing ended up; the mouse is resolved against that list.
 
+use super::gestures::Edge;
 use super::raster::{text_width, Canvas, Ink, Rect, Weight, BLACK, WHITE};
 use crate::packages::Prompt;
 use super::{keys, Controls, Item, Kind, PadMode, Profile, MAX_ITEMS, MAX_R, MAX_SPEED, MIN_R, MIN_SPEED};
@@ -22,6 +23,7 @@ enum Act {
     Speed,
     Hints,
     Fps,
+    Gestures,
     Remove,
     Pad(PadMode),
     Layout,
@@ -84,12 +86,34 @@ fn title(kind: Kind) -> &'static str {
 }
 
 /// Sizes grow with the window; a phone-shaped window is narrow, so width counts too.
+/// An arrow that comes in from the side, or the bar that goes up from the bottom. Solid: letting go does it.
+fn draw_swipe(c: &mut Canvas, edge: Edge, along: f32, far: f32, w: f32, h: f32, s: f32) {
+    let ready = far >= 1.0;
+    let (back, ink) = if ready { (WHITE.alpha(0.95), BLACK) } else { (BLACK.alpha(0.3 + 0.4 * far), WHITE.alpha(0.4 + 0.6 * far)) };
+    if edge == Edge::Bottom {
+        let (bw, bh) = (120.0 * s, 6.0 * s);
+        let b = Rect::new((w - bw) / 2.0, h - (12.0 + 44.0 * far) * s, bw, bh);
+        c.fill(b.grow(2.0 * s), bh, BLACK.alpha(0.5));
+        c.fill(b, bh / 2.0, WHITE.alpha(0.5 + 0.5 * far));
+        return;
+    }
+    let r = 20.0 * s;
+    let inset = -r + far * (2.0 * r + 8.0 * s);
+    let x = if edge == Edge::Left { inset } else { w - inset };
+    let y = (along * h).clamp(r + 4.0, (h - r - 4.0).max(r + 4.0));
+    c.disc(x, y, r, back);
+    let (a, t) = (6.0 * s, 2.4 * s); // the arrow points out of the screen on either side
+    let d = if edge == Edge::Left { -1.0 } else { 1.0 };
+    c.line((x - d * a * 0.5, y - a), (x + d * a * 0.5, y), t, ink);
+    c.line((x + d * a * 0.5, y), (x - d * a * 0.5, y + a), t, ink);
+}
+
 fn scale(w: f32, h: f32) -> f32 { (h / 900.0).min(w / 700.0).clamp(0.85, 1.6) }
 
 impl Controls {
     /// Is there anything to show? When not, the caller can drop the overlay entirely.
     pub fn visible(&self) -> bool {
-        self.ui.modal() || self.ui.toast.is_some() || self.ui.log.on
+        self.ui.modal() || self.gestures.hint.is_some() || self.ui.toast.is_some() || self.ui.log.on
             || self.profile.enabled && self.profile.hints > 0.01 && !self.profile.items.is_empty()
     }
 
@@ -241,6 +265,7 @@ impl Controls {
             Act::Size => if let Some(i) = chosen { self.profile.items[i].r = MIN_R + t * (MAX_R - MIN_R); },
             Act::Speed => if let Some(i) = chosen { self.profile.items[i].speed = MIN_SPEED + t * (MAX_SPEED - MIN_SPEED); },
             Act::Hints => self.profile.hints = t,
+            Act::Gestures => self.gestures.on = !self.gestures.on,
             Act::Fps => self.ui.fps = self.ui.fps.map(|on| !on),
             Act::Remove => if let Some(i) = self.ui.chosen.take() {
                 self.profile.items.remove(i);
@@ -278,7 +303,10 @@ impl Controls {
             self.draw_header(&mut c, fw, s);
             self.draw_dock(&mut c, fw, fh, s);
             self.draw_sign(&mut c, fw, fh, s);
-        } else if let Some((text, _)) = &self.ui.toast {
+            return;
+        }
+        if let Some((edge, along, far)) = self.gestures.hint { draw_swipe(&mut c, edge, along, far, fw, fh, s); }
+        if let Some((text, _)) = &self.ui.toast {
             let tw = text_width(text, 15.0 * s, Medium);
             let b = Rect::new((fw - tw) / 2.0 - 18.0 * s, 20.0 * s, tw + 36.0 * s, 38.0 * s);
             c.fill(b, 19.0 * s, BLACK.alpha(0.82));
@@ -383,7 +411,7 @@ impl Controls {
     fn sign_rect(&self, w: f32, h: f32, s: f32) -> Rect {
         let rows = match self.ui.chosen.and_then(|i| self.profile.items.get(i)) {
             Some(it) => match it.kind { Kind::Stick => 236.0, Kind::Tap => 224.0, Kind::Look => 278.0 },
-            None => (if self.profile.items.is_empty() { 336.0 } else { 270.0 }) + if self.ui.fps.is_some() { 54.0 } else { 0.0 },
+            None => (if self.profile.items.is_empty() { 390.0 } else { 324.0 }) + if self.ui.fps.is_some() { 54.0 } else { 0.0 },
         } * s;
         let m = 24.0 * s;
         let at = self.ui.chosen.map(|i| (self.profile.items[i].x, self.profile.items[i].y));
@@ -509,6 +537,10 @@ impl Controls {
             y += 70.0 * s;
             let hints = self.profile.hints;
             self.slider(c, x, y, iw, "Key hints while playing", &format!("{:.0}%", hints * 100.0), hints, Act::Hints, s);
+            y += 54.0 * s;
+            c.text("Swipe from the edges", x, y + 5.0 * s, 14.0 * s, Medium, grey);
+            let on = self.gestures.on;
+            self.pill(c, Rect::new(x + iw - 72.0 * s, y - 18.0 * s, 72.0 * s, 36.0 * s), if on { "On" } else { "Off" }, on, Act::Gestures, s);
             y += 54.0 * s;
             if let Some(on) = self.ui.fps {
                 c.text("Frame rate overlay", x, y + 5.0 * s, 14.0 * s, Medium, grey);

@@ -3536,7 +3536,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     eprintln!("alr: frame directory {}", frame_host_dir.display());
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
     drop_native_buffers(&frame_host_dir);
-    for name in ["frame.rgba", "frame.rgba.tmp", "frame.rgba.link", "frame.size", "frame.stats", "frame.trace", "window.closed", "input.events"] {
+    for name in ["frame.rgba", "frame.rgba.tmp", "frame.rgba.link", "frame.size", "frame.stats", "frame.trace", "window.closed", "window.home", "window.edges", "input.events"] {
         if let Err(e) = fs::remove_file(frame_host_dir.join(name)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("reset {name}: {e}"));

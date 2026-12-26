@@ -112,6 +112,13 @@ pub struct WindowReport {
 
 #[derive(Default)]
 struct State {
+    /// What the app says about its edges (window.edges); read when a touch begins at one.
+    edges: Option<std::path::PathBuf>,
+    can_minimize: bool,
+    go_home: bool,
+    home_until: Option<Instant>,
+    /// When a swipe minimised the window; until it has the keyboard again.
+    away: Option<Instant>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
@@ -534,6 +541,9 @@ silent! {
 }
 
 // Wayland reports Linux evdev codes. Android letter codes start at KEYCODE_A.
+/// Record kind: back (0), the window went away (1), it is here again (2). Navigation.java.
+const REC_NAVIGATE: u8 = 6;
+
 fn android_key(scan: u32) -> Option<u32> {
     let letter = |c: u8| 29 + u32::from(c - b'a');
     Some(match scan {
@@ -668,8 +678,57 @@ impl State {
         }
     }
 
+    /// The mouse as a finger. A swipe from an edge is taken from the app and means back or home.
     fn touch(&mut self, action: u8) {
         if (action == 0) == self.touching { return; }
+        use crate::controls::gestures::{Rules, Step};
+        if let (Some((x, y)), Some(c)) = (self.cursor, self.controls.as_mut()) {
+            let edges = self.edges.as_deref();
+            let step = c.gesture(action, (x as f32, y as f32),
+                || edges.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Rules::parse(&t)).unwrap_or_default());
+            match step {
+                Step::App => {}
+                Step::Again => c.ui.say("Full screen: swipe once more"),
+                Step::Take => { self.send_touch(3); self.touching = true; return; }
+                Step::Ours | Step::Back | Step::Home => {
+                    self.touching = action == 2;
+                    if step == Step::Back { self.back(); }
+                    if step == Step::Home { self.go_home = true; }
+                    return;
+                }
+            }
+        }
+        self.send_touch(action);
+    }
+
+    /// The window is on screen again.
+    fn here(&mut self) {
+        if self.away.take().is_some() { self.send_input(REC_NAVIGATE, 2, 0, 0); }
+    }
+
+    fn back(&mut self) {
+        self.send_input(REC_NAVIGATE, 0, 0, 0);
+        self.watch_home();
+    }
+
+    /// Back on the app's first screen means home; the app says so in a file.
+    fn watch_home(&mut self) { self.home_until = Some(Instant::now() + Duration::from_secs(2)); }
+
+    /// Home: a desktop has the window list and the other programs, so the window makes way for them.
+    fn home(&mut self, toplevel: &XdgToplevel) {
+        if self.can_minimize {
+            toplevel.set_minimized();
+            self.send_input(REC_NAVIGATE, 1, 0, 0);
+            self.away = Some(Instant::now());
+        } else { self.cannot_minimize(); }
+    }
+
+    fn cannot_minimize(&mut self) {
+        self.can_minimize = false;
+        if let Some(c) = self.controls.as_mut() { c.ui.say("This desktop cannot minimise windows"); }
+    }
+
+    fn send_touch(&mut self, action: u8) {
         let Some((x, y)) = self.cursor else { return };
         let (iw, ih) = self.image_size;
         let (px, py) = if iw > 0 && ih > 0 {
@@ -693,6 +752,7 @@ impl State {
             self.send_input(1, 0, scan as u16, code as u16);
         } else if self.held.remove(&scan) {
             self.send_input(1, 1, scan as u16, code as u16);
+            if scan == 1 { self.watch_home(); }
         }
     }
 
@@ -737,6 +797,7 @@ impl Dispatch<WlKeyboard, ()> for State {
             // New focus: release anything still held from a previous focus.
             wl_keyboard::Event::Enter { .. } => {
                 state.focused = true;
+                state.here();
                 state.release_keys();
             }
             wl_keyboard::Event::Modifiers { .. }
@@ -770,6 +831,11 @@ impl Dispatch<XdgToplevel, ()> for State {
                 if width > 0 && height > 0 && state.default_size != Some((width, height)) {
                     state.pending_size = Some((width, height));
                 }
+            }
+            // Sent before the first frame by desktops that know version 5.
+            wayland_protocols::xdg::shell::client::xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.can_minimize = capabilities.chunks_exact(4).any(|c| u32::from_ne_bytes(c.try_into().unwrap())
+                    == wayland_protocols::xdg::shell::client::xdg_toplevel::WmCapabilities::Minimize as u32);
             }
             _ => {}
         }
@@ -1314,6 +1380,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             .map_err(|e| format!("no xdg_wm_base: {e}"))?;
         state.compositor = Some(compositor);
         state.shm = Some(shm);
+        state.can_minimize = wm_base.version() < 5; // the others say so themselves
         state.wm_base = Some(wm_base);
         if let Some(path) = std::env::var_os("ALR_PRESENT_TRACE") {
             state.presentation_trace = Some(File::create_new(path)
@@ -1335,7 +1402,9 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
             c.ui.log.on = crate::config::on("ALR_LOG_HUD");
             c.ui.fps = mangohud;
+            c.gestures.on = crate::config::on("ALR_GESTURES");
             state.controls = Some(c);
+            state.edges = stream.map(|p| p.with_file_name("window.edges"));
             state.constraints = globals.bind(&qh, 1..=1, ()).ok();
             state.relative = globals.bind(&qh, 1..=1, ()).ok();
             state.cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
@@ -1472,6 +1541,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     });
     let (mut fps_t, mut fps_f) = (Instant::now(), 0u32);
     let mut teardown_error: Option<String> = None;
+    let mut gestures = state.controls.as_ref().is_some_and(|c| c.gestures.on);
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
     while Instant::now() < deadline && !state.close_requested {
         if let Some(log) = fps_log.as_ref().filter(|_| fps_t.elapsed() >= Duration::from_secs(1)) {
@@ -1544,6 +1614,23 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                     Ok(g) => gpu = Some(g),
                     Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); direct_active = false; }
                 }
+            }
+        }
+        if state.home_until.is_some() {
+            let asked = stream.is_some_and(|p| std::fs::remove_file(p.with_file_name("window.home")).is_ok());
+            state.go_home |= asked;
+            if asked || state.home_until.is_some_and(|t| Instant::now() > t) { state.home_until = None; }
+        }
+        if std::mem::take(&mut state.go_home) { state.home(&toplevel); }
+        // Some desktops take the request and do nothing. A minimised window has no keyboard.
+        if state.focused && state.away.is_some_and(|t| t.elapsed() > Duration::from_millis(600)) {
+            state.here();
+            state.cannot_minimize();
+        }
+        if let (Some(on), Some(package)) = (state.controls.as_ref().map(|c| c.gestures.on).filter(|on| *on != gestures), package) {
+            gestures = on;
+            if let Err(e) = crate::config::set(package, &[("gestures", if on { "true" } else { "false" })]) {
+                eprintln!("alr: gestures: {e}");
             }
         }
         // F1 turned the frame rate overlay on or off: the other way of showing frames takes over.

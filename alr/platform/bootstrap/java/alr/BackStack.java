@@ -75,7 +75,7 @@ final class BackStack {
     static boolean show(Activity a) {
         try {
             Entry shown = find(a);
-            if (shown == null || shown.resumed || shown.finished || shown.asking && shown.started || a.isFinishing()) return false;
+            if (Navigation.away || shown == null || shown.resumed || shown.finished || shown.asking && shown.started || a.isFinishing()) return false;
             List<Entry> covered = new ArrayList<>();
             synchronized (BackStack.class) {
                 for (Entry e : stack) if (e != shown && e.resumed) covered.add(e);
@@ -101,6 +101,21 @@ final class BackStack {
         if (a == null || a.isDestroyed()) return;
         perform(a, "performTopResumedActivityChanged", new Class<?>[] {boolean.class, String.class}, false, "alr");
         perform(a, "performPause", new Class<?>[0]);
+    }
+
+    /** Nothing is on screen any more: the window was minimised. show() resumes the top one when it is back. */
+    static void hide() {
+        try {
+            List<Entry> all;
+            synchronized (BackStack.class) { all = new ArrayList<>(stack); }
+            for (Entry e : all) pause(e);
+        } catch (Throwable t) { Log.e(TAG, "java lifecycle failed", t); }
+    }
+
+    /** Whether nothing is below this activity. */
+    static synchronized boolean first(IBinder token) {
+        for (Entry e : stack) if (!e.finished) return e.token == token;
+        return true;
     }
 
     private static void resume(Activity a) throws Exception {

@@ -5,6 +5,7 @@
 //! touches, one finger per item. It knows nothing about Wayland or files, so it is tested directly.
 
 pub mod gamepad;
+pub mod gestures;
 pub mod log;
 pub mod keys;
 mod raster;
@@ -143,6 +144,7 @@ pub struct Controls {
     last_tick: Instant,
     pub out: Vec<Record>,
     pub ui: ui::Ui,
+    pub gestures: gestures::Gestures,
 }
 
 impl Controls {
@@ -150,7 +152,7 @@ impl Controls {
         let mut c = Controls {
             profile, path, size: (w.max(1) as f32, h.max(1) as f32), fingers: vec![], held: BTreeSet::new(),
             axes: [0.0; 8], locked: false, pad_name: None, last_tick: Instant::now(), out: vec![],
-            ui: ui::Ui::default(),
+            ui: ui::Ui::default(), gestures: Default::default(),
         };
         c.profile.repair();
         c.reset();
@@ -219,6 +221,14 @@ impl Controls {
         self.locked = false;
         if self.profile.pad == PadMode::Controller && self.pad_name.is_some() { self.neutral_pad(); }
         self.axes = [0.0; 8];
+    }
+
+    /// A touch of the plain mouse, before the app gets it.
+    pub fn gesture(&mut self, action: u8, at: (f32, f32), rules: impl FnOnce() -> gestures::Rules) -> gestures::Step {
+        let before = self.gestures.hint;
+        let step = self.gestures.step(action, at, self.size, Instant::now(), rules);
+        self.ui.dirty |= before != self.gestures.hint;
+        step
     }
 
     pub fn playing(&self) -> bool { self.profile.enabled && !self.ui.modal() }

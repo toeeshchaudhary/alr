@@ -108,8 +108,10 @@ desktop's menu. Pressing Open closes the store and starts the app.
 |---|---|
 | Mouse | touch |
 | Keyboard | types into the app |
+| Swipe in from the left or right edge | back |
+| Swipe up from the bottom edge | home: minimises the window, where the desktop can do that |
 | `Esc` | back |
-| `F1` | edit on-screen controls: bind keys, mouse and gamepad to places on the screen; frame rate overlay on or off (after `scripts/fetch-mangohud.sh`) |
+| `F1` | edit on-screen controls: bind keys, mouse and gamepad to places on the screen; edge swipes on or off; frame rate overlay on or off (after `scripts/fetch-mangohud.sh`) |
 | `F2` | controls on or off |
 | `F3` | the app's log over its picture, newest lines last |
 
@@ -189,6 +191,7 @@ mangohud = true
 | `network` | `true` | Let apps that declare `INTERNET` use the network |
 | `memory` | `4096` | Memory for the app in MiB, 256 to 8192 |
 | `translate` | `true` | Run ARM64-only apps through Tachyon |
+| `gestures` | `true` | Swipe from the edges for back and home; `F1` switches it and remembers it for the app |
 | `mangohud` | `false` | Start with the frame rate overlay shown, when MangoHud is installed; `F1` switches it and remembers it for the app |
 | `log_hud` | `false` | Start with the app's log shown over its picture, as `F3` does |
 | `google` | `true` | Google sign-in and services, through microG, for apps made for them |
