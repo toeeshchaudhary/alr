@@ -2,6 +2,7 @@ package alr;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
@@ -139,10 +140,24 @@ final class BackStack {
         Entry e = find(token);
         if (e == null || e.finished) return false;
         e.finished = true;
+        if (e.resultTo == null && stack.indexOf(e) == 0) GoogleSignIn.finished(code, data);
         if (e.resultTo != null && e.request >= 0) MiniRuntime.mainHandler().post(() -> deliver(e, code, data));
         if (topEntry() != e) destroyLater(e);
         else closeLater(token, System.getenv("ALR_CLOSE_WHEN_DONE") != null ? 1500 : 5000); // the former: started for this one screen
         return true;
+    }
+
+    /** The activity that wants the result of this one, null when nobody does. */
+    static ComponentName caller(IBinder token) {
+        try {
+            Entry e;
+            boolean first;
+            synchronized (BackStack.class) { e = find(token); first = e != null && stack.indexOf(e) == 0; }
+            if (e == null) return null;
+            if (e.resultTo == null) return first ? GoogleSignIn.caller() : null;
+            Activity a = activity(record(e.resultTo));
+            return a == null ? null : a.getComponentName();
+        } catch (Exception x) { Log.w(TAG, "caller unknown: " + x); return null; }
     }
 
     private static void closeLater(IBinder token, long ms) {

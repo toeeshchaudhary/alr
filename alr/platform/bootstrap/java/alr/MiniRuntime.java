@@ -1,5 +1,6 @@
 package alr;
 
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -992,6 +993,22 @@ public class MiniRuntime {
         return pi;
     }
 
+    /** The app's own components, for who asks for them with its package: libraries find their parts by what the
+     *  manifest says about these (Credential Manager its way to Google). */
+    private static void addComponents(PackageInfo pi, long flags) {
+        java.util.function.Predicate<android.content.pm.ComponentInfo> on = c -> {
+            int set = ServiceBinding.enabledSetting(new ComponentName(pi.packageName, c.name));
+            return (flags & android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS) != 0
+                    || (set == 0 ? c.enabled : set == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
+        };
+        if ((flags & android.content.pm.PackageManager.GET_SERVICES) != 0)
+            pi.services = hostedServices.values().stream().filter(on).toArray(android.content.pm.ServiceInfo[]::new);
+        if ((flags & android.content.pm.PackageManager.GET_RECEIVERS) != 0)
+            pi.receivers = hostedReceivers.values().stream().filter(on).toArray(ActivityInfo[]::new);
+        if ((flags & android.content.pm.PackageManager.GET_ACTIVITIES) != 0)
+            pi.activities = hostedActivities.values().stream().filter(on).toArray(ActivityInfo[]::new);
+    }
+
     static int getIntField(Object o, String name) {
         try { Field f = o.getClass().getDeclaredField(name); f.setAccessible(true); return f.getInt(o); }
         catch (Throwable t) { return 0; }
@@ -1685,9 +1702,10 @@ public class MiniRuntime {
                     if (ServiceBinding.packageTransaction(code,data,reply)) return true;
                     if (code == 3) {
                         String requested = data.readString();
-                        data.readLong();
+                        long wanted = data.readLong();
                         data.readInt();
                         PackageInfo pi = packageInfoFor(requested, pkg, apk);
+                        if (pi != null && requested.equals(pkg)) addComponents(pi, wanted);
                         if (pi == null && forWebView()) { // the app's context goes by another name there
                             pi = makeHostedPackageInfo(pkg, apk);
                             pi.packageName = requested;
@@ -2252,7 +2270,7 @@ public class MiniRuntime {
         launchAppInfo = appInfo;
         launchConfig = config;
         launchPkg = pkg;
-        launchActivity(act, null, null, null, -1);
+        launchActivity(act, GoogleSignIn.request(), null, null, -1);
         scheduleRender();
     }
 
@@ -2292,6 +2310,8 @@ public class MiniRuntime {
                     Log.e(TAG, "startActivity launch failed", t);
                 }
             }, "alr-start-activity").start();
+        } else if (GoogleSignIn.start(target, (code, data) -> BackStack.answer(resultTo, who, request, code, data))) {
+            Log.i(TAG, "startActivity: Google's sign-in window");
         } else if (Packages.startActivity(target)) {
             Log.i(TAG, "startActivity outside the app: " + target.getAction());
         } else if (Accounts.choice(target) != null) {
@@ -2367,6 +2387,8 @@ public class MiniRuntime {
         final int T_GET_DISPLAY_ID = (Integer) getStatic(accStub, "TRANSACTION_getDisplayId");
         final int T_FINISH = (Integer) getStatic(accStub, "TRANSACTION_finishActivity");
         final int T_FINISH_AFFINITY = (Integer) getStatic(accStub, "TRANSACTION_finishActivityAffinity");
+        final int T_CALLER = (Integer) getStatic(accStub, "TRANSACTION_getCallingActivity");
+        final int T_CALLER_PACKAGE = (Integer) getStatic(accStub, "TRANSACTION_getCallingPackage");
         final int T_GET_ORIENTATION = (Integer) getStatic(accStub, "TRANSACTION_getRequestedOrientation");
         final int T_ORIENTATION = (Integer) getStatic(accStub, "TRANSACTION_setRequestedOrientation");
         Binder acc = new Binder() {
@@ -2379,6 +2401,14 @@ public class MiniRuntime {
                     data.readStrongBinder();
                     reply.writeNoException();
                     reply.writeInt(0);
+                    return true;
+                }
+                if (code == T_CALLER || code == T_CALLER_PACKAGE) {
+                    data.enforceInterface("android.app.IActivityClientController");
+                    ComponentName caller = BackStack.caller(data.readStrongBinder());
+                    reply.writeNoException();
+                    if (code == T_CALLER) reply.writeTypedObject(caller, 0);
+                    else reply.writeString(caller == null ? null : caller.getPackageName());
                     return true;
                 }
                 if (code == T_ORIENTATION) {

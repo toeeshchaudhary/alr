@@ -298,10 +298,11 @@ final class ServiceBinding {
         return found;
     }
 
-    /** One service for an intent; two that match equally well are nobody's. */
+    /** The service for an intent. Of several Android takes the first: microG has a stand-in for what it lacks, listed
+     *  after its real services, that also names some of those. */
     private static ServiceInfo lookup(Intent intent, String caller) {
         List<ComponentInfo> found = find("service", intent, caller);
-        return found.size() == 1 ? (ServiceInfo) found.get(0) : null;
+        return found.isEmpty() ? null : (ServiceInfo) found.get(0);
     }
 
     static ServiceInfo service(ComponentName cn) {

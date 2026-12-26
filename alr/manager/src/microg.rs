@@ -32,7 +32,8 @@ impl Stage {
 }
 
 /// The user's Google account is in the data of microG as an installed app. Only Google's own Play Store gets to
-/// it (ALR_ACCOUNT_DATA, mounted for that launch); all other apps have a microG that knows no account.
+/// it (ALR_ACCOUNT_DATA, mounted for that launch); all other apps have a microG that knows no account. They sign in
+/// through a window outside their sandbox (google.rs).
 pub fn attach_accounts(root: &Path, rec: &crate::AppRecord) -> Result<(), String> {
     std::env::remove_var("ALR_ACCOUNT_DATA");
     std::env::remove_var("ALR_ACCOUNTS");
@@ -61,21 +62,38 @@ pub fn attach_accounts(root: &Path, rec: &crate::AppRecord) -> Result<(), String
     }
 }
 
-pub fn stage(dir: &Path, hosted: &str, abi: &str) -> Result<Option<Stage>, String> {
-    let Some(path) = std::env::var_os("ALR_MICROG_APK").filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
+/// Does this app come with Google's client libraries? All of them bring this mark along.
+pub fn wanted(apk: &Path) -> bool {
+    alr_apk::zip::Zip::open(apk).and_then(|zip| alr_apk::axml::parse(&zip.read("AndroidManifest.xml")?)).is_ok_and(|manifest|
+        manifest.find_child("application").is_some_and(|app| app.children_named("meta-data")
+            .any(|m| m.attr_str("name").as_deref() == Some("com.google.android.gms.version"))))
+}
+
+/// The microG that is there as an app, for apps that want one. Its own signature says that it is microG.
+fn installed() -> Option<PathBuf> {
+    let root = crate::alr_root();
+    let rec = crate::load_record(&root, PACKAGE).ok()?;
+    Some(crate::app_dir(&root, PACKAGE).join("apks").join(rec.apk_files.first()?))
+}
+
+pub fn stage(dir: &Path, hosted: &str, apk: &Path, abi: &str) -> Result<Option<Stage>, String> {
     if hosted == PACKAGE {
         return Ok(None);
     }
+    let Some(path) = std::env::var_os("ALR_MICROG_APK").filter(|s| !s.is_empty()) else {
+        return match crate::config::on("ALR_GOOGLE").then(installed).flatten().filter(|_| wanted(apk)) {
+            Some(path) => prepare(dir, &path, None, abi).map(Some),
+            None => Ok(None),
+        };
+    };
     let digest = std::env::var("ALR_MICROG_SHA256")
         .map_err(|_| "ALR_MICROG_SHA256 must pin the trusted microG APK")?;
-    prepare(dir, Path::new(&path), &digest, abi).map(Some)
+    prepare(dir, Path::new(&path), Some(&digest), abi).map(Some)
 }
 
-fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, String> {
+fn prepare(dir: &Path, apk: &Path, digest: Option<&str>, abi: &str) -> Result<Stage, String> {
     use std::os::unix::fs::DirBuilderExt;
-    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if digest.is_some_and(|d| d.len() != 64 || !d.bytes().all(|c| c.is_ascii_hexdigit())) {
         return Err("invalid ALR_MICROG_SHA256".into());
     }
     remove_leftovers(dir);
@@ -99,7 +117,7 @@ fn prepare(dir: &Path, apk: &Path, digest: &str, abi: &str) -> Result<Stage, Str
             .map_err(|e| e.to_string())
     };
     let bytes = fs::read(apk).map_err(|e| format!("read microG APK: {e}"))?;
-    if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(digest) {
+    if digest.is_some_and(|d| !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(d)) {
         return Err("microG APK digest mismatch".into());
     }
     write(&file, &bytes)?;
@@ -203,7 +221,7 @@ mod tests {
         let input = root.join("fixture");
         fs::write(&input, b"not an APK").unwrap();
         for pin in ["bad".to_owned(), "0".repeat(64)] {
-            assert!(prepare(&root, &input, &pin, "arm64-v8a").is_err());
+            assert!(prepare(&root, &input, Some(&pin), "arm64-v8a").is_err());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         }
         fs::remove_file(input).unwrap();
@@ -212,7 +230,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official GmsCore APK and digest"]
     fn real_archive() {
-        let s = stage(&std::env::temp_dir(), "org.example.client", "arm64-v8a")
+        let s = stage(&std::env::temp_dir(), "org.example.client", Path::new("/"), "arm64-v8a")
             .unwrap()
             .unwrap();
         let root = s.0.clone();

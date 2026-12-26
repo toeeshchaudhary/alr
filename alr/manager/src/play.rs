@@ -24,12 +24,16 @@ fn install(apk: PathBuf, package: &str) -> Result<(), String> {
     crate::install_set(&[apk], None).map(|_| ())
 }
 
+/// Have microG as an app, which is where the account goes.
+pub fn have_microg() -> Result<(), String> {
+    if installed(MICROG) { return Ok(()); }
+    let apk = std::env::var("ALR_MICROG_APK").ok().filter(|p| !p.is_empty())
+        .ok_or("this needs microG: set `microg` and `microg_sha256` first, see README.md")?;
+    install(apk.into(), MICROG)
+}
+
 fn set_up() -> Result<(), String> {
-    if !installed(MICROG) {
-        let apk = std::env::var("ALR_MICROG_APK").ok().filter(|p| !p.is_empty())
-            .ok_or("the Play Store needs microG: set `microg` and `microg_sha256` first, see README.md")?;
-        install(apk.into(), MICROG)?;
-    }
+    have_microg()?;
     if !installed(STORE) {
         let apk = crate::alr_root().join("play-store/Phonesky.apk");
         if !apk.is_file() {
@@ -42,12 +46,12 @@ fn set_up() -> Result<(), String> {
     Ok(())
 }
 
-pub fn command(words: &[String], options: &[String], fresh: impl Fn(&mut Command)) -> Result<(), String> {
+pub fn command(words: &[String], options: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     crate::config::apply(STORE)?;
     let alr = |args: &[&str]| -> Result<Command, String> {
         let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        fresh(&mut c);
+        crate::fresh(&mut c);
         c.args(args);
         Ok(c)
     };
@@ -56,7 +60,7 @@ pub fn command(words: &[String], options: &[String], fresh: impl Fn(&mut Command
             set_up()?;
             if !words.is_empty() || !signed_in() {
                 let before = accounts();
-                println!("Sign in to Google in the window. The account stays in this app's own data; only the Play Store uses it.");
+                println!("Sign in to Google in the window. The account stays in microG's own data. The Play Store uses it; other apps only get the sign-ins you choose for them.");
                 alr(&["run", MICROG, "--engine", "framework", "--activity", SIGN_IN])?.env("ALR_CLOSE_WHEN_DONE", "1").args(options).status().map_err(|e| e.to_string())?;
                 if !signed_in() || accounts() == before { return Err("not signed in".into()); }
             }

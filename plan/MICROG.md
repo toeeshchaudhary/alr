@@ -91,3 +91,27 @@ home screen, account sign-in or playback was verified.
 
 Validation used the offline Rust workspace suite (71 passed, one ignored),
 nine Python tests and the standalone runtime DEX and package visibility checks.
+
+## Sign in with Google from other apps, 2026-12-26
+
+The provider beside an app shares its sandbox, and the AccountManager and PackageManager it asks run in the app's own
+process. So an account must never be there. The sign-in window is a second run of microG, as the hosted app, in its
+own sandbox (`alr/manager/src/google.rs`, `java/alr/GoogleSignIn.java`):
+
+1. The app starts `GOOGLE_SIGN_IN` or `ASSISTED_SIGNIN` (directly or through a PendingIntent of the provider). The
+   intent goes to the package desk as a parcel. Nothing else of microG's can be opened this way.
+2. The desk starts `alr __google` with the app's name. It runs in a view of the sysroot: links to Android, and its own
+   `data`, `dev`, `linkerconfig` and `storage`, bound over the real ones in its mount namespace. One sysroot still
+   has one app; the view has its own lock.
+3. In the window PackageManager knows one other package, the asking app, from the registry's verified APK. It is also
+   what getCallingActivity() answers, which microG compares with the package named in the request.
+4. The activity's result goes back as a parcel.
+
+Checked with a test app on play-services-auth 21.3.0 and Credential Manager 1.5.0: classic sign-in, One Tap, Credential
+Manager and AuthorizationClient each open the window. Cancelling reaches the app, and so does Google's refusal of an
+invalid test account. The signature sent to Google was that of the APK. From the app, during a sign-in: no account
+file under /data, /dev, /storage or any /proc/N/root, none of the window's processes, no accounts, a request in the
+name of the Play Store refused (DEVELOPER_ERROR), microG's settings and login screens not opened.
+
+Open: a sign-in Google accepts; real apps; silentSignIn, GoogleAuthUtil.getToken and silent authorize(), which the
+provider without an account answers with "sign-in required".

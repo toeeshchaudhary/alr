@@ -11,7 +11,7 @@
 //! entries are opened relative to it, links are never followed, and APKs are copied before they are
 //! looked at.
 
-use crate::{alr_root, handoff, save_record, cmd_uninstall, install_set, load_record, AppRecord};
+use crate::{alr_root, google, handoff, save_record, cmd_uninstall, install_set, load_record, AppRecord};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -108,6 +108,10 @@ impl Drop for Desk {
 struct State {
     app: AppRecord,
     dir: File,
+    /// The sysroot it runs in.
+    sysroot: PathBuf,
+    /// Its last sign-in window, and whether that has answered.
+    google: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
     /// Copies of the APKs of the packages the app may see.
     shown: PathBuf,
     close: PathBuf,
@@ -150,9 +154,11 @@ pub fn start(data: &Path, close: PathBuf, app: &AppRecord) -> Result<Desk, Strin
     if !shown.is_dir() { dir(&shown).map_err(|e| fail("create", e))?; }
     let stop = Arc::new(AtomicBool::new(false));
     let mut state = State {
+        sysroot: data.ancestors().nth(2).unwrap_or(data).to_path_buf(), google: None,
         app: app.clone(), dir: File::open(&path).map_err(|e| fail("open", e))?, shown, close, stop: stop.clone(), agreed: vec![], notifications: Default::default(), picked: Default::default(), refused: vec![],
     };
     state.publish()?;
+    if google::client(&app.package).is_some() { state.google_request()?; }
     let thread = std::thread::spawn(move || while !state.stop.load(SeqCst) {
         state.serve();
         std::thread::sleep(Duration::from_millis(80));
@@ -184,8 +190,11 @@ impl State {
         for entry in fs::read_dir(alr_root().join("apps")).into_iter().flatten().flatten() {
             let Ok(package) = entry.file_name().into_string() else { continue };
             if package.starts_with('.') || package == self.app.package { continue; }
+            // Google's sign-in window knows the app it is for, and no other.
+            let client = google::client(&self.app.package);
+            if client.as_ref().is_some_and(|c| *c != package) { continue; }
             let Ok(rec) = load_record(&alr_root(), &package) else { continue };
-            if !self.has("QUERY_ALL_PACKAGES") && rec.installer.as_deref() != Some(&self.app.package) { continue; }
+            if client.is_none() && !self.has("QUERY_ALL_PACKAGES") && rec.installer.as_deref() != Some(&self.app.package) { continue; }
             // Reading an APK checks its signature, which adds up over many: only look when there is a choice.
             let is_base = |f: &&String| rec.apk_files.len() == 1
                 || alr_apk::analyze_apk(&entry.path().join("apks").join(f)).is_ok_and(|i| i.split.is_none());
@@ -273,6 +282,13 @@ impl State {
                 eprintln!("alr: {} wrote {}", self.app.package, to.display());
                 true
             }
+            ["google", window, file] => return self.google(id, window, file),
+            ["answered", file] if google::client(&self.app.package).is_some() => {
+                let mut to = File::create_new(google_dir()?.join("answer.new")).map_err(|e| format!("sign-in answer: {e}"))?;
+                std::io::copy(&mut self.file(file)?.take(google::MOST), &mut to).map_err(|e| format!("sign-in answer: {e}"))?;
+                fs::rename(google_dir()?.join("answer.new"), google_dir()?.join("answer")).map_err(|e| format!("sign-in answer: {e}"))?;
+                true
+            }
             ["permit", names] => return Ok(self.permit(names)?.map_or(Outcome::Refused, Outcome::Done)),
             ["unnotify", key] => { self.notifications.close(key); true }
             _ => return Ok(self.handle(&words)?.map_or(Outcome::Refused, Outcome::Done)),
@@ -327,6 +343,59 @@ impl State {
             if let Err(e) = write_new(&out, &id, line.as_bytes()) { eprintln!("alr: package desk: answer: {e}"); }
         })?;
         Ok(Outcome::Later)
+    }
+
+    /// The app wants Google's sign-in window. It opens beside the app's own and the user answers there; the app
+    /// gets what comes out of it, or that nothing did.
+    fn google(&mut self, id: &str, window: &str, file: &str) -> Result<Outcome, String> {
+        if !WINDOW.load(SeqCst) && !confirmed() { return Err("no window to ask the user in".into()); }
+        if self.google.as_ref().is_some_and(|(thread, answered)| !thread.is_finished() && !answered.load(SeqCst)) {
+            return Err("a sign-in window is open already".into());
+        }
+        let dir = Scratch::new(&alr_root())?;
+        let mut to = File::create_new(dir.0.join("request")).map_err(|e| e.to_string())?;
+        std::io::copy(&mut self.file(file)?.take(google::MOST), &mut to).map_err(|e| e.to_string())?;
+        let (out, given) = (open_dir(&self.dir, "out"), open_dir(&self.dir, "given"));
+        let (out, given) = (out.map_err(|e| format!("answers: {e}"))?, given.map_err(|e| format!("answers: {e}"))?);
+        eprintln!("alr: {} asks to sign in with Google", self.app.package);
+        let (id, stop, last) = (id.to_string(), self.stop.clone(), self.google.take());
+        let (package, window, sysroot) = (self.app.package.clone(), window.to_string(), self.sysroot.clone());
+        let answered = Arc::new(AtomicBool::new(false));
+        let done = answered.clone();
+        let thread = std::thread::spawn(move || {
+            // Apps ask for more right after they got the first answer, while that window is still closing.
+            if let Some((thread, _)) = last { let _ = thread.join(); }
+            let answer = dir.0.join("answer");
+            let mut child = google::open(&package, &window, &sysroot, &dir.0);
+            if let Ok(child) = &mut child {
+                while !answer.is_file() && !stop.load(SeqCst) && matches!(child.try_wait(), Ok(None)) { std::thread::sleep(Duration::from_millis(50)); }
+            }
+            let line = match (&child, fs::read(&answer)) {
+                (Err(e), _) => format!("failed\t{}\n", e.replace(['\n', '\t'], " ")),
+                (_, Ok(bytes)) => match write_new(&given, &format!("google-{id}"), &bytes) {
+                    Ok(()) => format!("ok\tgoogle-{id}\n"),
+                    Err(e) => format!("failed\t{e}\n"),
+                },
+                _ => "aborted\tthe sign-in window was closed\n".into(),
+            };
+            done.store(true, SeqCst);
+            if let Err(e) = write_new(&out, &id, line.as_bytes()) { eprintln!("alr: package desk: answer: {e}"); }
+            // It closes by itself after its answer, unless the app is gone before.
+            let Ok(mut child) = child else { return };
+            while matches!(child.try_wait(), Ok(None)) {
+                if stop.load(SeqCst) { let _ = child.kill(); let _ = child.wait(); break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        self.google = Some((thread, answered));
+        Ok(Outcome::Later)
+    }
+
+    /// In the sign-in window: hand microG the request.
+    fn google_request(&self) -> Result<(), String> {
+        let given = open_dir(&self.dir, "given").map_err(|e| format!("sign-in request: {e}"))?;
+        let request = fs::read(google_dir()?.join("request")).map_err(|e| format!("sign-in request: {e}"))?;
+        write_new(&given, "request", &request).map_err(|e| format!("sign-in request: {e}"))
     }
 
     /// Something the app put in the desk for us to take.
@@ -424,6 +493,8 @@ impl State {
 fn beside_apk(name: &str) -> bool {
     [".dm", ".idsig", ".fsv_sig", ".digests", ".digests.signature"].iter().any(|end| name.ends_with(end))
 }
+
+fn google_dir() -> Result<PathBuf, String> { std::env::var_os(google::DIR).map(PathBuf::from).ok_or("not a sign-in window".into()) }
 
 struct Scratch(PathBuf);
 

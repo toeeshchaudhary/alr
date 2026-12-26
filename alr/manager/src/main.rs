@@ -8,6 +8,7 @@ mod bench;
 mod binder_ipc;
 mod compile;
 mod config;
+mod google;
 mod gpu;
 mod gpu_bridge;
 mod gpu_present;
@@ -123,6 +124,15 @@ struct AppRecord {
     target_sdk: Option<i32>,
     installed_at: u64,
     updated_at: u64,
+}
+
+static LAUNCH_ENV: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+/// Another `alr`, with the variables the user set but not those this run has set since.
+fn fresh(c: &mut std::process::Command) {
+    let set = LAUNCH_ENV.get();
+    std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("ALR_") && !set.is_some_and(|s| s.contains(k)))
+        .for_each(|(k, _)| { c.env_remove(k); });
 }
 
 fn app_dir(root: &Path, package: &str) -> PathBuf {
@@ -2568,6 +2578,7 @@ fn cmd_sysroot_exec(raw: &[String]) -> Result<(), String> {
     let boot = format!(
         "{art}/javalib/core-oj.jar:{art}/javalib/core-libart.jar:{art}/javalib/okhttp.jar:{art}/javalib/bouncycastle.jar:{art}/javalib/apache-xml.jar"
     );
+    let sysroot = google::enter(sysroot)?;
     sys::mount_sysroot_runtime(&sysroot)?;
     if let Some(dir) = std::env::var_os("ALR_COMPILE_DIR") {
         sys::mount_system_read_only(&sysroot);
@@ -3462,7 +3473,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
     fs::write(fwdir.join("components.tsv"), microg::component_table(&set.base)).map_err(|e| format!("stage components: {e}"))?;
     // microG runs untranslated in processes of its own, whatever the app is built for.
-    let provider = microg::stage(&fwdir, &pkg, if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" })?;
+    let provider = microg::stage(&fwdir, &pkg, Path::new(apk), if is_arm64_sysroot(sysroot) { "arm64-v8a" } else { "x86_64" })?;
     if let Some(stage) = &provider {
         std::env::set_var("ALR_MICROG_DIR", stage.guest_path());
     }
@@ -4497,7 +4508,7 @@ fn main() {
         return;
     }
     // What the user set, as opposed to what this run is about to.
-    let launch_env: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
+    let _ = LAUNCH_ENV.set(std::env::vars_os().map(|(k, _)| k).collect());
     let mut json = false;
     let mut purge = false;
     let mut isolate = false;
@@ -4574,10 +4585,9 @@ fn main() {
         // SAFETY: before any other thread is started.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
     }
-    let fresh = |c: &mut std::process::Command| std::env::vars_os().filter(|(k, _)|
-        k.to_string_lossy().starts_with("ALR_") && !launch_env.contains(k)).for_each(|(k, _)| { c.env_remove(k); });
     let result = match command {
-        "play" => play::command(&positional, &framework_options, fresh),
+        "__google" => google::command(&positional),
+        "play" => play::command(&positional, &framework_options),
         "config" => config::command(&positional),
         "doctor" => cmd_doctor(json),
         "inspect" => cmd_inspect(&positional, json),

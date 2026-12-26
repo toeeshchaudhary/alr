@@ -76,10 +76,12 @@ final class PendingIntents {
         return null;
     }
 
-    /** What startIntentSenderForResult() is to start; null when it is not one of the app's own activities. */
+    /** What startIntentSenderForResult() is to start; null when it is neither one of the app's own activities nor Google's sign-in. */
     static Intent activity(IBinder binder, Intent fill) {
         Sender s = find(binder);
-        if (s == null || s.type != ACTIVITY || !SystemStubs.pkg.equals(s.owner) || s.intents == null || s.intents.length == 0)
+        if (s == null || s.type != ACTIVITY || s.intents == null || s.intents.length == 0) return null;
+        // Of microG's, only the one there is a window for.
+        if (!SystemStubs.pkg.equals(s.owner) && !(MiniRuntime.GMS_PACKAGE.equals(s.owner) && GoogleSignIn.asked(s.intents[s.intents.length - 1])))
             return null;
         if ((s.flags & PendingIntent.FLAG_ONE_SHOT) != 0) synchronized (SENDERS) { SENDERS.remove(s.key); }
         Intent intent = new Intent(s.intents[s.intents.length - 1]);

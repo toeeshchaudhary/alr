@@ -122,6 +122,19 @@ ALR contains no Google code. Apps that need Google Play services can use
 alr config microg=/path/to/com.google.android.gms.apk microg_sha256=$(sha256sum /path/to/com.google.android.gms.apk | cut -d' ' -f1)
 ```
 
+Apps made for Google's services then get it by themselves; `alr config <app> google=false` leaves it out for one app. The
+line above is not needed if `alr play` is set up already.
+
+**Sign in with Google** works from other apps too. The app's button opens a second window with Google's accounts, and
+adds one if there is none. You choose, the window closes, and the app gets what Google issued for it: a token for that
+app, never your login.
+
+- The window is a sandbox of its own. The app cannot see into it, answer in it, or read the account.
+- microG tells Google which app is asking. ALR takes that from the installed package and its signature, not from the app.
+- New: tried with Google's own sign-in library in a test app, up to Google's answer. A sign-in that Google accepts
+  is untested, and so is every real app.
+- Apps that renew access in the background may ask you again. Apps that insist on Play Integrity still refuse.
+
 ### Google Play
 
 Once microG is set as above, `alr play` opens Google's own Play Store. The first time it fetches the store from the Android 16
@@ -137,8 +150,8 @@ alr play signout    # forget the account and the store's data
 Install in the store works as on a phone, except that ALR asks you before anything goes in. Open starts the new app and
 closes the store.
 
-- **Your account stays with the store.** It is kept in a folder that is only there for microG's sign-in screen and a
-  Play Store signed by Google. Every other app gets a microG without an account. This rests on the sandbox, see
+- **Your account stays with microG and the store.** It is kept in a folder that is only there for microG's sign-in window
+  and a Play Store signed by Google. Every other app gets a microG without an account. This rests on the sandbox, see
   [Isolation](#isolation); a second Google account for this is the careful choice.
 - **Google sees an uncertified device.** It may ask you to register it at
   [google.com/android/uncertified](https://www.google.com/android/uncertified), and hides apps that insist on a certified one.
@@ -178,6 +191,7 @@ mangohud = false
 | `memory` | `4096` | Memory for the app in MiB, 256 to 8192 |
 | `translate` | `true` | Run ARM64-only apps through Tachyon |
 | `mangohud` | `true` | Frame rate overlay, when MangoHud is installed |
+| `google` | `true` | Google sign-in and services, through microG, for apps made for them |
 | `microg` | | Path of the microG Services APK, for apps that need Google services |
 | `microg_sha256` | | SHA-256 of that file |
 
