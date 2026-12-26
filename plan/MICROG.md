@@ -113,5 +113,5 @@ invalid test account. The signature sent to Google was that of the APK. From the
 file under /data, /dev, /storage or any /proc/N/root, none of the window's processes, no accounts, a request in the
 name of the Play Store refused (DEVELOPER_ERROR), microG's settings and login screens not opened.
 
-Open: a sign-in Google accepts; real apps; silentSignIn, GoogleAuthUtil.getToken and silent authorize(), which the
+Done by hand on 2026-12-26: a sign-in with a real account in one real app. Open: more real apps; silentSignIn, GoogleAuthUtil.getToken and silent authorize(), which the
 provider without an account answers with "sign-in required".

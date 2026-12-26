@@ -132,8 +132,7 @@ app, never your login.
 
 - The window is a sandbox of its own. The app cannot see into it, answer in it, or read the account.
 - microG tells Google which app is asking. ALR takes that from the installed package and its signature, not from the app.
-- New: tried with Google's own sign-in library in a test app, up to Google's answer. A sign-in that Google accepts
-  is untested, and so is every real app.
+- New: a real Google account has signed in to one real app this way. Other apps are untried.
 - Apps that renew access in the background may ask you again. Apps that insist on Play Integrity still refuse.
 
 ### Google Play
