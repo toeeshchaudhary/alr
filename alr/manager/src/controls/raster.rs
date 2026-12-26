@@ -1,7 +1,7 @@
 //! A small anti-aliased painter for the overlay: premultiplied ARGB8888, shapes from distance fields.
 
-use fontdue::{Font, FontSettings};
-use std::sync::OnceLock;
+use fontdue::{Font, FontSettings, Metrics};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
 
 /// Grey level and opacity: the overlay is monochrome.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +38,17 @@ pub fn text_width(s: &str, size: f32, w: Weight) -> f32 {
     s.chars().map(|c| font(w).metrics(c, size).advance_width).sum()
 }
 
+type Glyph = Rc<(Metrics, Vec<u8>)>;
+
+/// Drawn letters are kept: a page of log is a thousand of them, and nearly all repeat.
+fn glyph(ch: char, size: f32, w: Weight) -> Glyph {
+    thread_local!(static DRAWN: RefCell<HashMap<(char, u32, bool), Glyph>> = RefCell::default());
+    DRAWN.with_borrow_mut(|d| {
+        if d.len() > 2000 { d.clear(); }
+        d.entry((ch, size.to_bits(), w == Weight::Bold)).or_insert_with(|| Rc::new(font(w).rasterize(ch, size))).clone()
+    })
+}
+
 pub struct Canvas<'a> { pub w: i32, pub h: i32, pub px: &'a mut [u8] }
 
 impl Canvas<'_> {
@@ -45,6 +56,17 @@ impl Canvas<'_> {
         let v = (ink.0 * ink.1 * 255.0).round() as u8;
         let a = (ink.1 * 255.0).round() as u8;
         for p in self.px.chunks_exact_mut(4) { p.copy_from_slice(&[v, v, v, a]); }
+    }
+
+    /// A plain rectangle on an empty canvas; much cheaper than `fill` for a large one.
+    pub fn block(&mut self, b: Rect, ink: Ink) {
+        let (v, a) = ((ink.0 * ink.1 * 255.0).round() as u8, (ink.1 * 255.0).round() as u8);
+        let (x0, x1) = (b.x.clamp(0.0, self.w as f32) as usize, (b.x + b.w).clamp(0.0, self.w as f32) as usize);
+        for y in b.y.clamp(0.0, self.h as f32) as usize..(b.y + b.h).clamp(0.0, self.h as f32) as usize {
+            for p in self.px[(y * self.w as usize + x0) * 4..(y * self.w as usize + x1) * 4].chunks_exact_mut(4) {
+                p.copy_from_slice(&[v, v, v, a]);
+            }
+        }
     }
 
     #[inline]
@@ -101,7 +123,8 @@ impl Canvas<'_> {
     pub fn text(&mut self, s: &str, x: f32, y: f32, size: f32, w: Weight, ink: Ink) -> f32 {
         let mut pen = x;
         for ch in s.chars() {
-            let (m, cover) = font(w).rasterize(ch, size);
+            let g = glyph(ch, size, w);
+            let (m, cover) = (&g.0, &g.1);
             let (left, top) = ((pen + m.xmin as f32).round() as i32, y.round() as i32 - m.ymin - m.height as i32);
             for (i, c) in cover.iter().enumerate() {
                 if *c > 0 { self.blend(left + (i % m.width) as i32, top + (i / m.width) as i32, ink, *c as f32 / 255.0); }

@@ -45,11 +45,12 @@ pub struct Ui {
     /// A question that must be answered before anything else happens, and since when it is there.
     ask: Option<(u64, std::sync::Arc<Prompt>, Instant)>,
     pub answer: Option<(u64, bool)>,
+    pub log: super::log::LogView,
 }
 
 impl Default for Ui {
     fn default() -> Ui {
-        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None, ask: None, answer: None }
+        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None, ask: None, answer: None, log: Default::default() }
     }
 }
 
@@ -67,6 +68,7 @@ impl Ui {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        if !self.modal() && self.log.stale(now) { self.dirty = true; }
         if self.toast.as_ref().is_some_and(|t| now.duration_since(t.1) > TOAST) {
             self.toast = None;
             self.dirty = true;
@@ -84,7 +86,7 @@ fn scale(w: f32, h: f32) -> f32 { (h / 900.0).min(w / 700.0).clamp(0.85, 1.6) }
 impl Controls {
     /// Is there anything to show? When not, the caller can drop the overlay entirely.
     pub fn visible(&self) -> bool {
-        self.ui.modal() || self.ui.toast.is_some()
+        self.ui.modal() || self.ui.toast.is_some() || self.ui.log.on
             || self.profile.enabled && self.profile.hints > 0.01 && !self.profile.items.is_empty()
     }
 
@@ -262,6 +264,7 @@ impl Controls {
         let open = self.ui.open;
         c.clear(if open { BLACK.alpha(0.58) } else { BLACK.alpha(0.0) });
         self.ui.zones.clear();
+        if self.ui.log.on && !open { self.ui.log.draw(&mut c, fw, fh, s); }
         let level = if open { 1.0 } else if self.profile.enabled { self.profile.hints } else { 0.0 };
         if level > 0.01 {
             if let (true, Some(i)) = (open, self.ui.chosen) { self.draw_route(&mut c, i, fw, fh, s); }

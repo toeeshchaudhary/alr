@@ -574,7 +574,7 @@ impl State {
         for (kind, action, a, b) in std::mem::take(&mut c.out) { self.send_input(kind, action, a, b); }
     }
 
-    /// F1 opens the controls editor, F2 turns controls off for typing. Everything else goes to the
+    /// F1 opens the controls editor, F2 turns controls off for typing, F3 shows the log. Everything else goes to the
     /// controls first and to the app if they have no use for it.
     fn input_key(&mut self, code: u32, down: bool) {
         let Some(c) = self.controls.as_mut() else { return self.forward_key(code, down) };
@@ -591,6 +591,8 @@ impl State {
                     c.ui.say(if c.profile.enabled { "Controls on" } else { "Controls off, keys type. F2 turns them on" });
                 }
             }
+        } else if code == 61 && !c.ui.modal() && !c.uses(code) {
+            if down { c.toggle_log(); }
         } else if c.ui.modal() {
             if down { c.ui_key(code); }
         } else {
@@ -1331,6 +1333,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         if let (true, Some(package)) = (stream.is_some(), package) {
             let mut c = Controls::load(package, frame.get().0, frame.get().1);
             if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
+            c.ui.log.on = crate::config::on("ALR_LOG_HUD");
             state.controls = Some(c);
             state.constraints = globals.bind(&qh, 1..=1, ()).ok();
             state.relative = globals.bind(&qh, 1..=1, ()).ok();
@@ -2118,6 +2121,9 @@ mod tests {
         assert_eq!(sent(&mut state, 60, true), [(2, 0x11)], "F2 lifts it");
         assert_eq!(sent(&mut state, 36, false), []);
         assert_eq!(sent(&mut state, 36, true), [(1, 0)], "and J types");
+        assert_eq!(sent(&mut state, 61, true), [], "F3 is not for the app");
+        assert_eq!(sent(&mut state, 61, false), []);
+        assert!(state.controls.as_ref().unwrap().ui.log.on, "it shows the log");
         assert_eq!(sent(&mut state, 59, true), [(1, 1)], "F1 opens the editor and releases J");
         assert_eq!(sent(&mut state, 30, true), [], "the app hears nothing meanwhile");
         assert_eq!(sent(&mut state, 59, true), []);

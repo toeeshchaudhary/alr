@@ -5,6 +5,7 @@
 //! touches, one finger per item. It knows nothing about Wayland or files, so it is tested directly.
 
 pub mod gamepad;
+pub mod log;
 pub mod keys;
 mod raster;
 pub mod ui;
@@ -423,6 +424,14 @@ impl Controls {
         self.profile.pad = mode;
         self.announce_pad();
     }
+
+    /// F3 shows the log over the app, unless the user gave that key to a control.
+    pub fn toggle_log(&mut self) {
+        self.ui.log.on = !self.ui.log.on;
+        self.ui.dirty = true;
+    }
+
+    pub fn uses(&self, code: u32) -> bool { self.profile.enabled && self.profile.items.iter().any(|i| i.keys.contains(&code)) }
 
     /// True while something moves on its own, so the caller must keep calling `tick`.
     pub fn busy(&self) -> bool {

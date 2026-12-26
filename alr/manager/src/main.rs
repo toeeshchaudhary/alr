@@ -3955,6 +3955,7 @@ fn framework_probe_locked(sysroot: &Path, json: bool, host_network: bool, audio:
                         for f in live_log.iter_mut().chain(app_log.as_mut()) {
                             let _ = f.write_all(format!("{txt}\n").as_bytes());
                         }
+                        controls::log::push(&txt);
                         lines.push(txt);
                     }
                 }
