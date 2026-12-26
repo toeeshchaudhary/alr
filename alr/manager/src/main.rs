@@ -3718,6 +3718,20 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     }
 }
 
+/// A file's content and time, for `keep_time`.
+fn stamped(path: &Path) -> Option<(Vec<u8>, std::time::SystemTime)> {
+    Some((fs::read(path).ok()?, fs::metadata(path).ok()?.modified().ok()?))
+}
+
+/// Give a file that was written again with the same content its old time back. The compiled code of every app is
+/// kept by the time of the files it was made for (compile::key), and would be made again after each setup.
+fn keep_time(path: &Path, before: Option<(Vec<u8>, std::time::SystemTime)>) -> std::io::Result<()> {
+    match before {
+        Some((content, time)) if fs::read(path)? == content => fs::File::options().write(true).open(path)?.set_modified(time),
+        _ => Ok(()),
+    }
+}
+
 /// `alr framework setup`: build helpers, generate property_info, create the Bionic
 /// property area (via libpropinit.so JNI_OnLoad on real ART), and run Android's own
 /// derive_classpath to materialise `/data/classpath.env` (BOOTCLASSPATH etc).
@@ -3807,6 +3821,8 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
         .unwrap_or(0);
 
     // derive_classpath writes the authoritative Android 16 BOOTCLASSPATH exports.
+    let cp_file = sysroot.join("data/classpath.env");
+    let cp_before = stamped(&cp_file);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dc = std::process::Command::new(&exe)
         .arg("bionic")
@@ -3822,7 +3838,7 @@ fn cmd_framework_setup(sysroot: &Path, json: bool) -> Result<(), String> {
             String::from_utf8_lossy(&dc.stderr).trim()
         ));
     }
-    let cp_file = sysroot.join("data/classpath.env");
+    keep_time(&cp_file, cp_before).map_err(|e| format!("keep the time of classpath.env: {e}"))?;
     let cp_text = fs::read_to_string(&cp_file).map_err(|e| format!("read classpath.env: {e}"))?;
     let mut exports: Vec<String> = Vec::new();
     for line in cp_text.lines() {
