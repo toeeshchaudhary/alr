@@ -1,0 +1,18 @@
+#version 450
+// glslangValidator -V compute_test.comp --vn compute_test_spv -o compute_test_spv.h
+// Bends a mesh the way engines do: ten words a vertex in, two bones each, five words out.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Mesh { uint mesh[]; };
+layout(set=0,binding=1,std430) readonly buffer Skin { uint skin[]; };
+layout(set=0,binding=2,std430) readonly buffer Bones { uint bones[]; };
+layout(set=0,binding=3,std430) buffer Out { uint result[]; };
+layout(set=1,binding=0) uniform Count { uint count; };
+void main() {
+    uint v=gl_GlobalInvocationID.x;
+    if (v>=count) return;
+    uint a=skin[v*2]%64, b=skin[v*2+1]%64;
+    for (uint k=0;k<5;k++) {
+        uint x=mesh[v*10+k]*bones[a*4+k%4]+mesh[v*10+5+k]*bones[b*4+k%4];
+        result[v*5+k]=result[v*5+k]*3+x; // reads what was there
+    }
+}

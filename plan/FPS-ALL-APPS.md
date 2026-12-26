@@ -89,6 +89,10 @@ Calls that report nothing, and submits, no longer wait (`ALR_VK_COALESCE=0` wait
 device an app creates, not only the first; that alone gave most of the gain. Shattered Pixel Dungeon, uncapped, two
 alternated runs each: 174 and 216 → 882 and 936 fps. The plan was:
 
+Compute shaders on buffers in system memory run on copies in the card's memory (`compute.h`, `ALR_VK_COMPUTE_COPY=0` turns
+it off): engines made for phones put everything there, and the card reads it over PCI Express word by word. That was 79% of
+the GPU's time in Zenless Zone Zero. **Open:** draws still read vertices from system memory.
+
 Rank calls per frame by how long the app waits for replies, then batch the ones that return nothing. Measure
 `ALR_VK_COALESCE` across games and make it the default only if none regress.
 
@@ -99,6 +103,8 @@ Flags were already computed only when used. Saving translations is not worth it:
 **Open:** keep vector registers across a loop's own jump, and fewer NaN checks. The plan was:
 
 Keep more guest registers in host registers, compute flags only when used, and save translations between launches.
+Tried without gain, do not repeat: denser blocks, and translating all again once settled so that hot code lies together
+(2% fewer cycles standing, nothing while moving).
 Slowest work with the least certain gain, and it helps only ARM64-only apps.
 
 ### 8. Refresh rate above 60 (done)

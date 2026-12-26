@@ -565,6 +565,7 @@ static void objects(uint64_t *p,size_t count,unsigned kind,unsigned dispatch,int
 #ifndef GUEST
 static uint64_t current_buffer,current_image;
 #include "astc_emul.h"
+#include "compute.h"
 #endif
 #ifndef GUEST
 static void gpu(VkPhysicalDeviceProperties *p){

@@ -40,6 +40,43 @@ impl CodeAlloc {
     }
 }
 
+/// A page of the large kind.
+const LARGE: usize = 2 << 20;
+/// Caches smaller than this do without large pages.
+const LARGE_FROM: usize = 16 << 20;
+const MADV_HUGEPAGE: c_int = 14;
+const MADV_COLLAPSE: c_int = 25;
+
+extern "C" {
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+}
+
+/// Map all of `fd` where a large page may start.
+unsafe fn map_aligned(len: usize, prot: c_int, fd: c_int) -> *mut c_void {
+    const MAP_FIXED: c_int = 0x10;
+    let failed = usize::MAX as *mut c_void;
+    if len < LARGE_FROM {
+        return mmap(core::ptr::null_mut(), len, prot, MAP_SHARED, fd, 0);
+    }
+    let room = mmap(core::ptr::null_mut(), len + LARGE, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if room == failed || room.is_null() {
+        return failed;
+    }
+    let start = (room as usize).next_multiple_of(LARGE);
+    let end = room as usize + len + LARGE;
+    if start > room as usize {
+        munmap(room, start - room as usize);
+    }
+    if end > start + len {
+        munmap((start + len) as *mut c_void, end - start - len);
+    }
+    let p = mmap(start as *mut c_void, len, prot, MAP_SHARED | MAP_FIXED, fd, 0);
+    if p == failed {
+        munmap(start as *mut c_void, len);
+    }
+    p
+}
+
 pub struct CodeCache {
     capacity: usize,
     base_rw: *mut u8,
@@ -76,25 +113,11 @@ impl CodeCache {
             if f >= 0 {
                 let mut ok = ftruncate(f, capacity as off_t) == 0;
                 if ok {
-                    let rw = mmap(
-                        core::ptr::null_mut(),
-                        capacity,
-                        PROT_READ | PROT_WRITE,
-                        MAP_SHARED,
-                        f,
-                        0,
-                    );
+                    let rw = map_aligned(capacity, PROT_READ | PROT_WRITE, f);
                     if rw == usize::MAX as *mut c_void || rw.is_null() {
                         ok = false;
                     } else {
-                        let rx = mmap(
-                            core::ptr::null_mut(),
-                            capacity,
-                            PROT_READ | PROT_EXEC,
-                            MAP_SHARED,
-                            f,
-                            0,
-                        );
+                        let rx = map_aligned(capacity, PROT_READ | PROT_EXEC, f);
                         if rx == usize::MAX as *mut c_void || rx.is_null() {
                             munmap(rw, capacity);
                             ok = false;
@@ -103,6 +126,14 @@ impl CodeCache {
                             base_rx = rx as *mut u8;
                             fd = f;
                             dual = true;
+                            if capacity >= LARGE_FROM {
+                                // A program's hot code is spread over all of its translations: with small pages
+                                // the processor keeps looking up where they are. The first page at each end
+                                // stays small, because most threads need no more than that. Only advice.
+                                for base in [rw, rx] {
+                                    madvise((base as *mut u8).add(LARGE) as *mut c_void, capacity - 2 * LARGE, MADV_HUGEPAGE);
+                                }
+                            }
                         }
                     }
                 }
@@ -197,6 +228,11 @@ impl CodeCache {
             ) {
                 Ok(_) => {
                     self.allocations.fetch_add(1, Ordering::Relaxed);
+                    if cur < LARGE && end >= LARGE && self.dual && self.capacity >= LARGE_FROM {
+                        // More than most threads need: the small pages at the start become a large one too.
+                        // SAFETY: moves the contents, which stay where they are for everyone who uses them.
+                        unsafe { madvise(self.base_rx as *mut c_void, LARGE, MADV_COLLAPSE) };
+                    }
                     let rw = unsafe { self.base_rw.add(start) };
                     let rx = unsafe { self.base_rx.add(start) };
                     return Some(CodeAlloc {
@@ -451,5 +487,28 @@ mod tests {
         let code2 = [0x48u8, 0x8d, 0x47, 0x64, 0xc3];
         cache.write_and_flush(a.offset, &code2).unwrap();
         assert_eq!(f(5), 105);
+    }
+
+    #[test]
+    fn large_cache_keeps_its_contents_across_page_sizes() {
+        let cache = CodeCache::new(LARGE_FROM).unwrap();
+        assert_eq!((cache.rx_base() as usize | cache.rw_base() as usize) % LARGE, 0);
+        let mut parts = Vec::new();
+        while let Some(a) = cache.alloc(100_000, 16) {
+            let v = parts.len() as u8;
+            cache.write(a.offset, &vec![v; a.len]).unwrap();
+            parts.push(a);
+        }
+        assert!(parts.len() > 160);
+        for (i, a) in parts.iter().enumerate() {
+            let got = unsafe { core::slice::from_raw_parts(a.rx, a.len) };
+            assert!(got.iter().all(|&b| b == i as u8), "part {i}");
+        }
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut mine = false;
+        for l in smaps.lines() {
+            if l.contains("tachyon-code") { mine = l.contains(" r-xs ") }
+            if mine && l.starts_with("ShmemPmdMapped") { println!("{l}") }
+        }
     }
 }

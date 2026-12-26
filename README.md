@@ -25,7 +25,7 @@ alr run net.gsantner.markor     # opens in a window
 |---|---|
 | **Everyday apps** | Aegis, AntennaPod, AnkiDroid, Breezy Weather, DAVx⁵, DuckDuckGo, KeePassDX, KOReader, LibreTorrent, Librera, Markor, Organic Maps, OsmAnd, Pachli, Termux, Tusky, VLC |
 | **Open-source games** | Luanti, Mindustry, Shattered Pixel Dungeon, Unciv |
-| **Zenless Zone Zero** | ARM-only Unity game. Login and open world at 1080p, about 45 fps on highest settings |
+| **Zenless Zone Zero** | ARM-only Unity game. Login and open world at 1080p on highest settings, 60 fps standing and 54 to 59 running |
 | **Torch Client** | ARM-only game drawn with Vulkan |
 | **YouTube** | Home, search, video with sound, full screen. Google ends playback after about 40 seconds |
 | **App stores** | F-Droid and Aurora Store. F-Droid installs and opens apps from inside its own app |
