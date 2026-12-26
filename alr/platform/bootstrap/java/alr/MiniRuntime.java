@@ -2387,6 +2387,7 @@ public class MiniRuntime {
         final int T_GET_DISPLAY_ID = (Integer) getStatic(accStub, "TRANSACTION_getDisplayId");
         final int T_FINISH = (Integer) getStatic(accStub, "TRANSACTION_finishActivity");
         final int T_FINISH_AFFINITY = (Integer) getStatic(accStub, "TRANSACTION_finishActivityAffinity");
+        final int T_TO_BACK = (Integer) getStatic(accStub, "TRANSACTION_moveActivityTaskToBack");
         final int T_BACK = (Integer) getStatic(accStub, "TRANSACTION_onBackPressed");
         final int T_CALLER = (Integer) getStatic(accStub, "TRANSACTION_getCallingActivity");
         final int T_CALLER_PACKAGE = (Integer) getStatic(accStub, "TRANSACTION_getCallingPackage");
@@ -2410,6 +2411,13 @@ public class MiniRuntime {
                     reply.writeNoException();
                     if (code == T_CALLER) reply.writeTypedObject(caller, 0);
                     else reply.writeString(caller == null ? null : caller.getPackageName());
+                    return true;
+                }
+                if (code == T_TO_BACK) { // apps ask again and again when told it did not happen
+                    data.enforceInterface("android.app.IActivityClientController");
+                    boolean gone = Navigation.toBack(data.readStrongBinder(), data.readInt() != 0);
+                    reply.writeNoException();
+                    reply.writeInt(gone ? 1 : 0);
                     return true;
                 }
                 if (code == T_BACK) {

@@ -114,6 +114,13 @@ final class Navigation {
         } catch (Throwable t) { Log.e(TAG, "back: finish", t); }
     }
 
+    /** Activity.moveTaskToBack(): apps that handle back on their first screen themselves leave this way. */
+    static boolean toBack(IBinder token, boolean fromAny) {
+        if (!fromAny && !BackStack.first(token)) return false;
+        MiniRuntime.mainHandler().post(() -> publish("window.home", "back"));
+        return true;
+    }
+
     /** Tell the window where the app wants the edges for itself: views it named, and all of a full-screen app. */
     static void tellEdges(Activity act, View decor) {
         StringBuilder s = new StringBuilder(fullScreen(act.getWindow(), decor) ? "full\n" : "\n");

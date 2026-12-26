@@ -35,6 +35,7 @@ final class DecorLoop {
     private static Handler handler;
     private static Method postCallback;
     private static volatile boolean requested;
+    private static boolean scheduled; // main thread
     private static boolean live;
     private static int left; // ticks to go when nobody is watching
     private static long lastFull;
@@ -66,7 +67,11 @@ final class DecorLoop {
         else handler.post(DecorLoop::schedule);
     }
 
+    /** One frame waits at most. A full pass answers requests too and leaves its callback behind; with a second one,
+     *  a view that asks again while it is drawn would keep both going, and be drawn twice per refresh from then on. */
     private static void schedule() {
+        if (scheduled) return;
+        scheduled = true;
         try {
             if (postCallback == null)
                 postCallback = Choreographer.class.getMethod("postCallback", int.class, Runnable.class, Object.class);
@@ -77,6 +82,7 @@ final class DecorLoop {
     }
 
     private static void frame() {
+        scheduled = false;
         if (requested) run(false);
     }
 
