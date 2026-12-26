@@ -3575,7 +3575,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         let strict_close = strict_shutdown;
         let title = format!("ALR — {pkg}");
         let controls_for = pkg.to_string();
-        let mangohud = gpu_present::enable_mangohud();
+        let mangohud = gpu_present::prepare_mangohud();
         let presenter = std::thread::spawn(move || {
             // Wait for the first atomic publication, or stop if the guest exits.
             while !path.is_file() {

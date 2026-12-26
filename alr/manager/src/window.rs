@@ -1238,7 +1238,7 @@ const MAX_FREE_BUFFERS: usize = 4;
 /// Open an xdg-shell toplevel titled `opts.title`, present a rendered frame for
 /// `opts.seconds`, then close. Returns what happened for logs/tests.
 pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
-    present(opts, None, None, false, None)
+    present(opts, None, None, None, None)
 }
 
 /// The frame's size as the runtime last published it: it swaps the two when an app turns the screen.
@@ -1288,7 +1288,7 @@ pub fn monitor_refresh() -> Option<u32> {
     (rates.0 > 0).then(|| (rates.0 as u32 + 500) / 1000)
 }
 
-pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: bool, package: Option<&str>) -> Result<WindowReport, String> {
+pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: Option<bool>, package: Option<&str>) -> Result<WindowReport, String> {
     let t0 = Instant::now();
     let frame = std::cell::Cell::new(stream.and_then(published_size).unwrap_or((opts.width, opts.height)));
     let conn = Connection::connect_to_env().map_err(|e| {
@@ -1334,6 +1334,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             let mut c = Controls::load(package, frame.get().0, frame.get().1);
             if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
             c.ui.log.on = crate::config::on("ALR_LOG_HUD");
+            c.ui.fps = mangohud;
             state.controls = Some(c);
             state.constraints = globals.bind(&qh, 1..=1, ()).ok();
             state.relative = globals.bind(&qh, 1..=1, ()).ok();
@@ -1368,7 +1369,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let (mut w, mut h) = window_size(frame.get());
     state.surface_size = (w, h); // pointer positions are scaled from this to the frame
     // MangoHud needs a Vulkan swapchain; without the overlay (or if this fails) frames use wl_shm.
-    let mut gpu = if mangohud && stream.is_some() {
+    let mut hud = mangohud == Some(true) && stream.is_some();
+    let mut gpu = if hud {
         use crate::gpu_present::GpuPresenter;
         // SAFETY: `conn` and `surface` outlive the presenter, which is dropped before teardown.
         match unsafe { GpuPresenter::new(conn.backend().display_ptr().cast(), surface.id().as_ptr().cast(),
@@ -1378,7 +1380,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         }
     } else { None };
     // The Vulkan driver may create its own viewport, and a surface can only have one.
-    let viewport: Option<WpViewport> = if gpu.is_some() { None } else {
+    let mut viewport: Option<WpViewport> = if gpu.is_some() { None } else {
         state.viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()))
     };
     let mut overlay = if state.controls.is_some() {
@@ -1436,7 +1438,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         None
     };
     let direct_enabled = std::env::var("ALR_WINDOW_DIRECT").map(|v| v != "0").unwrap_or(true);
-    let direct_capable = direct_enabled && stream.is_some() && direct_format.is_some() && viewport.is_some();
+    let direct_capable = direct_enabled && stream.is_some() && direct_format.is_some() && state.viewporter.is_some();
     if std::env::var_os("ALR_WINDOW_DEBUG").is_some() {
         eprintln!("alr-window: direct={} format={:?} viewporter={}",
             direct_capable, direct_format, viewport.is_some());
@@ -1541,6 +1543,37 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                     surface.id().as_ptr().cast(), size, (w, h)) } {
                     Ok(g) => gpu = Some(g),
                     Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); direct_active = false; }
+                }
+            }
+        }
+        // F1 turned the frame rate overlay on or off: the other way of showing frames takes over.
+        if let Some(on) = state.controls.as_ref().and_then(|c| c.ui.fps).filter(|on| *on != hud && state.configured) {
+            hud = on;
+            if on {
+                if let Some(vp) = viewport.take() { vp.destroy(); }
+                // SAFETY: as above.
+                match unsafe { crate::gpu_present::GpuPresenter::new(conn.backend().display_ptr().cast(),
+                    surface.id().as_ptr().cast(), frame.get(), (w, h)) } {
+                    Ok(g) => gpu = Some(g),
+                    Err(e) => {
+                        eprintln!("alr: MangoHud overlay off: {e}");
+                        hud = false;
+                        if let Some(c) = state.controls.as_mut() {
+                            c.ui.fps = Some(false);
+                            c.ui.say("The frame rate overlay did not start");
+                        }
+                    }
+                }
+            } else { gpu = None; }
+            if gpu.is_none() {
+                viewport = state.viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
+                direct_active = direct_capable;
+                shown_size = None;
+            }
+            image_ready = true;
+            if let Some(package) = package.filter(|_| hud == on) {
+                if let Err(e) = crate::config::set(package, &[("mangohud", if on { "true" } else { "false" })]) {
+                    eprintln!("alr: frame rate overlay: {e}");
                 }
             }
         }
@@ -2169,7 +2202,7 @@ mod tests {
             std::fs::rename(tmp, path).unwrap();
         };
         publish(0, &path);
-        assert!(crate::gpu_present::enable_mangohud(), "MangoHud is not installed");
+        assert!(crate::gpu_present::prepare_mangohud().is_some(), "MangoHud is not installed");
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let feed = { let path = path.clone(); std::thread::spawn(move || {
             let (mut n, start) = (1, Instant::now());
@@ -2180,7 +2213,7 @@ mod tests {
             }
         }) };
         let report = present(&WindowOptions { title: "ALR overlay test".into(), width: w as i32, height: h as i32,
-            seconds: 8.0, draw_ops: vec![] }, Some(&path), None, true, None);
+            seconds: 8.0, draw_ops: vec![] }, Some(&path), None, Some(true), None);
         drop(stop);
         feed.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

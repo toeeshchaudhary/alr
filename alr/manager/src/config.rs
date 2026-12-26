@@ -41,7 +41,7 @@ pub const SETTINGS: &[Setting] = &[
     s("memory", "ALR_MEMORY_MIB", Kind::Number(256, 8192), "4096", "memory the app may use, in MiB"),
     s("translate", "ALR_TRANSLATE", Kind::Bool, "true", "run ARM64-only apps through Tachyon on x86-64"),
     s("compile", "ALR_COMPILE", Kind::Bool, "true", "compile an app's Java code once, after installing it"),
-    s("mangohud", "ALR_MANGOHUD", Kind::Bool, "true", "frame rate overlay, when MangoHud is installed"),
+    s("mangohud", "ALR_MANGOHUD", Kind::Bool, "false", "start with the frame rate overlay shown (F1), when MangoHud is installed"),
     s("log_hud", "ALR_LOG_HUD", Kind::Bool, "false", "start with the app's log shown over its picture (F3)"),
     s("google", "ALR_GOOGLE", Kind::Bool, "true", "Google sign-in and services, through microG, for apps made for them"),
     s("microg", "ALR_MICROG_APK", Kind::Text, "", "microG Services APK to use; empty: the one from `alr play`, if any"),
@@ -188,6 +188,20 @@ fn edited(text: &str, at: &str, name: &str, value: &str) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Change settings in the section `at`.
+pub fn set(at: &str, changes: &[(&str, &str)]) -> Result<(), String> {
+    load()?;
+    let file = path();
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    for (k, v) in changes {
+        check(k, v)?;
+        text = edited(&text, at, k, v);
+    }
+    std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    let new = file.with_extension("toml.new");
+    std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, &file)).map_err(|e| format!("write {}: {e}", file.display()))
+}
+
 /// `alr config [PACKAGE] [NAME=VALUE...]`: show the settings, or change some.
 pub fn command(args: &[String]) -> Result<(), String> {
     let (package, changes) = match args.first() {
@@ -199,16 +213,9 @@ pub fn command(args: &[String]) -> Result<(), String> {
     }
     let file = path();
     if !changes.is_empty() {
-        load()?;
-        let mut text = std::fs::read_to_string(&file).unwrap_or_default();
-        for c in changes {
-            let (k, v) = c.split_once('=').ok_or_else(|| format!("{c:?}: expected NAME=VALUE"))?;
-            check(k, v)?;
-            text = edited(&text, package, k, v);
-        }
-        std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-        let new = file.with_extension("toml.new");
-        std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, &file)).map_err(|e| format!("write {}: {e}", file.display()))?;
+        let changes: Vec<_> = changes.iter().map(|c| c.split_once('=').ok_or_else(|| format!("{c:?}: expected NAME=VALUE")))
+            .collect::<Result<_, _>>()?;
+        set(package, &changes)?;
     }
     let entries = load()?;
     println!("{}{}\n", file.display(), if file.exists() { "" } else { " (not there yet: everything built in)" });

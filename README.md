@@ -109,10 +109,9 @@ desktop's menu. Pressing Open closes the store and starts the app.
 | Mouse | touch |
 | Keyboard | types into the app |
 | `Esc` | back |
-| `F1` | edit on-screen controls: bind keys, mouse and gamepad to places on the screen |
+| `F1` | edit on-screen controls: bind keys, mouse and gamepad to places on the screen; frame rate overlay on or off (after `scripts/fetch-mangohud.sh`) |
 | `F2` | controls on or off |
 | `F3` | the app's log over its picture, newest lines last |
-| `Right Shift` + `F12` | frame rate overlay (after `scripts/fetch-mangohud.sh`) |
 
 ### Google services
 
@@ -174,7 +173,7 @@ memory = 6144
 
 ["com.example.game"]
 size = "1920x1080"
-mangohud = false
+mangohud = true
 ```
 
 | Setting | Built in | |
@@ -190,7 +189,7 @@ mangohud = false
 | `network` | `true` | Let apps that declare `INTERNET` use the network |
 | `memory` | `4096` | Memory for the app in MiB, 256 to 8192 |
 | `translate` | `true` | Run ARM64-only apps through Tachyon |
-| `mangohud` | `true` | Frame rate overlay, when MangoHud is installed |
+| `mangohud` | `false` | Start with the frame rate overlay shown, when MangoHud is installed; `F1` switches it and remembers it for the app |
 | `log_hud` | `false` | Start with the app's log shown over its picture, as `F3` does |
 | `google` | `true` | Google sign-in and services, through microG, for apps made for them |
 | `microg` | | Path of the microG Services APK, for apps that need Google services |

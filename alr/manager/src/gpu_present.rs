@@ -15,13 +15,13 @@ const LAYER_NAME: &str = "VK_LAYER_MANGOHUD_overlay";
 const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000;
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000;
 
-/// Turn the overlay on for this process. Call before starting threads: it edits the environment.
-/// Returns false when it is disabled (`ALR_MANGOHUD=0`) or MangoHud is not installed.
-pub fn enable_mangohud() -> bool {
-    if std::env::var("ALR_MANGOHUD").as_deref() == Ok("0")
-        || std::env::var("MANGOHUD").as_deref() == Ok("0")
-        || std::env::var_os("DISABLE_MANGOHUD").is_some() {
-        return false;
+/// Get the overlay ready for this process, shown from the start or not: F1 can turn it on later. Call before
+/// starting threads: it edits the environment. None when MangoHud is not installed or the user keeps it out of
+/// every program, else whether it is wanted now (`mangohud = true`).
+pub fn prepare_mangohud() -> Option<bool> {
+    let wanted = crate::config::on("ALR_MANGOHUD");
+    if std::env::var("MANGOHUD").as_deref() == Ok("0") || std::env::var_os("DISABLE_MANGOHUD").is_some() {
+        return None;
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let cache = home.join(".cache/alr/mangohud");
@@ -33,8 +33,8 @@ pub fn enable_mangohud() -> bool {
     if !system {
         let layer = cache.join("layer");
         if !layer.join("MangoHud.x86_64.json").is_file() {
-            eprintln!("alr: MangoHud overlay unavailable; run scripts/fetch-mangohud.sh (ALR_MANGOHUD=0 hides this)");
-            return false;
+            if wanted { eprintln!("alr: MangoHud overlay unavailable; run scripts/fetch-mangohud.sh"); }
+            return None;
         }
         let mut paths = layer.into_os_string();
         if let Some(old) = std::env::var_os("VK_ADD_IMPLICIT_LAYER_PATH").filter(|v| !v.is_empty()) {
@@ -55,7 +55,7 @@ pub fn enable_mangohud() -> bool {
         std::env::set_var("MANGOHUD_CONFIGFILE", config);
     }
     std::env::set_var("MANGOHUD", "1");
-    true
+    Some(wanted)
 }
 
 fn vk_err(what: &'static str) -> impl Fn(vk::Result) -> String {

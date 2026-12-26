@@ -21,6 +21,7 @@ enum Act {
     Size,
     Speed,
     Hints,
+    Fps,
     Remove,
     Pad(PadMode),
     Layout,
@@ -46,11 +47,13 @@ pub struct Ui {
     ask: Option<(u64, std::sync::Arc<Prompt>, Instant)>,
     pub answer: Option<(u64, bool)>,
     pub log: super::log::LogView,
+    /// Whether the frame rate overlay is wanted; None when there is none to turn on.
+    pub fps: Option<bool>,
 }
 
 impl Default for Ui {
     fn default() -> Ui {
-        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None, ask: None, answer: None, log: Default::default() }
+        Ui { open: false, dirty: true, chosen: None, listen: None, drag: None, mouse: (-1.0, -1.0), zones: vec![], toast: None, ask: None, answer: None, log: Default::default(), fps: None }
     }
 }
 
@@ -238,6 +241,7 @@ impl Controls {
             Act::Size => if let Some(i) = chosen { self.profile.items[i].r = MIN_R + t * (MAX_R - MIN_R); },
             Act::Speed => if let Some(i) = chosen { self.profile.items[i].speed = MIN_SPEED + t * (MAX_SPEED - MIN_SPEED); },
             Act::Hints => self.profile.hints = t,
+            Act::Fps => self.ui.fps = self.ui.fps.map(|on| !on),
             Act::Remove => if let Some(i) = self.ui.chosen.take() {
                 self.profile.items.remove(i);
                 self.reset();
@@ -379,7 +383,7 @@ impl Controls {
     fn sign_rect(&self, w: f32, h: f32, s: f32) -> Rect {
         let rows = match self.ui.chosen.and_then(|i| self.profile.items.get(i)) {
             Some(it) => match it.kind { Kind::Stick => 236.0, Kind::Tap => 224.0, Kind::Look => 278.0 },
-            None => if self.profile.items.is_empty() { 336.0 } else { 270.0 },
+            None => (if self.profile.items.is_empty() { 336.0 } else { 270.0 }) + if self.ui.fps.is_some() { 54.0 } else { 0.0 },
         } * s;
         let m = 24.0 * s;
         let at = self.ui.chosen.map(|i| (self.profile.items[i].x, self.profile.items[i].y));
@@ -506,6 +510,11 @@ impl Controls {
             let hints = self.profile.hints;
             self.slider(c, x, y, iw, "Key hints while playing", &format!("{:.0}%", hints * 100.0), hints, Act::Hints, s);
             y += 54.0 * s;
+            if let Some(on) = self.ui.fps {
+                c.text("Frame rate overlay", x, y + 5.0 * s, 14.0 * s, Medium, grey);
+                self.pill(c, Rect::new(x + iw - 72.0 * s, y - 18.0 * s, 72.0 * s, 36.0 * s), if on { "On" } else { "Off" }, on, Act::Fps, s);
+                y += 54.0 * s;
+            }
             c.text("F1 opens and closes this screen.", x, y, 13.0 * s, Medium, grey);
             c.text("F2 turns controls off so you can type.", x, y + 18.0 * s, 13.0 * s, Medium, grey);
             return;
@@ -610,6 +619,11 @@ mod tests {
         click(&mut c, Act::Layout);
         click(&mut c, Act::Pad(PadMode::Touch));
         assert_eq!(c.profile.pad, PadMode::Touch);
+        c.ui.fps = Some(false);
+        click(&mut c, Act::Fps);
+        assert_eq!(c.ui.fps, Some(true));
+        click(&mut c, Act::Fps);
+        assert_eq!(c.ui.fps, Some(false));
         let n = c.profile.items.len();
         click(&mut c, Act::Pick(0));
         click(&mut c, Act::Remove);
@@ -633,6 +647,7 @@ mod tests {
         };
         let mut c = Controls::new(Profile::default(), None, 1920, 1080);
         c.open_editor(true);
+        c.ui.fps = Some(false);
         shot(&mut c, "empty", W, H);
         c.act(Act::Layout, 0.0, Rect::default());
         c.pad_name = Some("Microsoft X-Box 360 pad".into());
@@ -643,6 +658,9 @@ mod tests {
             shot(&mut c, name, W, H);
         }
         shot(&mut c, "phone", 405, 900);
+        c.ui.chosen = None;
+        c.ui.fps = Some(true);
+        shot(&mut c, "phone-app", 405, 900);
         c.open_editor(false);
         c.key(17, true);
         c.key(32, true);
