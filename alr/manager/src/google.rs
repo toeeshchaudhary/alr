@@ -42,7 +42,7 @@ pub fn open(package: &str, window: &str, sysroot: &Path, dir: &Path) -> Result<C
     let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     crate::fresh(&mut c);
     // A phone's screen, whatever the app has.
-    for name in ["ALR_FRAME_SIZE", "ALR_FRAME_DENSITY", "ALR_REGISTRY_LOG", "ALR_PHONE", "ALR_PROPS"] { c.env_remove(name); }
+    for name in ["ALR_FRAME_SIZE", "ALR_FRAME_DENSITY", "ALR_REGISTRY_LOG", "ALR_PHONE", "ALR_PHONE_BUILT_IN", "ALR_PROPS"] { c.env_remove(name); }
     // It has no use without the app. Call this on a thread that outlives the window: the kernel goes by that.
     // SAFETY: a single system call.
     unsafe { c.pre_exec(|| { crate::sys::die_with_parent(); Ok(()) }); }

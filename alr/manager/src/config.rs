@@ -33,7 +33,7 @@ pub const SETTINGS: &[Setting] = &[
     s("size", "ALR_FRAME_SIZE", Kind::Size, "", "screen in pixels, WIDTHxHEIGHT; empty: a phone, turned the way the app wants"),
     s("density", "ALR_FRAME_DENSITY", Kind::Number(80, 640), "", "screen density in dpi; empty: that of a 360 dp wide phone"),
     s("refresh", "ALR_DISPLAY_REFRESH", Kind::Number(30, 360), "", "display refresh rate in Hz; empty: the monitor's, at most 120"),
-    s("phone", "ALR_PHONE", Kind::Phone, "", "phone the app believes it runs on, for games that ask; empty: ALR Phone"),
+    s("phone", "ALR_PHONE", Kind::Phone, crate::phones::DEFAULT, "phone the app believes it runs on, for games that ask; alr: ALR Phone"),
     s("rotate", "ALR_AUTO_ROTATE", Kind::Bool, "true", "turn the screen when the app asks for it"),
     s("gpu", "ALR_HOST_VULKAN", Kind::Bool, "true", "draw with this computer's Vulkan driver"),
     s("gpu_ui", "ALR_GPU_UI", Kind::Bool, "true", "draw app screens on the GPU too, as a phone does"),
@@ -152,6 +152,7 @@ pub fn apply(package: &str) -> Result<(), String> {
     for setting in SETTINGS {
         let (v, from) = value(&entries, package, setting);
         if v.is_empty() || from == "environment" { continue; }
+        if setting.name == "phone" && from == "built in" { std::env::set_var("ALR_PHONE_BUILT_IN", "1"); }
         std::env::set_var(setting.var, match v.as_str() { "true" => "1", "false" => "0", v => v });
     }
     for name in entries.iter().map(|e| &e.1).filter(|n| is_variable(n)) {

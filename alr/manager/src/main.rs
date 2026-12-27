@@ -3347,13 +3347,12 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         Some(v) => Some(phones::identity(&v).map_err(|e| format!("phone = {v}: expected {e}"))?),
         None => None,
     };
-    if let Some(p) = &phone {
+    if let Some(p) = phone.as_ref().filter(|p| !p.props.is_empty()) {
         let own = std::env::var("ALR_PROPS").map(|v| v + ";").unwrap_or_default(); // the first one counts
         std::env::set_var("ALR_PROPS", own + &p.props);
     }
-    // Phones have 60 to 120 Hz, some for games more. Drawing more often than that costs power for little, so it has to be asked for.
     if open_window && std::env::var("ALR_DISPLAY_REFRESH").map_or(true, |v| v.is_empty()) {
-        if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", hz.clamp(30, phone.and_then(|p| p.hz).unwrap_or(120)).to_string()); }
+        if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", phones::refresh(hz, phone.as_ref(), !config::on("ALR_PHONE_BUILT_IN")).to_string()); }
     }
     let chosen = std::env::var("ALR_FRAME_SIZE").ok();
     // Without a chosen size the app's manifest decides which way up it starts (java/alr/Rotation.java).
