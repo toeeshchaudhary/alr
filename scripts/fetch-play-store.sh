@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Fetch Google's Play Store APK, for `alr play`. It is Google's, not part of ALR, and is not to be passed on: this
-# takes it from the Android 16 emulator image that Google offers for download (1.8 GB; about 5 GB of space while it
+# takes it from the Android 16 emulator image that Google offers for download (1.8 GB; about 6 GB of space while it
 # runs), under the terms at https://developer.android.com/studio/terms.
 #
-# Usage: fetch-play-store.sh OUT.apk        Needs: curl, python3, fsck.erofs (package erofs-utils, 1.9 or newer)
+# Usage: fetch-play-store.sh OUT.apk        Needs: curl, python3, and the fsck.erofs of the Android 16 that ALR set up
 set -euo pipefail
 OUT="${1:?usage: fetch-play-store.sh OUT.apk}"
 URL="https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-36_r07.zip"
 SHA1="16fa3c441d29fde6c9eea2f766eecf77032d68b4"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EROFS="${ALR_FSCK_EROFS:-fsck.erofs}"
-command -v "$EROFS" >/dev/null || { echo "fetch-play-store: fsck.erofs is missing, install erofs-utils" >&2; exit 1; }
+# Android brings the tool that unpacks its images, and it runs here with Android's own linker and libraries.
+SYS="${ALR_ANDROID_SYSROOT:-$HOME/.cache/alr/android16/sysroot}"
+LINKER="$SYS/apex/com.android.runtime/bin/linker64"
+[ -x "$LINKER" ] && [ -f "$SYS/system/bin/fsck.erofs" ] || { echo "fetch-play-store: no Android 16 in $SYS, run scripts/setup.sh first" >&2; exit 1; }
+unpack() { # IMAGE DIRECTORY
+  LD_LIBRARY_PATH="$SYS/apex/com.android.runtime/lib64/bionic:$SYS/system/lib64" "$LINKER" "$SYS/system/bin/fsck.erofs" --extract="$2" --overwrite "$1"
+}
 
 mkdir -p "$(dirname "$OUT")"
 WORK="$(dirname "$OUT")/play-store-work"
@@ -35,7 +40,8 @@ a.dump_partition(image, first * 512, a.parse_super_logical(image, first * 512, (
                  os.path.join(work, "product.img"))
 os.remove(image)
 PY
-"$EROFS" --extract="$WORK/Phonesky" --overwrite --path=/priv-app/Phonesky "$WORK/product.img" >/dev/null
-mv -f "$WORK/Phonesky/Phonesky.apk" "$OUT"
+echo "Unpacking the Play Store"
+unpack "$WORK/product.img" "$WORK/product" >"$WORK/unpack.log" 2>&1 || { tail -5 "$WORK/unpack.log" >&2; exit 1; }
+mv -f "$WORK/product/priv-app/Phonesky/Phonesky.apk" "$OUT"
 rm -rf "$WORK"
 echo "$OUT"

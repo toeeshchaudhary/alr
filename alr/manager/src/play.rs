@@ -5,6 +5,11 @@ use crate::microg::{PACKAGE as MICROG, STORE};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The microG release this ALR is tested with, from microG's own releases.
+const MICROG_URL: &str = "https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/com.google.android.gms-252432036.apk";
+const MICROG_SHA256: &str = "1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382";
+const MICROG_SIZE: u64 = 108_520_063;
+
 const SIGN_IN: &str = "org.microg.gms.auth.login.LoginActivity";
 
 fn accounts() -> Option<String> {
@@ -32,13 +37,36 @@ pub fn have_microg() -> Result<(), String> {
     install(apk.into(), MICROG)
 }
 
+/// The same, fetching it when nobody named one.
+fn fetch_microg() -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if installed(MICROG) || std::env::var("ALR_MICROG_APK").is_ok_and(|p| !p.is_empty()) { return have_microg(); }
+    let dir = crate::alr_root().join("play-store");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let apk = dir.join("microg.apk");
+    println!("Downloading microG, which stands in for Google's services ({} MB)", MICROG_SIZE / 1_000_000);
+    let ok = Command::new("curl").args(["--disable", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+        "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "--progress-bar", "--max-filesize"]).arg(MICROG_SIZE.to_string())
+        .arg("--output").arg(&apk).arg(MICROG_URL).status().map_err(|e| format!("curl: {e}"))?.success();
+    let result = if !ok { Err("microG could not be downloaded".into()) } else {
+        std::fs::read(&apk).map_err(|e| e.to_string()).and_then(|data| {
+            if format!("{:x}", Sha256::digest(&data)) != MICROG_SHA256 { return Err("the download is not the microG expected; nothing was installed".into()); }
+            install(apk.clone(), MICROG)
+        })
+    };
+    let _ = std::fs::remove_file(&apk);
+    result
+}
+
 fn set_up() -> Result<(), String> {
-    have_microg()?;
+    if !crate::framework_ready() { return Err("Android is not set up yet; run scripts/setup.sh first, see README.md".into()); }
+    fetch_microg()?;
     if !installed(STORE) {
         let apk = crate::alr_root().join("play-store/Phonesky.apk");
         if !apk.is_file() {
             let script = crate::find_repo_script("fetch-play-store.sh").ok_or("scripts/fetch-play-store.sh not found")?;
-            let ok = Command::new("bash").arg(script).arg(&apk).status().map_err(|e| format!("bash: {e}"))?.success();
+            let ok = Command::new("bash").arg(script).arg(&apk)
+                .env("ALR_ANDROID_SYSROOT", crate::default_sysroot().unwrap_or_default()).status().map_err(|e| format!("bash: {e}"))?.success();
             if !ok { return Err("the Play Store could not be fetched".into()); }
         }
         install(apk, STORE)?;
@@ -66,6 +94,15 @@ pub fn command(words: &[String], options: &[String]) -> Result<(), String> {
             }
             Err(format!("start the Play Store: {}", alr(&["run", STORE, "--engine", "framework"])?.args(options).exec()))
         }
+        ["install"] => {
+            if installed(MICROG) && installed(STORE) {
+                println!("Google Play is installed already. Open it with: alr play");
+                return Ok(());
+            }
+            set_up()?;
+            println!("Google Play is installed. Open it, and sign in, with: alr play");
+            Ok(())
+        }
         ["signout"] => {
             if !installed(MICROG) { return Ok(()); }
             crate::cmd_uninstall(MICROG, true)?;
@@ -73,6 +110,6 @@ pub fn command(words: &[String], options: &[String]) -> Result<(), String> {
             println!("The account and the Play Store's data are gone from this computer.");
             Ok(())
         }
-        _ => Err("usage: alr play [signin|signout]".into()),
+        _ => Err("usage: alr play [install|signin|signout]".into()),
     }
 }

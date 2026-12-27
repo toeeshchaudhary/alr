@@ -118,14 +118,13 @@ desktop's menu. Pressing Open closes the store and starts the app.
 ### Google services
 
 ALR contains no Google code. Apps that need Google Play services can use
-[microG](https://microg.org), which runs unmodified in processes of its own:
+[microG](https://microg.org), which runs unmodified in processes of its own. `alr play install` fetches it along with
+Google Play. Apps made for Google's services then get it by themselves; `alr config <app> google=false` leaves it out for
+one app. To use a microG of your own instead:
 
 ```sh
 alr config microg=/path/to/com.google.android.gms.apk microg_sha256=$(sha256sum /path/to/com.google.android.gms.apk | cut -d' ' -f1)
 ```
-
-Apps made for Google's services then get it by themselves; `alr config <app> google=false` leaves it out for one app. The
-line above is not needed if `alr play` is set up already.
 
 **Sign in with Google** works from other apps too. The app's button opens a second window with Google's accounts, and
 adds one if there is none. You choose, the window closes, and the app gets what Google issued for it: a token for that
@@ -138,12 +137,16 @@ app, never your login.
 
 ### Google Play
 
-Once microG is set as above, `alr play` opens Google's own Play Store. The first time it fetches the store from the Android 16
-emulator image that Google offers for download (1.8 GB, needs `erofs-utils` 1.9), checks Google's signature and asks you
-to sign in on Google's page.
+```sh
+alr play install    # once: microG and the Play Store
+alr play            # open the store, and sign in on Google's page the first time
+```
+
+`alr play install` downloads microG from its makers (109 MB) and takes the store from the Android 16 emulator image that
+Google offers for download (1.8 GB). It checks both signatures. It needs about 6 GB of free space
+while it works and deletes the image afterwards.
 
 ```sh
-alr play            # open the store; signs in first when needed
 alr play signin     # another go at signing in
 alr play signout    # forget the account and the store's data
 ```

@@ -4375,7 +4375,7 @@ fn usage() -> &'static str {
            [--engine framework|art|interpreter] [--sysroot DIR] [--enforce-permissions] [--isolate] [--json]
                                           interpreter is the default until `alr framework setup` has run;
                                           --isolate (interpreter) uses namespaces and seccomp
-       play [signin|signout]             Google's Play Store, with your Google account; see README.md
+       play [install|signin|signout]     Google's Play Store, with your Google account; install only sets it up
        config [<package>] [NAME=VALUE]...   show or change settings, for every app or for one
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
