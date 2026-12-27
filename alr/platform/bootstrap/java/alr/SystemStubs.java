@@ -284,6 +284,21 @@ final class SystemStubs {
         return target < 33 || permission("android.permission.POST_NOTIFICATIONS", owner) == GRANTED;
     }
 
+    private static final String PHONE_FEATURES = "android.hardware.microphone,android.hardware.camera,"
+            + "android.hardware.camera.any,android.hardware.camera.front,android.hardware.camera.autofocus,"
+            + "android.hardware.camera.flash,android.hardware.location,android.hardware.location.gps,"
+            + "android.hardware.location.network,android.hardware.sensor.accelerometer,android.hardware.sensor.gyroscope,"
+            + "android.hardware.sensor.compass,android.hardware.sensor.light,android.hardware.sensor.proximity,"
+            + "android.hardware.telephony,android.hardware.telephony.gsm,android.hardware.telephony.data,"
+            + "android.hardware.telephony.calling,android.hardware.telephony.messaging,"
+            + "android.hardware.telephony.subscription,android.hardware.telephony.radio.access,"
+            + "android.hardware.bluetooth,android.hardware.bluetooth_le,android.hardware.wifi.direct,"
+            + "android.hardware.fingerprint,android.hardware.touchscreen.multitouch.jazzhand,"
+            + "android.hardware.opengles.aep,android.software.app_widgets,android.software.home_screen,"
+            + "android.software.input_methods,android.software.picture_in_picture,android.software.live_wallpaper,"
+            + "android.software.backup,android.software.print,android.software.midi,android.software.device_admin,"
+            + "android.software.voice_recognizers";
+
     /** What this runtime really provides. Versioned features carry the version they support. */
     static final Map<String, Integer> FEATURES = new HashMap<>();
     static {
@@ -291,14 +306,24 @@ final class SystemStubs {
                 "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch",
                 "android.hardware.touchscreen.multitouch.distinct", "android.hardware.faketouch",
                 "android.hardware.screen.portrait", "android.hardware.screen.landscape",
-                "android.hardware.wifi", "android.hardware.ram.normal"
+                "android.hardware.wifi", "android.hardware.ram.normal", "android.hardware.audio.output"
         }) FEATURES.put(f, 0);
         FEATURES.put("android.hardware.vulkan.version", 0x403000); // the bridge caps at Vulkan 1.3
         FEATURES.put("android.hardware.vulkan.level", 0);
         FEATURES.put("android.hardware.vulkan.compute", 0);
         for (String f : MiniRuntime.WEBVIEW_APKS)
             if (new java.io.File(f).isFile()) FEATURES.put("android.software.webview", 0);
+        // For tests only: hardware that is not there, to find out why a store hides an app. ALR_EXTRA_FEATURES is a
+        // list of names, or `phone` for what phones have. An app that then uses such hardware will not get it.
+        String extra = System.getenv("ALR_EXTRA_FEATURES");
+        if (extra != null && !extra.isEmpty()) {
+            for (String f : (extra.equals("phone") ? PHONE_FEATURES : extra).split(",")) FEATURES.putIfAbsent(f.trim(), 0);
+            Log.w(TAG, "reporting hardware that is not there: " + extra);
+        }
     }
+
+    /** Libraries an app may ask for by name: the one every app gets here (MiniRuntime). */
+    private static final String[][] LIBRARIES = {{"org.apache.http.legacy", "/system/framework/org.apache.http.legacy.jar"}};
 
     static boolean hasFeature(String name, int version) {
         Integer have = name == null ? null : FEATURES.get(name);
@@ -377,6 +402,19 @@ final class SystemStubs {
                 list.add(gl);
                 reply.writeNoException();
                 writeSlice(reply, list);
+                return true;
+            }
+            case "getSystemSharedLibraryNames": {
+                reply.writeNoException();
+                String[] names = new String[LIBRARIES.length];
+                for (int i = 0; i < names.length; i++) names[i] = LIBRARIES[i][0];
+                reply.writeStringArray(names);
+                return true;
+            }
+            case "getSystemSharedLibraryNamesAndPaths": {
+                reply.writeNoException();
+                reply.writeInt(LIBRARIES.length);
+                for (String[] l : LIBRARIES) { reply.writeString(l[0]); reply.writeString(l[1]); }
                 return true;
             }
             case "checkPermission": { // (permName, pkgName, userId)
