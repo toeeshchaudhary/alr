@@ -30,6 +30,7 @@ final class DecorLoop {
     private static final int TICK_MS = 100, FULL_MS = 500, FULL_BEHIND_SURFACE_MS = 1000;
     private static final int CALLBACK_COMMIT = 4; // after the frame's input, animations and traversals
     private static final boolean DUMP = "1".equals(System.getenv("ALR_DUMP_VIEWS"));
+    private static final File ASKED = new File("/data/alr-framework/dump-views");
     static final boolean STATS = "1".equals(System.getenv("ALR_DEBUG_DECOR"));
 
     private static Handler handler;
@@ -145,7 +146,11 @@ final class DecorLoop {
         }
         if (MiniRuntime.dispatchTreeObserver(decor, "dispatchOnPreDraw") || decor.isLayoutRequested())
             MiniRuntime.layoutDecor(decor, w, h); // a listener changed something
-        if (DUMP && full && dumps++ % 10 == 0) MiniRuntime.dumpViews(decor, 0);
+        // While it runs: touch /data/alr-framework/dump-views in the sysroot.
+        if (full && (DUMP && dumps++ % 10 == 0 || ASKED.delete())) {
+            MiniRuntime.dumpViews(decor, 0);
+            SubWindows.dump();
+        }
         SubWindows.beginDraw(decor);
         boolean views = SurfaceFeed.present(decor);
         // A game's few buttons are not worth a renderer of their own.

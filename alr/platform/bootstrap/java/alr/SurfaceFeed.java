@@ -69,6 +69,20 @@ final class SurfaceFeed {
     private static native int rgbToRgba(android.hardware.HardwareBuffer b, ByteBuffer out, int w, int h);
     private static native int yuvToRgba(android.hardware.HardwareBuffer b, ByteBuffer out, int w, int h);
 
+    /** Memory for pixels, outside the Java heap: that one is the app's, and a direct buffer counts there too. */
+    private static ByteBuffer memory(int size) {
+        try (android.os.SharedMemory m = android.os.SharedMemory.create("alr-pixels", size)) {
+            return m.mapReadWrite();
+        } catch (Exception e) {
+            Log.w(TAG, "pixels: " + e);
+            return ByteBuffer.allocateDirect(size);
+        }
+    }
+
+    private static void free(ByteBuffer b) {
+        if (b instanceof java.nio.MappedByteBuffer) android.os.SharedMemory.unmap(b); // nothing to do for the other kind
+    }
+
     /** What an app draws into, and its newest picture. */
     static final class Queue {
         final ImageReader reader;
@@ -89,13 +103,20 @@ final class SurfaceFeed {
             setDefaults(surface, w, h, PixelFormat.RGBA_8888); // the buffers alone
         }
 
+        /** Frame thread: it is out of sight. An app can keep old players for long; the picture is converted again if it comes back. */
+        void rest() {
+            if (rgba != null) free(rgba);
+            rgba = null;
+            converted = false;
+        }
+
         void listen() { reader.setOnImageAvailableListener(r -> arrived(this), thread()); }
 
         void close() {
             reader.setOnImageAvailableListener(null, null);
             if (last != null) last.close();
             last = null;
-            rgba = null;
+            rest();
             files.close();
             reader.close();
         }
@@ -263,7 +284,7 @@ final class SurfaceFeed {
         int size = fw * fh * 4;
         ByteBuffer px;
         synchronized (spare) {
-            do px = spare.poll(); while (px != null && px.capacity() != size);
+            while ((px = spare.poll()) != null && px.capacity() != size) if (px != drawn) free(px);
         }
         if (px == null || px == drawn) { // the last is kept to compare with
             ByteBuffer kept = px;
@@ -272,7 +293,7 @@ final class SurfaceFeed {
                 if (kept != null) spare.add(kept);
             }
         }
-        if (px == null || px.capacity() != size) px = ByteBuffer.allocateDirect(size);
+        if (px == null || px.capacity() != size) px = memory(size);
         px.clear();
         bitmap.copyPixelsToBuffer(px);
         px.clear();
@@ -643,7 +664,10 @@ final class SurfaceFeed {
         int format = hw.getFormat();
         if (converts(format)) {
             if (!q.converted) {
-                if (q.rgba == null || q.rgba.capacity() != p.iw * p.ih * 4) q.rgba = ByteBuffer.allocateDirect(p.iw * p.ih * 4);
+                if (q.rgba == null || q.rgba.capacity() != p.iw * p.ih * 4) {
+                    q.rest();
+                    q.rgba = memory(p.iw * p.ih * 4);
+                }
                 int r = yuv(format) ? yuvToRgba(hw, q.rgba, p.iw, p.ih) : rgbToRgba(hw, q.rgba, p.iw, p.ih);
                 if (r != 0) throw new IllegalStateException("cannot read a frame of format " + format + ": " + r);
                 q.converted = true;
@@ -743,7 +767,10 @@ final class SurfaceFeed {
                 if (plain && only.stride == fw * 4) {
                     frame = only.pixels; // the same, copied
                 } else {
-                    if (out == null || out.capacity() != size) out = ByteBuffer.allocateDirect(size).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    if (out == null || out.capacity() != size) {
+                        if (out != null) free(out);
+                        out = memory(size);
+                    }
                     compose(found, d, fw, fh);
                     frame = out;
                 }

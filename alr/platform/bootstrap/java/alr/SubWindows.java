@@ -219,6 +219,13 @@ final class SubWindows {
         } catch (Throwable t) { Log.w(TAG, "window focus: " + t); }
     }
 
+    static void dump() {
+        for (Win win : windows) {
+            Log.i(TAG, "window " + win.frame + " flags=" + Integer.toHexString(win.lp.flags) + " dim=" + win.lp.dimAmount + " alpha=" + win.lp.alpha);
+            MiniRuntime.dumpViews(win.root, 1);
+        }
+    }
+
     static void draw(Canvas canvas) {
         for (Win win : windows) {
             if (win.has(WindowManager.LayoutParams.FLAG_DIM_BEHIND))

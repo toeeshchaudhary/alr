@@ -261,6 +261,7 @@ final class Layers {
             if (l.queue == null || attached(l)) continue;
             if (references(l.queue.surface) > l.unused || connected(l.queue.surface)) {
                 idle = true;
+                l.queue.rest();
                 continue;
             }
             l.queue.close();

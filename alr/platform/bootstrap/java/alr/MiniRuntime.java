@@ -2187,7 +2187,10 @@ public class MiniRuntime {
                             | ApplicationInfo.FLAG_SUPPORTS_SCREEN_DENSITIES | ApplicationInfo.FLAG_RESIZEABLE_FOR_SCREENS
                             | ApplicationInfo.FLAG_SUPPORTS_SMALL_SCREENS | ApplicationInfo.FLAG_SUPPORTS_NORMAL_SCREENS
                             | ApplicationInfo.FLAG_SUPPORTS_LARGE_SCREENS | ApplicationInfo.FLAG_SUPPORTS_XLARGE_SCREENS
-                            | ApplicationInfo.FLAG_SUPPORTS_RTL);
+                            | ApplicationInfo.FLAG_SUPPORTS_RTL | ApplicationInfo.FLAG_LARGE_HEAP);
+                    if ((hostedManifestFlags & ApplicationInfo.FLAG_LARGE_HEAP) != 0) // as ActivityThread does
+                        Class.forName("dalvik.system.VMRuntime").getMethod("clearGrowthLimit")
+                                .invoke(Class.forName("dalvik.system.VMRuntime").getMethod("getRuntime").invoke(null));
                     hostedNetworkConfig = getIntField(parsed.applicationInfo, "networkSecurityConfigRes");
                 }
                 // Keep the manifest's own ActivityInfo (theme, orientation, configChanges, ...):
@@ -2845,6 +2848,13 @@ public class MiniRuntime {
         }
     }
 
+    private static void describe(StringBuilder sb, String what, android.graphics.drawable.Drawable d) {
+        if (d == null) return;
+        sb.append(what).append(d.getClass().getSimpleName()).append('/').append(d.getAlpha());
+        if (d instanceof android.graphics.drawable.ColorDrawable)
+            sb.append('#').append(Integer.toHexString(((android.graphics.drawable.ColorDrawable) d).getColor()));
+    }
+
     static void dumpViews(View v, int depth) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < depth; i++) sb.append("  ");
@@ -2852,6 +2862,14 @@ public class MiniRuntime {
                 .append(" vis=").append(v.getVisibility()).append(" alpha=").append(v.getAlpha())
                 .append(" at=").append(v.getX()).append(',').append(v.getY());
         if (v.isLayoutRequested()) sb.append(" layout-requested");
+        if (v.getZ() != 0) sb.append(" z=").append(v.getZ());
+        if (v.getLayerType() != 0) sb.append(" layer=").append(v.getLayerType());
+        if (v.getScrollX() != 0 || v.getScrollY() != 0) sb.append(" scroll=").append(v.getScrollX()).append(',').append(v.getScrollY());
+        try {
+            if (v.getId() != View.NO_ID) sb.append(" id=").append(v.getResources().getResourceEntryName(v.getId()));
+        } catch (Exception ignored) {} // made by the app at run time
+        describe(sb, " bg=", v.getBackground());
+        describe(sb, " fg=", v.getForeground());
         if (v instanceof android.webkit.WebView) {
             android.webkit.WebView web = (android.webkit.WebView) v;
             if ("1".equals(System.getenv("ALR_DEBUG_WEBVIEW"))) // DevTools on @webview_devtools_remote_<pid>
