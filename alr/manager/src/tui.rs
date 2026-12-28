@@ -1,7 +1,7 @@
 //! The configurator in a terminal. The settings are text; where the terminal can show pictures, `scene.rs` adds the name
 //! of the app in large type, the icons, and a phone that shows what the settings do.
 
-use crate::configurator::{readable, shown, Configurator, From, Key, Mode, GROUPS};
+use crate::configurator::{readable, shown, words, Configurator, From, Key, Mode, GROUPS};
 use crate::config::{Kind, Setting};
 use crate::picture::{self, Picture, Way};
 use crate::scene::{self, Card, Phone, HOT, INK};
@@ -146,7 +146,7 @@ impl Look {
     }
 }
 
-/// Where things are, in characters. The phone starts at column `phone`, right of the list; 0 without pictures.
+/// Where things are, in characters. The phone may use everything right of column `phone`; 0 without pictures.
 struct Layout { name: usize, icons: usize, phone: usize, list: usize, top: usize, body: usize, foot: usize }
 
 impl Layout {
@@ -156,7 +156,7 @@ impl Layout {
             let top = if tall { 3 } else { 2 };
             return Layout { name: 0, icons: 0, phone: 0, list: (w - 2).min(84), top, body: h - top - if tall { 3 } else { 2 }, foot: h - if tall { 2 } else { 1 } };
         }
-        let name = (h / 8).clamp(3, 7);
+        let name = (h / 7).clamp(3, 8);
         let icons = if h >= 40 { 3 } else { 2 };
         let top = 1 + name + 1 + icons + if h >= 34 { 2 } else { 1 };
         // Names and values stay close enough to read across.
@@ -170,15 +170,6 @@ fn phone_name(value: &str) -> String {
     if value == "alr" { return "ALR Phone".into(); }
     if let Some(model) = value.split('/').nth(1) { return model.into(); }
     value.split('-').map(|w| if w == "rog" { "ROG".into() } else if w == "oneplus" { "OnePlus".into() } else { let mut c = w.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect::<String>()) }).collect::<Vec<_>>().join(" ")
-}
-
-fn field(name: &str) -> String {
-    match name {
-        "gpu" => "Host GPU".into(), "gpu_ui" => "GPU for app UI".into(), "mangohud" => "Frame rate".into(), "log_hud" => "App log".into(), "compile" => "Compile apps".into(),
-        "translate" => "ARM64 apps".into(), "google" => "Google services".into(), "microg" => "microG APK".into(), "microg_sha256" => "microG SHA-256".into(),
-        "rotate" => "Auto-rotate".into(), "refresh" => "Refresh rate".into(), "audio" => "Sound".into(), "size" => "Screen size".into(),
-        n => phone_name(n),
-    }
 }
 
 /// The names of the places in a row, for terminals without pictures.
@@ -195,37 +186,49 @@ fn names(s: &mut Screen, c: &Configurator, y: usize) {
     }
 }
 
-fn phone_side(s: &mut Screen, c: &Configurator, look: &Look, l: &Layout, cards: &[Option<Card>], (cw, ch): (usize, usize)) {
+/// The name and the icons on top, the phone at the right. They share a picture where they can meet.
+fn pictures(s: &mut Screen, c: &Configurator, look: &Look, l: &Layout, cards: &[Option<Card>], (cw, ch): (usize, usize)) {
     let place = c.seen();
     let label = &c.places[place].label;
-    let across = s.w - 4;
-    match scene::headline(label, across * cw, l.name * ch) {
-        Some(picture) => s.tiles.push(Tile { x: 2, y: 1, picture }),
-        None => { s.text(2, l.name, across, label, INK, true); }
-    }
-    if let Some(picture) = scene::row(cards, place, across * cw, l.icons * ch) { s.tiles.push(Tile { x: 2, y: l.name + 2, picture }); }
+    let (across, rows) = (s.w - 4, l.foot);
+    let rest = Look::settled(c);
+    // An upright phone reaches the top, and the name ends before it.
+    let phone = if rest.turn > 0.0 { 0 } else { Phone::width(rest.shape, rows * ch) + 4 * cw };
+    let free = (across * cw).saturating_sub(phone).max(l.list * cw);
+    let blank = |h: usize| Picture { w: free, h, dots: vec![HOT; free * h] };
+    let name = scene::headline(label, free, l.name * ch);
+    let written = name.is_some();
+    let mut top = name.unwrap_or_else(|| blank(l.name * ch));
+    top.dots.extend(blank(ch).dots);
+    top.dots.extend(scene::row(cards, place, free, l.icons * ch).unwrap_or_else(|| blank(l.icons * ch)).dots);
+    top.h = top.dots.len() / free;
+    let mut top = scene::wider(top, across * cw - free);
 
-    let mut phone = phone_name(&value(c, "phone"));
-    if let Mode::Choose(at) = c.mode { if let Some(v) = c.choices().get(at).filter(|v| !matches!(v.0.as_str(), "" | "/")) { phone = phone_name(&v.0); } }
-    let mut facts = vec![phone];
-    for name in ["size", "density", "refresh"] {
-        let v = value(c, name);
-        if !v.is_empty() { facts.push(if name == "size" { v.replace('x', " × ") } else { shown().find(|s| s.name == name).map(|s| readable(s, &v)).unwrap_or(v) }); }
-    }
-    s.text(l.phone, l.foot, s.w - l.phone - 2, &facts.join(", "), INK, false);
+    let from = (l.phone - 2) * cw;
+    let mut right = top.part((from, 0, top.w - from, top.h));
+    right.h = rows * ch;
+    right.dots.resize(right.w * right.h, HOT);
     let on = |name| value(c, name) == "true";
-    let picture = Phone { cards, place: look.place, turn: look.turn, shape: look.shape, scale: look.scale, gestures: on("gestures"), fps: on("mangohud"), log: on("log_hud") }
-        .draw((s.w - l.phone - 2) * cw, (l.foot - 1 - l.top) * ch);
-    if let Some(picture) = picture { s.tiles.push(Tile { x: l.phone, y: l.top, picture }); }
+    let phone = Phone { cards, place: look.place, turn: look.turn, shape: look.shape, scale: look.scale, gestures: on("gestures"), fps: on("mangohud"), log: on("log_hud") };
+    if let Some(picture) = phone.draw(&right, l.top.saturating_sub(1) * ch) { s.tiles.push(Tile { x: l.phone, y: 1, picture }); }
+    top = top.part((0, 0, from, top.h));
+    if written { s.tiles.push(Tile { x: 2, y: 1, picture: top }); return; }
+    // A name the typeface has no characters for is written by the terminal.
+    s.text(2, l.name, l.phone - 3, label, INK, true);
+    let at = (l.name + 1) * ch;
+    s.tiles.push(Tile { x: 2, y: l.name + 2, picture: top.part((0, at, from, top.h - at)) });
 }
 
-const NAME: usize = 18;
+const NAME: usize = 20;
 
 /// What stands behind the name of a setting, and whether it is just what is normal.
 fn said(c: &Configurator, setting: &Setting) -> (String, bool) {
     let (value, from) = c.value(setting);
-    let text = match setting.kind { Kind::Phone => phone_name(&value), Kind::Size if !value.is_empty() => value.replace('x', " × "), _ => readable(setting, &value) };
-    (text, from == From::BuiltIn)
+    (spoken(setting, &value), from == From::BuiltIn)
+}
+
+fn spoken(setting: &Setting, value: &str) -> String {
+    match setting.kind { Kind::Phone => phone_name(value), Kind::Size if !value.is_empty() => value.replace('x', " × "), _ => readable(setting, value) }
 }
 
 /// The lines that open under the selected setting.
@@ -236,9 +239,7 @@ fn about(c: &Configurator, width: usize) -> Vec<String> {
         out.extend(match &c.message { Some((m, true)) => lines(m, width, 2), _ => lines(&format!("Type {}. Empty is back to normal.", s.kind.expects()), width, 2) });
         return out;
     }
-    let mut help = s.help.to_string();
-    if let Some(first) = help.get(..1).map(str::to_uppercase) { help.replace_range(..1, &first); }
-    let mut out = lines(&format!("{help}."), width, 3);
+    let mut out = lines(words(s.name).1, width, 3);
     if std::env::var_os(s.var).is_some_and(|v| !v.is_empty()) { out.extend(lines(&format!("{} is set in this terminal and wins.", s.var), width, 2)); }
     out
 }
@@ -272,11 +273,12 @@ fn settings(s: &mut Screen, c: &Configurator, x: usize, w: usize, top: usize, bo
                 let (selected, here) = (*n == c.at, c.is_here(setting));
                 if selected { s.fill(x, y, w, INK); }
                 let (strong, faint) = if selected { (WHITE, PALE) } else { (INK, FAINT) };
-                s.text(x + 2, y, NAME - 1, &field(setting.name), strong, selected);
+                s.text(x + 2, y, NAME - 1, words(setting.name).0, strong, selected);
                 let (text, normal) = said(c, setting);
                 let used = s.text(x + 2 + NAME, y, w - NAME - 4, &text, if normal { faint } else { strong }, here);
-                let note = if here { if c.place == 0 { "changed" } else { "only here" } } else if !normal && c.place > 0 { "from every app" } else { "" };
-                if NAME + used + note.len() + 6 <= w { s.text(x + w - 2 - note.len(), y, note.len(), note, faint, false); }
+                let usual = spoken(setting, &c.normal(setting));
+                let note = if here && usual != text { format!("normally {usual}") } else if !normal && c.place > 0 { "as for every app".into() } else { String::new() };
+                if NAME + used + wide(&note) + 6 <= w { s.text(x + w - 2 - wide(&note), y, w, &note, faint, false); }
             }
             Row::About(i) => {
                 s.fill(x, y, w, INK);
@@ -322,14 +324,14 @@ fn list(s: &mut Screen, title: &str, rows: &[(String, String)], at: usize, x: us
     thumb(s, x + w, top, body, rows.len(), first);
 }
 
-fn draw(c: &Configurator, look: &Look, cards: &[Option<Card>], w: usize, h: usize, pictures: Option<Pictures>) -> Screen {
+fn draw(c: &Configurator, look: &Look, cards: &[Option<Card>], w: usize, h: usize, shown: Option<Pictures>) -> Screen {
     let mut s = Screen::new(w, h);
     if w < 44 || h < 12 {
         s.text(0, 0, w, "Make this terminal larger, please.", INK, false);
         return s;
     }
-    let l = Layout::new(w, h, pictures.is_some());
-    match pictures { Some(p) if l.phone > 0 => phone_side(&mut s, c, look, &l, cards, p.cell), _ => names(&mut s, c, if h >= 20 { 1 } else { 0 }) }
+    let l = Layout::new(w, h, shown.is_some());
+    match shown { Some(p) if l.phone > 0 => pictures(&mut s, c, look, &l, cards, p.cell), _ => names(&mut s, c, if h >= 20 { 1 } else { 0 }) }
     let (x, room) = (0, l.list);
     match &c.mode {
         Mode::Choose(at) => {
@@ -363,14 +365,14 @@ fn draw(c: &Configurator, look: &Look, cards: &[Option<Card>], w: usize, h: usiz
     let keys: &[(&str, &str)] = match &c.mode {
         Mode::Edit(..) => &[("Enter", "save"), ("Esc", "cancel"), ("Ctrl+U", "clear")],
         Mode::Choose(_) | Mode::Find(..) => &[("↑↓", "move"), ("Enter", "choose"), ("Esc", "cancel")],
-        _ if number => &[("←→", "app"), ("Enter", "type"), ("- +", "step"), ("Backspace", "normal"), ("/", "find"), ("q", "quit")],
-        _ => &[("←→", "app"), ("Enter", "change"), ("Backspace", "normal"), ("/", "find"), ("q", "quit")],
+        _ if number => &[("←→", "app"), ("Enter", "type"), ("- +", "step"), ("Del", "reset"), ("/", "find"), ("q", "quit")],
+        _ => &[("←→", "app"), ("Enter", "change"), ("Del", "reset"), ("/", "find"), ("q", "quit")],
     };
     let mut at = x + 2;
     for (key, what) in keys {
         if at + wide(key) + 1 + wide(what) > room + 2 { break; }
         at += s.text(at, l.foot, 20, key, INK, true) + 1;
-        at += s.text(at, l.foot, 20, what, INK, false) + 3;
+        at += s.text(at, l.foot, 20, what, INK, false) + 2;
     }
     s
 }
@@ -677,7 +679,7 @@ mod tests {
             select(&mut c, s.name);
             for (w, h, p) in [(80, 12, None), (100, 30, SIXEL), (60, 20, SIXEL)] {
                 let screen = at_rest(&c, w, h, p);
-                assert!((1..h).any(|y| line(&screen, y).contains(&field(s.name)) && screen.cells[y * w..(y + 1) * w].iter().any(|c| c.bg == INK)), "{} {w}x{h}", s.name);
+                assert!((1..h).any(|y| line(&screen, y).contains(words(s.name).0) && screen.cells[y * w..(y + 1) * w].iter().any(|c| c.bg == INK)), "{} {w}x{h}", s.name);
             }
         }
         finish(c);
@@ -687,7 +689,7 @@ mod tests {
     fn only_what_changed_is_sent_and_it_comes_to_rest() {
         let mut c = sample("rest", "");
         let first = at_rest(&c, 100, 30, SIXEL);
-        assert_eq!(first.tiles.len(), 3);
+        assert_eq!(first.tiles.len(), 2);
         assert!(changes(Some(&first), &at_rest(&c, 100, 30, SIXEL), Colors::All, SIXEL).is_empty());
         c.at = 1;
         assert!(!changes(Some(&first), &at_rest(&c, 100, 30, SIXEL), Colors::All, SIXEL).contains("\x1bP"), "text alone");

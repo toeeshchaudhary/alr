@@ -5,11 +5,9 @@ use std::path::PathBuf;
 
 /// The settings in the order they are shown.
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("Screen", &["size", "density", "refresh", "rotate", "phone"]),
-    ("Speed", &["gpu", "gpu_ui", "memory", "compile", "translate"]),
-    ("Sound and network", &["audio", "microphone", "network"]),
-    ("Controls and overlays", &["gestures", "mangohud", "log_hud"]),
-    ("Google", &["google", "microg", "microg_sha256"]),
+    ("Screen", &["size", "density", "refresh", "rotate", "gestures", "mangohud", "log_hud"]),
+    ("What the app gets", &["phone", "memory", "network", "audio", "microphone", "google"]),
+    ("When something is wrong", &["gpu", "gpu_ui", "compile", "translate", "microg", "microg_sha256"]),
 ];
 
 #[derive(Clone, Copy)]
@@ -49,12 +47,37 @@ pub fn shown() -> impl Iterator<Item = &'static Setting> {
     GROUPS.iter().flat_map(|g| g.1).filter_map(|name| SETTINGS.iter().find(|s| s.name == *name))
 }
 
+/// Name and explanation, for people who do not know the file.
+pub fn words(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "size" => ("Size", "How many pixels the app gets, such as 1920x1080. Games often want a wide one."),
+        "density" => ("Density", "A higher number makes everything in the app larger."),
+        "refresh" => ("Refresh rate", "How often the picture can change in a second. Without a number: as often as your monitor, up to 120."),
+        "rotate" => ("Auto-rotate", "The window turns when the app turns its screen."),
+        "gestures" => ("Swipe gestures", "Swipe in from a side to go back, up from the bottom to go home."),
+        "mangohud" => ("Frame rate", "Show it from the start. F1 has the same switch while the app runs. Needs MangoHud."),
+        "log_hud" => ("App log", "Show it over the picture from the start. F3 does the same while the app runs."),
+        "phone" => ("Phone", "Which phone the app thinks this is. Some games offer better graphics to phones they know."),
+        "memory" => ("Memory", "The most the app may use. Large games need more."),
+        "network" => ("Internet", "Without it the app is offline."),
+        "audio" => ("Sound", "Whether you hear the app."),
+        "microphone" => ("Microphone", "The one apps record from, once you have allowed them to. Type off for none."),
+        "google" => ("Google services", "Google sign-in and what else apps expect from Google, through microG."),
+        "gpu" => ("GPU", "Draw with your graphics card. Turn this off only to see whether it is at fault."),
+        "gpu_ui" => ("GPU for menus", "Draw buttons, lists and text on the graphics card as well."),
+        "compile" => ("Compile apps", "Prepare an app's code once, after installing it."),
+        "translate" => ("ARM translation", "Needed for apps that were only made for phone processors."),
+        "microg" => ("microG file", "An APK to use instead of the one that alr play installed."),
+        "microg_sha256" => ("Its checksum", "The SHA-256 that this file must have."),
+        _ => ("", ""),
+    }
+}
+
 pub fn readable(setting: &Setting, value: &str) -> String {
     match (&setting.kind, value) {
+        (_, "") => match setting.name { "size" | "density" => "like a phone", "refresh" => "like your monitor", "microphone" => "your desktop's", _ => "none" }.into(),
         (Kind::Bool, "true") => "on".into(),
         (Kind::Bool, _) => "off".into(),
-        (Kind::Text, "") if setting.name == "microg_sha256" => "none".into(),
-        (_, "") => "automatic".into(),
         (_, v) if setting.name == "memory" => format!("{v} MiB"),
         (_, v) if setting.name == "refresh" => format!("{v} Hz"),
         (_, v) if setting.name == "density" => format!("{v} dpi"),
@@ -111,7 +134,7 @@ impl Configurator {
     }
 
     /// What counts when nothing is set here.
-    fn normal(&self, setting: &Setting) -> String {
+    pub fn normal(&self, setting: &Setting) -> String {
         Some(self.section()).filter(|s| *s != "default")
             .and_then(|_| config::configured(&self.entries, "default", setting.name))
             .map_or(setting.default, |v| v.1).into()
@@ -136,7 +159,7 @@ impl Configurator {
         let whom = if section == "default" { "apps" } else { self.places[self.place].label.as_str() };
         let start = if section == "default" { "start" } else { "starts" };
         let now = readable(setting, &self.value(setting).0);
-        self.message = Some((format!("Saved: {} is {now} the next time {whom} {start}.", setting.name), false));
+        self.message = Some((format!("Saved. {}: {now}, from the next time {whom} {start}.", words(setting.name).0), false));
         true
     }
 
@@ -264,7 +287,7 @@ impl Configurator {
             Key::Char('-') => self.step(false),
             Key::Erase | Key::Delete => {
                 if self.is_here(self.setting()) { self.save(""); }
-                else { self.message = Some((format!("{} is not changed here.", self.setting().name), false)); }
+                else { self.message = Some((format!("{} is not changed here.", words(self.setting().name).0), false)); }
             }
             key => self.at = moved(self.at, shown().count(), &key),
         }
@@ -304,6 +327,7 @@ pub mod tests {
     fn every_setting_is_shown_once() {
         let mut a: Vec<_> = shown().map(|s| s.name).collect();
         let mut b: Vec<_> = SETTINGS.iter().map(|s| s.name).collect();
+        assert!(a.iter().all(|n| !words(n).1.is_empty()));
         a.sort();
         b.sort();
         assert_eq!(a, b);

@@ -17,7 +17,7 @@ pub struct Card(Vec<Pixmap>);
 /// What the phone shows.
 pub struct Phone<'a> {
     pub cards: &'a [Option<Card>],
-    /// Which page is in sight: all icons, then the apps one by one. Between two while they slide.
+    /// Which page is in sight: that of every app, then the apps one by one. Between two while they slide.
     pub place: f32,
     /// 0 upright, 1 on its side.
     pub turn: f32,
@@ -64,6 +64,12 @@ fn finished(p: Pixmap) -> Picture {
     Picture { w: p.width() as usize, h: p.height() as usize, dots: p.pixels().iter().map(|p| [p.red(), p.green(), p.blue()]).collect() }
 }
 
+/// With `w` more columns of plain ground at the right.
+pub fn wider(left: Picture, w: usize) -> Picture {
+    let dots = left.dots.chunks(left.w).flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(HOT, w))).collect();
+    Picture { w: left.w + w, h: left.h, dots }
+}
+
 fn ground(w: usize, h: usize) -> Option<Pixmap> {
     let mut p = Pixmap::new(w as u32, h as u32)?;
     p.fill(rgb(HOT));
@@ -100,6 +106,14 @@ fn no_icon(to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
     fill(to, rounded(size * 0.35, size * 0.6, size * 0.06), Color::WHITE, at.pre_rotate(14.0), within);
 }
 
+/// The A of ALR, for every app. Its card has the colour of what is behind the whole on a phone, white elsewhere.
+fn logo(to: &mut Pixmap, x: f32, y: f32, size: f32, card: Color, within: Option<&Mask>) {
+    let s = size / 946.0;
+    let place = Transform::from_row(s, 0.0, 0.0, s, x - size / 2.0, y - 344.0 * s);
+    fill(to, icon::path("M8 688 341 0H613L946 688H681L629 562H315L263 688Z"), rgb(INK), place, within);
+    fill(to, rounded(206.0, 350.0, 34.0), card, place.pre_translate(477.0, 291.0).pre_rotate(14.0), within);
+}
+
 fn show(to: &mut Pixmap, card: Option<&Option<Card>>, x: f32, y: f32, size: f32, within: Option<&Mask>) {
     match card.and_then(Option::as_ref) { Some(c) => c.draw(to, x, y, size, within), None => no_icon(to, x, y, size, within) }
 }
@@ -132,11 +146,11 @@ fn write(to: &mut Picture, text: &str, mut x: f32, line: f32, size: f32, color: 
 /// `text` as large as fits, standing on the same line whatever its size. None when the font lacks a character.
 pub fn headline(text: &str, w: usize, h: usize) -> Option<Picture> {
     if text.trim().is_empty() || text.chars().any(|c| c != ' ' && font().lookup_glyph_index(c) == 0) { return None; }
-    // Capitals are 0.69 high; what hangs below the line needs 0.2.
-    let size = h as f32 / 0.95;
+    // Capitals are 0.69 high, some letters a little more; what hangs below the line needs 0.24.
+    let size = h as f32 / 0.99;
     let size = size.min(size * w as f32 / (width(text, size) + size * 0.1));
     let mut to = finished(ground(w, h)?);
-    write(&mut to, text, -size * 0.05, h as f32 * 0.79, size, INK);
+    write(&mut to, text, -size * 0.05, h as f32 * 0.75, size, INK);
     Some(to)
 }
 
@@ -151,11 +165,7 @@ pub fn row(cards: &[Option<Card>], at: usize, w: usize, h: usize) -> Option<Pict
     for i in first..cards.len().min(first + fits) {
         let x = (i - first) as f32 * step + size / 2.0;
         if i == 0 {
-            // The A of the logo, for all of them.
-            let s = size / 946.0;
-            let place = Transform::from_row(s, 0.0, 0.0, s, x - size / 2.0, size / 2.0 - 344.0 * s);
-            fill(&mut to, icon::path("M8 688 341 0H613L946 688H681L629 562H315L263 688Z"), rgb(INK), place, None);
-            fill(&mut to, rounded(206.0, 350.0, 34.0), Color::WHITE, place.pre_translate(477.0, 291.0).pre_rotate(14.0), None);
+            logo(&mut to, x, size / 2.0, size, Color::WHITE, None);
         } else { show(&mut to, cards.get(i), x, size / 2.0, size, None); }
         if i == at {
             let bar = (h as f32 * 0.09).round().max(2.0);
@@ -166,19 +176,24 @@ pub fn row(cards: &[Option<Card>], at: usize, w: usize, h: usize) -> Option<Pict
 }
 
 impl Phone<'_> {
-    /// Standing at the left, as large as fits.
-    pub fn draw(&self, w: usize, h: usize) -> Option<Picture> {
-        let mut to = ground(w, h)?;
+    /// How wide it is when it stands `h` high.
+    pub fn width(shape: f32, h: usize) -> usize { (h as f32 / shape).ceil() as usize }
+
+    /// Onto `behind`, at the right and as high as that. Lying down it stays below the first `clear` rows.
+    pub fn draw(&self, behind: &Picture, clear: usize) -> Option<Picture> {
+        let (w, h) = (behind.w, behind.h);
+        let mut to = Pixmap::new(w as u32, h as u32)?;
+        for (p, d) in to.pixels_mut().iter_mut().zip(&behind.dots) { *p = PremultipliedColorU8::from_rgba(d[0], d[1], d[2], 255)?; }
         let (room_w, room_h) = (w as f32, h as f32);
         let up = room_h.min(room_w * self.shape);
-        let side = room_w.min(room_h * self.shape);
-        let long = up + (side - up) * self.turn;
-        let short = long / self.shape;
+        let side = room_w.min((room_h - clear as f32) * self.shape);
         let angle = -90.0 * self.turn;
         let (sin, cos) = (angle.to_radians().sin().abs(), angle.to_radians().cos().abs());
-        let (half_w, half_h) = ((short * cos + long * sin) / 2.0, (long * cos + short * sin) / 2.0);
         // While it turns, its corners reach further than its sides.
-        let (cx, cy) = (half_w.min(room_w / 2.0), half_h.min(room_h / 2.0));
+        let long = (up + (side - up) * self.turn).min(room_h / (cos + sin / self.shape)).min(room_w / (sin + cos / self.shape));
+        let short = long / self.shape;
+        let (half_w, half_h) = ((short * cos + long * sin) / 2.0, (long * cos + short * sin) / 2.0);
+        let (cx, cy) = (room_w - half_w, room_h - half_h);
         let body = Transform::from_translate(cx, cy).pre_rotate(angle);
         let edge = (short * 0.035).max(3.0);
         let r = short * 0.13;
@@ -189,23 +204,17 @@ impl Phone<'_> {
         fill(&mut to, glass, Color::WHITE, body, None);
         let within = Some(&screen);
 
-        // The pages lie side by side, as on a phone, and an app starts as Android starts it: its icon on a plain screen.
+        // The pages lie side by side. An app starts as Android starts it: its icon on a plain screen.
         let (sw, sh) = (half_w - edge, half_h - edge);
         let unit = sw.min(sh) * 2.0;
         for i in self.place.floor() as usize..=self.place.ceil() as usize {
             let x = cx + (i as f32 - self.place) * 2.0 * sw;
-            if i > 0 { show(&mut to, self.cards.get(i), x, cy, unit * 0.4 * self.scale, within); continue; }
-            let cell = unit / (4.0 / self.scale).round().max(2.0);
-            let columns = (2.0 * sw / cell).floor().max(1.0);
-            let top = cy - sh + if sh > sw { unit * 0.16 } else { unit * 0.06 };
-            for n in 0..self.cards.len().saturating_sub(1) {
-                let (u, v) = (n as f32 % columns, (n as f32 / columns).floor());
-                let left = x - columns * cell / 2.0;
-                show(&mut to, self.cards.get(n + 1), left + (u + 0.5) * cell, top + (v + 0.5) * cell * 1.08, cell * 0.72, within);
-            }
+            if i > 0 { show(&mut to, self.cards.get(i), x, cy, unit * 0.4 * self.scale, within); }
+            else { logo(&mut to, x, cy, unit * 0.5 * self.scale, rgb(HOT), within); }
         }
         fill(&mut to, rounded(short * 0.05, short * 0.05, short), rgb(INK), body.pre_translate(0.0, edge + short * 0.055 - long / 2.0), None);
-        if self.gestures { fill(&mut to, rounded(unit * 0.34, unit * 0.014, unit), rgb(INK), Transform::from_translate(cx, cy + sh - unit * 0.035), None); }
+        let still = self.turn == 0.0 || self.turn == 1.0;
+        if self.gestures && still { fill(&mut to, rounded(unit * 0.34, unit * 0.014, unit), rgb(INK), Transform::from_translate(cx, cy + sh - unit * 0.035), None); }
         let mut picture = finished(to);
         // The overlays, where they are in a running app.
         let size = (unit * 0.05).max(11.0);
@@ -214,7 +223,6 @@ impl Phone<'_> {
             for v in (y as usize..y as usize + tall).take_while(|v| *v < h) { for u in (x as usize..x as usize + wide).take_while(|u| *u < w) { picture.dots[v * w + u] = INK; } }
             write(&mut picture, text, x + size / 2.0, y + size * 1.1, size, [255; 3]);
         };
-        let still = self.turn == 0.0 || self.turn == 1.0;
         if self.fps && still { note("FPS", cx - sw + unit * 0.05, cy - sh + unit * 0.05); }
         if self.log && still { note("Log", cx - sw + unit * 0.05, cy + sh - unit * 0.07 - size * 1.5); }
         Some(picture)
