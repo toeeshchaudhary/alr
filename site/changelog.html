@@ -11,6 +11,7 @@
 <main>
 <header><h1>Changelog</h1><p>ALR is version 0.1 and changes most days. Numbers come from one computer: Ryzen 3 3300X, GTX 1060.</p></header>
 <section class="day"><h2>28 December 2026</h2><div><h3>Apps</h3><ul>
+ <li>Apps that get a video ready before there is a place on screen for it no longer close with an error, as Instagram did a few seconds after it opened. ALR shows those videos now, also two at once while you swipe from one to the next. Tried with a test app that does the same steps, not yet with Instagram itself. Run <code>alr framework setup</code> once after updating.</li>
  <li>Apps can use your microphone, for voice messages and recordings. ALR asks you the first time an app wants it. The microphone is on only while the app records, your desktop shows which app that is, and <code>alr revoke</code> stops it, even in the middle of a recording. <code>alr config microphone=</code> chooses which one, or <code>off</code>. Tried with test apps, not yet with a real call. Run <code>alr framework setup</code> once after updating. <a href="https://github.com/toeeshchaudhary/alr/commit/71bcc8da0f4d9d27b66d819c7bad37991ca402c0"><code>71bcc8d</code></a></li>
  <li>Apps that turn sound into a file or a message themselves no longer wait forever when they start. They asked for a part of Android that was missing. <a href="https://github.com/toeeshchaudhary/alr/commit/71bcc8da0f4d9d27b66d819c7bad37991ca402c0"><code>71bcc8d</code></a></li>
 </ul><h3>Setup</h3><ul>

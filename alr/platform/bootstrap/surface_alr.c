@@ -149,3 +149,109 @@ EXPORT unsigned char Java_alr_FrameFile_locked(JNIEnv *env, jobject cls, jobject
     flock(fd, 8 /* LOCK_UN */);
     return 0;
 }
+
+/* alr.Layers: natives of android.view.Surface and SurfaceControl that go there instead of to a compositor. */
+typedef union { int i; float f; long j; jobject l; } jvalue;
+typedef struct { const char *name, *signature; void *function; } Method;
+extern int _ZNK7android7RefBase14getStrongCountEv(const void *);
+static jobject layers_class;
+static void *m_surface, *m_reparent, *m_set, *m_geometry, *f_native;
+
+static void call_layers(JNIEnv *env, void *method, const jvalue *args) {
+    ((void (*)(JNIEnv *, jobject, void *, const jvalue *))(*env)[143])(env, layers_class, method, args);
+}
+static long native_surface(JNIEnv *env, jobject surface) {
+    return ((long (*)(JNIEnv *, jobject, void *))(*env)[101])(env, surface, f_native);
+}
+
+static long surface_of(JNIEnv *env, jobject cls, long control) {
+    (void)cls;
+    jvalue a[1] = {{.j = control}};
+    jobject s = ((jobject (*)(JNIEnv *, jobject, void *, const jvalue *))(*env)[116])(env, layers_class, m_surface, a);
+    if (!s || !ANativeWindow_fromSurface(env, s)) return 0; /* the reference is the caller's */
+    return native_surface(env, s);
+}
+static long surface_from(JNIEnv *env, jobject cls, long old, long control) {
+    long s = surface_of(env, cls, control);
+    if (s && s == old) { /* the caller keeps the one it has */
+        extern void _ZNK7android7RefBase9decStrongEPKv(const void *, const void *);
+        _ZNK7android7RefBase9decStrongEPKv((void *)s, 0);
+    }
+    return s;
+}
+static void set(JNIEnv *env, int what, long control, float a, float b, float c, float d) {
+    jvalue v[6] = {{.i = what}, {.j = control}, {.f = a}, {.f = b}, {.f = c}, {.f = d}};
+    call_layers(env, m_set, v);
+}
+static void set_position(JNIEnv *e, jobject c, long t, long s, float x, float y) { (void)c; (void)t; set(e, 0, s, x, y, 0, 0); }
+static void set_scale(JNIEnv *e, jobject c, long t, long s, float x, float y) { (void)c; (void)t; set(e, 1, s, x, y, 0, 0); }
+static void set_matrix(JNIEnv *e, jobject c, long t, long s, float xx, float xy, float yx, float yy) {
+    (void)c; (void)t; (void)xy; (void)yx;
+    set(e, 1, s, xx, yy, 0, 0);
+}
+static void set_flags(JNIEnv *e, jobject c, long t, long s, int flags, int mask) {
+    (void)c; (void)t;
+    set(e, 2, s, (float)(flags & 1), (float)(mask & 1), 0, 0);
+}
+static void set_layer(JNIEnv *e, jobject c, long t, long s, int z) { (void)c; (void)t; set(e, 3, s, (float)z, 0, 0, 0); }
+static void set_alpha(JNIEnv *e, jobject c, long t, long s, float a) { (void)c; (void)t; set(e, 4, s, a, 0, 0, 0); }
+static void set_crop(JNIEnv *e, jobject c, long t, long s, float l, float u, float r, float b) { (void)c; (void)t; set(e, 5, s, l, u, r, b); }
+static void set_window_crop(JNIEnv *e, jobject c, long t, long s, int l, int u, int r, int b) {
+    (void)c; (void)t;
+    set(e, 5, s, (float)l, (float)u, (float)r, (float)b);
+}
+static void set_size(JNIEnv *e, jobject c, long s, int w, int h) { (void)c; set(e, 6, s, (float)w, (float)h, 0, 0); }
+static void set_geometry(JNIEnv *e, jobject c, long t, long s, jobject from, jobject to, long turn) {
+    (void)c; (void)t; (void)turn;
+    jvalue v[3] = {{.j = s}, {.l = from}, {.l = to}};
+    call_layers(e, m_geometry, v);
+}
+static void set_parent(JNIEnv *e, jobject c, long t, long s, long parent) {
+    (void)c; (void)t;
+    jvalue v[2] = {{.j = s}, {.j = parent}};
+    call_layers(e, m_reparent, v);
+}
+
+EXPORT unsigned char Java_alr_Layers_install(JNIEnv *env, jobject cls, jobject layers, jobject surface, jobject control) {
+    (void)cls;
+    void *(*method)(JNIEnv *, jobject, const char *, const char *) = (void *(*)(JNIEnv *, jobject, const char *, const char *))(*env)[113];
+    void *(*field)(JNIEnv *, jobject, const char *, const char *) = (void *(*)(JNIEnv *, jobject, const char *, const char *))(*env)[94];
+    int (*reg)(JNIEnv *, jobject, const Method *, int) = (int (*)(JNIEnv *, jobject, const Method *, int))(*env)[215];
+    static const Method of_surface[] = {
+        {"nativeCreateFromSurfaceControl", "(J)J", surface_of}, {"nativeGetFromSurfaceControl", "(JJ)J", surface_from},
+    }, of_control[] = {
+        {"nativeReparent", "(JJJ)V", set_parent}, {"nativeSetPosition", "(JJFF)V", set_position},
+        {"nativeSetScale", "(JJFF)V", set_scale}, {"nativeSetMatrix", "(JJFFFF)V", set_matrix},
+        {"nativeSetFlags", "(JJII)V", set_flags}, {"nativeSetLayer", "(JJI)V", set_layer},
+        {"nativeSetAlpha", "(JJF)V", set_alpha}, {"nativeSetCrop", "(JJFFFF)V", set_crop},
+        {"nativeSetWindowCrop", "(JJIIII)V", set_window_crop}, {"nativeUpdateDefaultBufferSize", "(JII)V", set_size},
+        {"nativeSetGeometry", "(JJLandroid/graphics/Rect;Landroid/graphics/Rect;J)V", set_geometry},
+    };
+    /* A missing one leaves an exception for the caller to log. */
+    if (!(m_surface = method(env, layers, "surface", "(J)Landroid/view/Surface;"))
+            || !(m_reparent = method(env, layers, "reparent", "(JJ)V")) || !(m_set = method(env, layers, "set", "(IJFFFF)V"))
+            || !(m_geometry = method(env, layers, "geometry", "(JLandroid/graphics/Rect;Landroid/graphics/Rect;)V"))
+            || !(f_native = field(env, surface, "mNativeObject", "J"))) return 0;
+    layers_class = ((jobject (*)(JNIEnv *, jobject))(*env)[21])(env, layers);
+    return !reg(env, control, of_control, sizeof of_control / sizeof *of_control)
+            && !reg(env, surface, of_surface, sizeof of_surface / sizeof *of_surface);
+}
+
+/* How many hold the native object behind a Surface. */
+EXPORT int Java_alr_Layers_references(JNIEnv *env, jobject cls, jobject surface) {
+    (void)cls;
+    return _ZNK7android7RefBase14getStrongCountEv((void *)native_surface(env, surface));
+}
+
+/* Whether something draws into the queue behind a Surface, through this one or a copy: a queue takes one producer. */
+EXPORT unsigned char Java_alr_Layers_connected(JNIEnv *env, jobject cls, jobject surface) {
+    (void)cls;
+    enum { PERFORM = 152 / 8, CONNECT = 13, DISCONNECT = 14, CPU = 2 }; /* ANativeWindow, system/window.h */
+    void *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) return 0;
+    int (*perform)(void *, int, ...) = (int (*)(void *, int, ...))((void **)win)[PERFORM];
+    int taken = perform(win, CONNECT, CPU);
+    if (!taken) perform(win, DISCONNECT, CPU);
+    ANativeWindow_release(win);
+    return taken != 0;
+}

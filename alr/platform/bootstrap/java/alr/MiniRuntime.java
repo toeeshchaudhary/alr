@@ -1251,7 +1251,7 @@ public class MiniRuntime {
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
                 if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags);
-                if (code != 2 && code != 6 && code != 7 && code != 8 && code != 10 && code != 12 && code != 13 && code != 34 && code != 65) {
+                if (code != 2 && code != 3 && code != 6 && code != 7 && code != 8 && code != 10 && code != 12 && code != 13 && code != 34 && code != 65) {
                     Log.d(TAG, "unsupported composer transaction " + code);
                     return super.onTransact(code, data, reply, flags);
                 }
@@ -1264,6 +1264,8 @@ public class MiniRuntime {
                         Log.w(TAG, "no vsync channel: " + e);
                         reply.writeStrongBinder(null);
                     }
+                } else if (code == 3) { // createConnection
+                    reply.writeStrongBinder(new LayerMaker());
                 } else if (code == 6) { // getPhysicalDisplayIds: HWUI gives up without one
                     reply.writeLongArray(new long[] {0});
                 } else if (code == 7) { // getPhysicalDisplayToken
@@ -1325,6 +1327,41 @@ public class MiniRuntime {
                 return true;
             }
         };
+    }
+
+    private static final class LayerHandle extends Binder {
+        final int id = COUNT.incrementAndGet();
+        private static final java.util.concurrent.atomic.AtomicInteger COUNT = new java.util.concurrent.atomic.AtomicInteger();
+    }
+
+    /** ISurfaceComposerClient: numbers the layers apps make. The app's own process shows them (Layers), so the layers of
+     *  native code are refused, as before: apps have another way then, and would draw where nobody looks. */
+    private static final class LayerMaker extends Binder {
+        private static final String DESCRIPTOR = "android.gui.ISurfaceComposerClient";
+        private static final int HIDDEN = 4, KIND = 0xf0000, BUFFERS = 0x40000;
+        LayerMaker() { attachInterface(null, DESCRIPTOR); }
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code != 1) return super.onTransact(code, data, reply, flags);
+            data.enforceInterface(DESCRIPTOR);
+            String name = data.readString();
+            int made = data.readInt();
+            IBinder parent = data.readStrongBinder();
+            if ((made & KIND) == BUFFERS && (made & HIDDEN) == 0) { // Java's builder hides them at first, ASurfaceControl_create does not
+                reply.writeException(new UnsupportedOperationException("no layers for native code"));
+                return true;
+            }
+            LayerHandle handle = new LayerHandle();
+            reply.writeNoException();
+            reply.writeInt(1);
+            int result = begin(reply);
+            reply.writeStrongBinder(handle);
+            reply.writeInt(handle.id);
+            reply.writeString(Layers.name(name, handle.id, parent instanceof LayerHandle ? ((LayerHandle) parent).id : 0));
+            reply.writeInt(0);
+            end(reply, result);
+            return true;
+        }
     }
 
     /**
@@ -2029,6 +2066,7 @@ public class MiniRuntime {
             } catch (Throwable t) {
                 Log.w(TAG, "AudioTrack backend: " + t);
             }
+            Layers.start();
             // Debug hook: run a native probe library's JNI_OnLoad with all fake services up
             // (e.g. the EGL/GLES probe under alr/tachyon/nb/e2e/glprobe).
             String preload = System.getenv("ALR_PRELOAD_SO");
