@@ -12,15 +12,15 @@
 //! Strongest first: the command line, `ALR_*` variables, the app's section, `[default]`, built in.
 //! The file is the subset of TOML shown above. A name written `ALR_SOMETHING` sets that variable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub enum Kind { Bool, Number(i64, i64), Size, Text, Phone }
 
 pub struct Setting {
     pub name: &'static str,
     /// The variable that carries it to the code using it.
-    var: &'static str,
-    kind: Kind,
+    pub var: &'static str,
+    pub kind: Kind,
     pub default: &'static str,
     pub help: &'static str,
 }
@@ -112,23 +112,32 @@ fn check(name: &str, value: &str) -> Result<(), String> {
         Kind::Phone => crate::phones::identity(value).is_ok(),
     };
     if ok { return Ok(()); }
-    Err(format!("{name} = {value}: expected {}", match setting.kind {
-        Kind::Bool => "true or false".into(),
-        Kind::Phone => crate::phones::identity(value).err().unwrap_or_default(),
-        Kind::Number(low, high) => format!("a number from {low} to {high}"),
-        _ => "WIDTHxHEIGHT, from 320x240 to 2048x2048".to_string(),
-    }))
+    Err(format!("{name} = {value}: expected {}", setting.kind.expects()))
 }
 
-pub fn load() -> Result<Entries, String> {
-    match std::fs::read_to_string(path()) {
-        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path().display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(format!("read {}: {e}", path().display())),
+impl Kind {
+    pub fn expects(&self) -> String {
+        match self {
+            Kind::Bool => "true or false".into(),
+            Kind::Phone => crate::phones::identity("").err().unwrap_or_default(),
+            Kind::Number(low, high) => format!("a number from {low} to {high}"),
+            Kind::Size => "WIDTHxHEIGHT, from 320x240 to 2048x2048".into(),
+            Kind::Text => "any text".into(),
+        }
     }
 }
 
-fn configured<'a>(entries: &'a Entries, package: &str, name: &str) -> Option<(&'a str, &'a str)> {
+pub fn load() -> Result<Entries, String> { read(&path()) }
+
+pub fn read(file: &Path) -> Result<Entries, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(format!("read {}: {e}", file.display())),
+    }
+}
+
+pub fn configured<'a>(entries: &'a Entries, package: &str, name: &str) -> Option<(&'a str, &'a str)> {
     [package, "default"].iter().find_map(|at| entries.iter().rev().find(|e| e.0 == *at && e.1 == name))
         .map(|e| (e.0.as_str(), e.2.as_str()))
 }
@@ -195,16 +204,19 @@ fn edited(text: &str, at: &str, name: &str, value: &str) -> String {
 
 /// Change settings in the section `at`.
 pub fn set(at: &str, changes: &[(&str, &str)]) -> Result<(), String> {
-    load()?;
-    let file = path();
-    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    write(&path(), at, changes)
+}
+
+pub fn write(file: &Path, at: &str, changes: &[(&str, &str)]) -> Result<(), String> {
+    read(file)?;
+    let mut text = std::fs::read_to_string(file).unwrap_or_default();
     for (k, v) in changes {
         check(k, v)?;
         text = edited(&text, at, k, v);
     }
     std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     let new = file.with_extension("toml.new");
-    std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, &file)).map_err(|e| format!("write {}: {e}", file.display()))
+    std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, file)).map_err(|e| format!("write {}: {e}", file.display()))
 }
 
 /// `alr config [PACKAGE] [NAME=VALUE...]`: show the settings, or change some.

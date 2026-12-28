@@ -25,6 +25,9 @@ const PHONES: &[Phone] = &[
     p("xiaomi-15", "Xiaomi", "24129PN74G", "dada", ("QTI", "SM8750"), 120),
 ];
 
+/// Names and fastest screens, to choose from.
+pub fn all() -> impl Iterator<Item = (&'static str, u32)> { PHONES.iter().map(|p| (p.name, p.hz)) }
+
 pub const DEFAULT: &str = "rog-phone-9-pro";
 
 /// Refresh rate for a monitor. Phones have 60 to 120 Hz, some for games more. Drawing more often than 120 costs power

@@ -8,6 +8,7 @@ mod bench;
 mod binder_ipc;
 mod compile;
 mod config;
+mod configurator;
 mod google;
 mod gpu;
 mod gpu_bridge;
@@ -20,6 +21,7 @@ mod phones;
 mod dns;
 mod fdroid;
 mod sys;
+mod tui;
 mod controls;
 mod window;
 
@@ -842,6 +844,13 @@ fn cmd_list(json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Every setting on one screen, for all apps or one.
+fn cmd_settings(package: Option<&str>) -> Result<(), String> {
+    if let Some(p) = package.filter(|p| !alr_apk::model::is_valid_package_name(p)) { return Err(format!("{p:?} is not a package")); }
+    let apps = installed_packages(&alr_root()).into_iter().map(|r| (r.package, r.label)).collect();
+    tui::run(configurator::Configurator::new(config::path(), apps, package)?)
 }
 
 /// Permission names whose grant matters to the host (camera/mic/location/storage/etc).
@@ -4377,6 +4386,7 @@ fn usage() -> &'static str {
                                           --isolate (interpreter) uses namespaces and seccomp
        play [install|signin|signout]     Google's Play Store, with your Google account; install only sets it up
        config [<package>] [NAME=VALUE]...   show or change settings, for every app or for one
+       settings [<package>]                the same on one screen, to look through and change
        stop <package>                     stop a running app (SIGTERM via its run.pid)\n\
        logs <package> [-n N]              show the last run's log\n\
        compat run [--out file.json] [--json] run every installed package on both engines, write compatibility matrix
@@ -4614,6 +4624,7 @@ fn main() {
         "__google" => google::command(&positional),
         "play" => play::command(&positional, &framework_options),
         "config" => config::command(&positional),
+        "settings" => cmd_settings(positional.first().map(String::as_str)),
         "doctor" => cmd_doctor(json),
         "inspect" => cmd_inspect(&positional, json),
         "install" => cmd_install(&positional, json),

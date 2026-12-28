@@ -170,6 +170,10 @@ alr config com.example.game size=1920x1080         # for one app
 alr config com.example.game size=                  # back to normal
 ```
 
+`alr settings` puts them all on one screen in the terminal, with your apps beside them: arrow keys to move, `Enter` to
+change, `Backspace` to go back to normal. `alr settings com.example.game` starts at one app. Every change is saved at once
+and counts from the app's next start.
+
 They are kept in `~/.config/alr/config.toml`, which you can also edit:
 
 ```toml
@@ -294,7 +298,7 @@ Planned, not built yet, in no fixed order:
 - [ ] **Simple setup and install**, in the style of `pacman`: one short command to install ALR and keep it up to date
 - [ ] **Flatpak and other package managers**
 - [ ] **A proper graphical app** to install and manage all your Android apps
-- [ ] **A configurator**, in the terminal and as a window, to see and change every setting without typing `alr config` commands
+- [ ] **A configurator as a window**: `alr settings` shows and changes every setting in the terminal; the same with a mouse is still missing
 - [ ] **Phone model emulation, the rest**: the `phone` setting names a phone; games that go by the graphics chip still see the real one
 - [ ] **More speed**
 - [ ] **A game mode**, only for games
