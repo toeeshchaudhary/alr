@@ -294,6 +294,7 @@ Planned, not built yet, in no fixed order:
 - [ ] **Simple setup and install**, in the style of `pacman`: one short command to install ALR and keep it up to date
 - [ ] **Flatpak and other package managers**
 - [ ] **A proper graphical app** to install and manage all your Android apps
+- [ ] **A configurator**, in the terminal and as a window, to see and change every setting without typing `alr config` commands
 - [ ] **Phone model emulation, the rest**: the `phone` setting names a phone; games that go by the graphics chip still see the real one
 - [ ] **More speed**
 - [ ] **A game mode**, only for games
