@@ -15,6 +15,7 @@ mod gpu_bridge;
 mod gpu_present;
 mod handoff;
 mod icon;
+mod picture;
 mod microg;
 mod microphone;
 mod play;

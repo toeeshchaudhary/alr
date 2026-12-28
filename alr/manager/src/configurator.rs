@@ -97,8 +97,6 @@ impl Configurator {
         match &self.mode { Mode::Find(text, at) => self.matches(text).get(*at).copied().unwrap_or(self.place), _ => self.place }
     }
 
-    pub fn has_own(&self, place: &Place) -> bool { self.entries.iter().any(|e| e.0 == place.section) }
-
     pub fn value(&self, setting: &Setting) -> (String, From) {
         match config::configured(&self.entries, self.section(), setting.name) {
             Some(("default", v)) => (v.into(), From::EveryApp),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use tiny_skia::*;
 
 /// Icons are squares of this many pixels.
-pub const SIZE: u32 = 144;
+pub const SIZE: u32 = 288;
 /// Files bigger than this are game data, not icons.
 const MOST: u64 = 300 << 20;
 
@@ -433,6 +433,7 @@ fn arc(p: &mut PathBuilder, (x0, y0): (f32, f32), (x1, y1): (f32, f32), mut rx: 
 /// `load`, remembered beside the app until `stamp` changes with an update.
 pub fn cached(dir: &std::path::Path, stamp: &str, apks: &[PathBuf]) -> (Option<Icon>, Option<String>) {
     let (file, notes) = (dir.join("icon.png"), dir.join("icon.txt"));
+    let stamp = &format!("{stamp} {SIZE}");
     let known = || {
         let text = std::fs::read_to_string(&notes).ok()?;
         let mut lines = text.splitn(3, '\n');
@@ -492,7 +493,7 @@ mod tests {
         let mut p = canvas(SIZE);
         over(&mut p, Color::from_rgba8(200, 40, 10, 255));
         std::fs::write(dir.join("icon.png"), encode(&p).unwrap()).unwrap();
-        std::fs::write(dir.join("icon.txt"), "1\nfull\nNotes").unwrap();
+        std::fs::write(dir.join("icon.txt"), format!("1 {SIZE}\nfull\nNotes")).unwrap();
         let (icon, label) = cached(&dir, "1", &[]);
         assert!(icon.is_some_and(|i| i.full && i.picture == p) && label.as_deref() == Some("Notes"));
         assert!(cached(&dir, "2", &[]).0.is_none() && cached(&dir, "1", &[]).1.is_none());

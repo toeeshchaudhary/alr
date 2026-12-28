@@ -16,6 +16,7 @@ dependencies = [
  "alr-audit",
  "alr-runtime",
  "ash",
+ "flate2",
  "fontdue",
  "image-webp",
  "libc",

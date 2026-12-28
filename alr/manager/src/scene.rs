@@ -1,37 +1,38 @@
-//! The phone in `alr settings`: ALR's logo, a phone that turns and changes shape with the settings, and the apps' icons
-//! going in and out of it. Painted large and averaged down, so that it stays smooth at a few dots per character.
+//! What `alr settings` draws in pixels: the name of an app in the type of ALR's site, the row of icons, and the phone,
+//! which shows what the settings do to it. Flat, in the three colours of ALR.
 
-use crate::icon::Icon;
+use crate::icon::{self, Icon};
+use crate::picture::Picture;
+use fontdue::{Font, FontSettings};
+use std::sync::OnceLock;
 use tiny_skia::*;
 
-pub const HOT: [u8; 3] = [0xff, 0x4b, 0x1f];
+/// #ff4b1f, but for a trifle: sixels count colours in hundredths, and the ground around a picture must be the same.
+pub const HOT: [u8; 3] = [255, 73, 30];
 pub const INK: [u8; 3] = [0x12, 0x0a, 0x08];
-/// Painted pixels to a character's width. A character counts as twice as high as wide.
-const FINE: u32 = 6;
 
-/// An icon cut to a rounded square, and the colour of the screen behind it.
-pub struct Card { picture: Pixmap, tint: Color }
+/// An icon with the corners of a phone's, in halving sizes.
+pub struct Card(Vec<Pixmap>);
 
-pub struct Scene<'a> {
+/// What the phone shows.
+pub struct Phone<'a> {
     pub cards: &'a [Option<Card>],
-    /// Which card is in the phone; between two while they change places. 0 is every app.
+    /// Which page is in sight: all icons, then the apps one by one. Between two while they slide.
     pub place: f32,
     /// 0 upright, 1 on its side.
     pub turn: f32,
     /// The long side over the short one.
     pub shape: f32,
-    /// 0 to 1 as it opens.
-    pub rise: f32,
-    pub gestures: f32,
-    pub fps: f32,
-    pub log: f32,
+    /// How large things are on the screen, by its density.
+    pub scale: f32,
+    pub gestures: bool,
+    pub fps: bool,
+    pub log: bool,
 }
 
 fn rgb(c: [u8; 3]) -> Color { Color::from_rgba8(c[0], c[1], c[2], 255) }
 
-fn paint(c: Color, alpha: f32) -> Paint<'static> {
-    let mut c = c;
-    c.set_alpha((c.alpha() * alpha).clamp(0.0, 1.0));
+fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint { anti_alias: true, ..Default::default() };
     p.set_color(c);
     p
@@ -55,169 +56,167 @@ fn rounded(w: f32, h: f32, r: f32) -> Option<Path> {
     p.finish()
 }
 
+fn fill(to: &mut Pixmap, p: Option<Path>, c: Color, place: Transform, within: Option<&Mask>) {
+    if let Some(p) = p { to.fill_path(&p, &paint(c), FillRule::Winding, place, within); }
+}
+
+fn finished(p: Pixmap) -> Picture {
+    Picture { w: p.width() as usize, h: p.height() as usize, dots: p.pixels().iter().map(|p| [p.red(), p.green(), p.blue()]).collect() }
+}
+
+fn ground(w: usize, h: usize) -> Option<Pixmap> {
+    let mut p = Pixmap::new(w as u32, h as u32)?;
+    p.fill(rgb(HOT));
+    Some(p)
+}
+
 impl Card {
     pub fn new(icon: &Icon) -> Option<Card> {
         let size = icon.picture.width();
-        let mut picture = Pixmap::new(size, size)?;
         let half = size as f32 / 2.0;
+        let mut first = Pixmap::new(size, size)?;
         let mut mask = Mask::new(size, size)?;
-        mask.fill_path(&rounded(half * 2.0, half * 2.0, if icon.full { half * 0.46 } else { 0.0 })?, FillRule::Winding, true, Transform::from_translate(half, half));
-        picture.draw_pixmap(0, 0, icon.picture.as_ref(), &PixmapPaint::default(), Transform::identity(), icon.full.then_some(&mask));
-        // The screen takes the icon's colour, but darker, so that the icon stands out.
-        let (mut sum, mut n) = ([0f32; 3], 0.0);
-        for p in icon.picture.pixels() {
-            let (r, g, b) = (p.red() as f32, p.green() as f32, p.blue() as f32);
-            let strong = r.max(g).max(b) - r.min(g).min(b) + 1.0; // grey and white say little about an icon
-            for (s, c) in sum.iter_mut().zip([r, g, b]) { *s += c * strong; }
-            n += strong * p.alpha() as f32;
+        mask.fill_path(&rounded(half * 2.0, half * 2.0, half * 0.46)?, FillRule::Winding, true, Transform::from_translate(half, half));
+        first.draw_pixmap(0, 0, icon.picture.as_ref(), &PixmapPaint::default(), Transform::identity(), icon.full.then_some(&mask));
+        let mut sizes = vec![first];
+        while let Some(next) = sizes.last().filter(|l| l.width() > 24).and_then(|l| icon::shrink(l, l.width() / 2)) { sizes.push(next); }
+        Some(Card(sizes))
+    }
+
+    /// Around `x`, `y`, `size` wide.
+    fn draw(&self, to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
+        let from = self.0.iter().rev().find(|p| p.width() as f32 >= size).unwrap_or(&self.0[0]);
+        let s = size / from.width() as f32;
+        // Whole pixels where it matters.
+        let place = Transform::from_translate((x - size / 2.0).round(), (y - size / 2.0).round()).pre_scale(s, s);
+        to.draw_pixmap(0, 0, from.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() }, place, within);
+    }
+}
+
+/// An app without an icon: the card of ALR's logo, on ink.
+fn no_icon(to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
+    let at = Transform::from_translate(x, y);
+    fill(to, rounded(size, size, size * 0.23), rgb(INK), at, within);
+    fill(to, rounded(size * 0.35, size * 0.6, size * 0.06), Color::WHITE, at.pre_rotate(14.0), within);
+}
+
+fn show(to: &mut Pixmap, card: Option<&Option<Card>>, x: f32, y: f32, size: f32, within: Option<&Mask>) {
+    match card.and_then(Option::as_ref) { Some(c) => c.draw(to, x, y, size, within), None => no_icon(to, x, y, size, within) }
+}
+
+fn font() -> &'static Font {
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(|| Font::from_bytes(&include_bytes!("../assets/fonts/Archivo-ExpandedExtraBold.ttf")[..], FontSettings { scale: 120.0, ..Default::default() }).expect("embedded font"))
+}
+
+/// Set tight, as on the site.
+const TIGHT: f32 = -0.045;
+
+fn width(text: &str, size: f32) -> f32 { text.chars().map(|c| font().metrics(c, size).advance_width + TIGHT * size).sum() }
+
+/// `text` standing on `line`.
+fn write(to: &mut Picture, text: &str, mut x: f32, line: f32, size: f32, color: [u8; 3]) {
+    for c in text.chars() {
+        let (m, cover) = font().rasterize(c, size);
+        let (left, top) = ((x + m.xmin as f32).round() as i32, (line - m.ymin as f32 - m.height as f32).round() as i32);
+        for (i, a) in cover.iter().enumerate().filter(|a| *a.1 > 0) {
+            let (px, py) = (left + (i % m.width) as i32, top + (i / m.width) as i32);
+            if px < 0 || py < 0 || px >= to.w as i32 || py >= to.h as i32 { continue; }
+            let p = &mut to.dots[py as usize * to.w + px as usize];
+            for (now, new) in p.iter_mut().zip(color) { *now = (*now as i32 + (new as i32 - *now as i32) * *a as i32 / 255) as u8; }
         }
-        let [r, g, b] = sum.map(|s| (s / f32::max(n, 1.0) * 0.42).clamp(0.05, 0.5));
-        Some(Card { picture, tint: Color::from_rgba(r, g, b, 1.0)? })
+        x += m.advance_width + TIGHT * size;
     }
 }
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let m = |a: f32, b: f32| (a + (b - a) * t).clamp(0.0, 1.0);
-    Color::from_rgba(m(a.red(), b.red()), m(a.green(), b.green()), m(a.blue(), b.blue()), 1.0).unwrap_or(a)
+/// `text` as large as fits, standing on the same line whatever its size. None when the font lacks a character.
+pub fn headline(text: &str, w: usize, h: usize) -> Option<Picture> {
+    if text.trim().is_empty() || text.chars().any(|c| c != ' ' && font().lookup_glyph_index(c) == 0) { return None; }
+    // Capitals are 0.69 high; what hangs below the line needs 0.2.
+    let size = h as f32 / 0.95;
+    let size = size.min(size * w as f32 / (width(text, size) + size * 0.1));
+    let mut to = finished(ground(w, h)?);
+    write(&mut to, text, -size * 0.05, h as f32 * 0.79, size, INK);
+    Some(to)
 }
 
-/// The logo's letters and card, as in the site's logo, `width` wide at `x`, `y`.
-fn logo(to: &mut Pixmap, x: f32, y: f32, width: f32) {
-    let s = width / 2593.0;
-    let place = Transform::from_row(s, 0.0, 0.0, s, x, y);
-    for (d, dx) in [("M8 688 341 0H613L946 688H681L629 562H315L263 688Z", 0.0), ("M0 688V0H247V499H693V688Z", 1000.0),
-        ("M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z", 1757.0)] {
-        if let Some(p) = crate::icon::path(d) { to.fill_path(&p, &paint(rgb(INK), 1.0), FillRule::EvenOdd, place.pre_translate(dx, 0.0), None); }
-    }
-    if let Some(p) = rounded(206.0, 350.0, 34.0) {
-        to.fill_path(&p, &paint(Color::WHITE, 1.0), FillRule::Winding, place.pre_translate(477.0, 291.0).pre_rotate(14.0), None);
-    }
-}
-
-pub fn logo_height(width: usize) -> f32 { width as f32 * 688.0 / 2593.0 }
-
-impl Scene<'_> {
-    fn card(&self, to: &mut Pixmap, i: usize, x: f32, y: f32, size: f32, turn: f32, alpha: f32) {
-        let place = Transform::from_translate(x, y).pre_rotate(turn);
-        let r = size * 0.23;
-        match self.cards.get(i).and_then(Option::as_ref) {
-            Some(c) => {
-                let s = size / c.picture.width() as f32;
-                let paint = PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: FilterQuality::Bilinear, ..Default::default() };
-                to.draw_pixmap(0, 0, c.picture.as_ref(), &paint, place.pre_scale(s, s).pre_translate(-(c.picture.width() as f32) / 2.0, -(c.picture.height() as f32) / 2.0), None);
-            }
-            // No icon: a card like the one in the logo.
-            None => if let Some(p) = rounded(size * 0.62, size, r * 0.7) {
-                to.fill_path(&p, &paint(Color::WHITE, alpha), FillRule::Winding, place.pre_rotate(14.0), None);
-            },
+/// Everything there are settings for, in one row; a bar stands under the chosen one.
+pub fn row(cards: &[Option<Card>], at: usize, w: usize, h: usize) -> Option<Picture> {
+    let mut to = ground(w, h)?;
+    let size = (h as f32 * 0.74).round();
+    let step = (size * 1.28).round();
+    // The chosen one stays in sight.
+    let fits = ((w as f32 + step - size) / step).floor().max(1.0) as usize;
+    let first = at.saturating_sub(fits / 2).min(cards.len().saturating_sub(fits));
+    for i in first..cards.len().min(first + fits) {
+        let x = (i - first) as f32 * step + size / 2.0;
+        if i == 0 {
+            // The A of the logo, for all of them.
+            let s = size / 946.0;
+            let place = Transform::from_row(s, 0.0, 0.0, s, x - size / 2.0, size / 2.0 - 344.0 * s);
+            fill(&mut to, icon::path("M8 688 341 0H613L946 688H681L629 562H315L263 688Z"), rgb(INK), place, None);
+            fill(&mut to, rounded(206.0, 350.0, 34.0), Color::WHITE, place.pre_translate(477.0, 291.0).pre_rotate(14.0), None);
+        } else { show(&mut to, cards.get(i), x, size / 2.0, size, None); }
+        if i == at {
+            let bar = (h as f32 * 0.09).round().max(2.0);
+            if let Some(r) = Rect::from_xywh(x - size / 2.0, h as f32 - bar, size, bar) { to.fill_rect(r, &paint(rgb(INK)), Transform::identity(), None); }
         }
     }
+    Some(finished(to))
+}
 
-    /// `w` by `h` characters, each of two by `dots` dots: red, green and blue, row by row. The phone keeps clear of `top`
-    /// and `bottom`; like all measures here, they are in widths of a character.
-    pub fn draw(&self, w: usize, h: usize, dots: usize, logo_width: usize, top: f32, bottom: f32) -> Vec<[u8; 3]> {
-        let lines = h;
-        let h = h * 2;
-        let f = FINE as f32;
-        let Some(mut to) = Pixmap::new(w as u32 * FINE, h as u32 * FINE) else { return vec![] };
-        to.fill(rgb(HOT));
-        logo(&mut to, 2.0 * f, 2.0 * f, logo_width as f32 * f);
-
-        let (room_w, room_h) = (w as f32 * f, (h as f32 - top - bottom) * f);
-        let away = 1.0 - self.rise;
-        let (cx, cy) = (room_w / 2.0, top * f + room_h / 2.0 + away * away * room_h * 0.9);
-        // As large as fits, upright and on its side.
-        let upright = (room_h, room_h / self.shape);
-        let side = { let l = (room_w * 0.9).min(room_h * self.shape); (l, l / self.shape) };
-        let (long, short) = (upright.0 + (side.0 - upright.0) * self.turn, upright.1 + (side.1 - upright.1) * self.turn);
+impl Phone<'_> {
+    /// Standing at the left, as large as fits.
+    pub fn draw(&self, w: usize, h: usize) -> Option<Picture> {
+        let mut to = ground(w, h)?;
+        let (room_w, room_h) = (w as f32, h as f32);
+        let up = room_h.min(room_w * self.shape);
+        let side = room_w.min(room_h * self.shape);
+        let long = up + (side - up) * self.turn;
+        let short = long / self.shape;
         let angle = -90.0 * self.turn;
-        let body = Transform::from_translate(cx, cy).pre_rotate(angle);
         let (sin, cos) = (angle.to_radians().sin().abs(), angle.to_radians().cos().abs());
         let (half_w, half_h) = ((short * cos + long * sin) / 2.0, (long * cos + short * sin) / 2.0);
-        let edge = (short * 0.07).max(1.1 * f);
-        let near = self.place.round().max(0.0) as usize;
-        let count = self.cards.len();
+        // While it turns, its corners reach further than its sides.
+        let (cx, cy) = (half_w.min(room_w / 2.0), half_h.min(room_h / 2.0));
+        let body = Transform::from_translate(cx, cy).pre_rotate(angle);
+        let edge = (short * 0.035).max(3.0);
+        let r = short * 0.13;
+        fill(&mut to, rounded(short, long, r), rgb(INK), body, None);
+        let glass = rounded(short - 2.0 * edge, long - 2.0 * edge, r - edge);
+        let mut screen = Mask::new(w as u32, h as u32)?;
+        screen.fill_path(glass.as_ref()?, FillRule::Winding, true, body);
+        fill(&mut to, glass, Color::WHITE, body, None);
+        let within = Some(&screen);
 
-        // Its neighbours look out from behind it.
-        let big = short * 0.64;
-        for i in (0..count).filter(|i| *i != near) {
-            let d = i as f32 - self.place;
-            if d.abs() > 2.6 { continue; }
-            self.outside(&mut to, i, d, (cx, cy), half_w, big);
-        }
-
-        let r = short * 0.17;
-        // Its keys, on the right side.
-        for (at, tall) in [(-0.2, 0.13), (-0.05, 0.07)] {
-            if let Some(p) = rounded(edge * 1.2, long * tall, edge * 0.4) { to.fill_path(&p, &paint(rgb(INK), 1.0), FillRule::Winding, body.pre_translate(short / 2.0, long * at), None); }
-        }
-        if let Some(p) = rounded(short, long, r) {
-            to.fill_path(&p, &paint(Color::BLACK, 0.22), FillRule::Winding, Transform::from_translate(cx + f, cy + 1.6 * f).pre_rotate(angle), None);
-            to.fill_path(&p, &paint(rgb(INK), 1.0), FillRule::Winding, body, None);
-        }
-        let home = (1.0 - self.place.abs() * 2.5).clamp(0.0, 1.0);
-        let tint = |i: usize| self.cards.get(i).and_then(Option::as_ref).map_or(rgb([0x3a, 0x1a, 0x10]), |c| c.tint);
-        let low = self.place.max(0.0).floor() as usize;
-        let screen = mix(tint(low), tint((low + 1).min(count.saturating_sub(1))), self.place.max(0.0).fract());
-        if let Some(p) = rounded(short - 2.0 * edge, long - 2.0 * edge, r - edge * 0.6) {
-            let mut lit = paint(screen, 1.0);
-            // Light from above.
-            let stops = vec![GradientStop::new(0.0, mix(screen, Color::WHITE, 0.2)), GradientStop::new(0.55, screen), GradientStop::new(1.0, mix(screen, Color::BLACK, 0.45))];
-            if let Some(g) = LinearGradient::new(Point::from_xy(cx, cy - half_h), Point::from_xy(cx, cy + half_h), stops, SpreadMode::Pad, Transform::identity()) { lit.shader = g; }
-            // The shader is moved with the path: undo that by placing the path first.
-            if let Some(p) = p.transform(body) { to.fill_path(&p, &lit, FillRule::Winding, Transform::identity(), None); }
-        }
-        if let Some(p) = rounded(short * 0.075, short * 0.075, short) { to.fill_path(&p, &paint(rgb(INK), 1.0), FillRule::Winding, body.pre_translate(0.0, edge * 2.0 - long / 2.0), None); }
-
+        // The pages lie side by side, as on a phone, and an app starts as Android starts it: its icon on a plain screen.
         let (sw, sh) = (half_w - edge, half_h - edge);
-        if home > 0.0 && count > 1 {
-            let (columns, rows) = if sw > sh { (5, 3) } else { (3, 5) };
-            let cell = (2.0 * sw / columns as f32).min(2.0 * sh / (rows as f32 + 0.6));
-            for n in 0..(count - 1).min(columns * rows) {
-                let (x, y) = ((n % columns) as f32 - (columns - 1) as f32 / 2.0, (n / columns) as f32 - (rows - 1) as f32 / 2.0);
-                self.card(&mut to, n + 1, cx + x * cell, cy + y * cell, cell * 0.8 * (0.7 + 0.3 * home), 0.0, home);
+        let unit = sw.min(sh) * 2.0;
+        for i in self.place.floor() as usize..=self.place.ceil() as usize {
+            let x = cx + (i as f32 - self.place) * 2.0 * sw;
+            if i > 0 { show(&mut to, self.cards.get(i), x, cy, unit * 0.4 * self.scale, within); continue; }
+            let cell = unit / (4.0 / self.scale).round().max(2.0);
+            let columns = (2.0 * sw / cell).floor().max(1.0);
+            let top = cy - sh + if sh > sw { unit * 0.16 } else { unit * 0.06 };
+            for n in 0..self.cards.len().saturating_sub(1) {
+                let (u, v) = (n as f32 % columns, (n as f32 / columns).floor());
+                let left = x - columns * cell / 2.0;
+                show(&mut to, self.cards.get(n + 1), left + (u + 0.5) * cell, top + (v + 0.5) * cell * 1.08, cell * 0.72, within);
             }
         }
-        let line = |to: &mut Pixmap, x: f32, y: f32, w: f32, c: Color, a: f32| if a > 0.02 {
-            if let Some(p) = rounded(w, 0.9 * f, 0.4 * f) { to.fill_path(&p, &paint(c, a), FillRule::Winding, Transform::from_translate(x, y), None); }
+        fill(&mut to, rounded(short * 0.05, short * 0.05, short), rgb(INK), body.pre_translate(0.0, edge + short * 0.055 - long / 2.0), None);
+        if self.gestures { fill(&mut to, rounded(unit * 0.34, unit * 0.014, unit), rgb(INK), Transform::from_translate(cx, cy + sh - unit * 0.035), None); }
+        let mut picture = finished(to);
+        // The overlays, where they are in a running app.
+        let size = (unit * 0.05).max(11.0);
+        let mut note = |text: &str, x: f32, y: f32| {
+            let (wide, tall) = ((width(text, size) + size) as usize, (size * 1.5) as usize);
+            for v in (y as usize..y as usize + tall).take_while(|v| *v < h) { for u in (x as usize..x as usize + wide).take_while(|u| *u < w) { picture.dots[v * w + u] = INK; } }
+            write(&mut picture, text, x + size / 2.0, y + size * 1.1, size, [255; 3]);
         };
-        for (n, wide) in [0.9, 0.6, 0.75].iter().enumerate() {
-            line(&mut to, cx - sw + sw * wide * 0.8 + f, cy + sh - (3.0 + 2.0 * n as f32) * f - f, sw * wide * 1.6, Color::WHITE, self.log * 0.55);
-        }
-        for (n, c) in [[0x6d, 0xe0, 0x8c], [0xff, 0xd9, 0xcd]].iter().enumerate() {
-            line(&mut to, cx - sw + (4.2 - n as f32) * f, cy - sh + (2.0 + 2.0 * n as f32) * f, (6.0 - 2.0 * n as f32) * f, rgb(*c), self.fps);
-        }
-        line(&mut to, cx, cy + sh - 1.2 * f, sw * 0.8, Color::WHITE, self.gestures * 0.9);
-        if near > 0 || home < 1.0 {
-            let d = near as f32 - self.place;
-            if near > 0 { self.outside(&mut to, near, d, (cx, cy), half_w, big); }
-        }
-
-        let (across, down) = (FINE as usize / 2, FINE as usize * 2 / dots);
-        let wide = to.width() as usize;
-        let mut out = Vec::with_capacity(w * 2 * lines * dots);
-        for y in 0..lines * dots {
-            for x in 0..w * 2 {
-                let mut sum = [0u32; 3];
-                for v in 0..down {
-                    let row = (y * down + v) * wide + x * across;
-                    for p in &to.pixels()[row..row + across] { sum[0] += p.red() as u32; sum[1] += p.green() as u32; sum[2] += p.blue() as u32; }
-                }
-                out.push(sum.map(|s| (s / (across * down) as u32) as u8));
-            }
-        }
-        out
-    }
-
-    /// Card `i`, `d` places from the phone's screen: in it at 0, then smaller, turned, and past its edge.
-    fn outside(&self, to: &mut Pixmap, i: usize, d: f32, (cx, cy): (f32, f32), half_w: f32, big: f32) {
-        let far = d.abs();
-        let one = far.min(1.0);
-        let size = big * (1.0 - 0.3 * one - 0.12 * (far - one));
-        let x = cx + d.signum() * (one * (half_w + size * 0.22) + (far - one) * size * 0.75);
-        // They jump a little on the way, and sit at different heights.
-        let y = cy - (one * std::f32::consts::PI).sin() * big * 0.35 + d.clamp(-2.0, 2.0) * big * 0.42;
-        let alpha = if i == 0 { (far * 2.5 - 0.2).clamp(0.0, 1.0) } else { 1.0 };
-        self.card(to, i, x, y, size, d.clamp(-2.0, 2.0) * 11.0, alpha * (2.6 - far).clamp(0.0, 1.0));
+        let still = self.turn == 0.0 || self.turn == 1.0;
+        if self.fps && still { note("FPS", cx - sw + unit * 0.05, cy - sh + unit * 0.05); }
+        if self.log && still { note("Log", cx - sw + unit * 0.05, cy + sh - unit * 0.07 - size * 1.5); }
+        Some(picture)
     }
 }

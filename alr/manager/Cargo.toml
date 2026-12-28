@@ -23,7 +23,8 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 # Text on the controls overlay.
 fontdue = { version = "0.9", default-features = false, features = ["std"] }
-# App icons and the phone of `alr settings`.
+# App icons and the pictures of `alr settings`.
+flate2.workspace = true
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 png = "0.18"
 image-webp = "0.2"
