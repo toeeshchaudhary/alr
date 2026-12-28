@@ -142,7 +142,7 @@ final class Layers {
                         if (l.w == (int) a && l.h == (int) b) return;
                         l.w = (int) a;
                         l.h = (int) b;
-                        if (l.queue != null && l.w > 0 && l.h > 0) SurfaceFeed.setDefaults(l.queue.surface, l.w, l.h, PixelFormat.RGBA_8888);
+                        if (l.queue != null && l.w > 0 && l.h > 0) l.queue.size(l.w, l.h);
                         break;
                     default: return;
                 }

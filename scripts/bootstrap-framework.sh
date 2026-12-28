@@ -114,7 +114,7 @@ build_so "$ROOT/alr/platform/bootstrap/priority.c" "$OUT/libalr_priority.so" \
   -Wl,--version-script="$ROOT/alr/platform/bootstrap/priority.map"
 build_so "$ROOT/alr/platform/bootstrap/propinit.c" "$OUT/libpropinit.so" -Wl,-soname,libpropinit.so
 build_so "$ROOT/alr/platform/bootstrap/surface_alr.c" "$OUT/libalr_surface.so" \
-  -L"$S/system/lib64" -landroid -lnativewindow -lutils -Wl,-soname,libalr_surface.so
+  -L"$S/system/lib64" -landroid -lnativewindow -lutils -lgui -Wl,-soname,libalr_surface.so
 build_so "$ROOT/alr/platform/bootstrap/bitmaps_alr.c" "$OUT/libalr_bitmaps.so" \
   -Wl,--no-as-needed "$S/system/lib64/bootstrap/libdl.so" -Wl,-soname,libalr_bitmaps.so
 build_so "$ROOT/alr/platform/bootstrap/propserv.c" "$OUT/libpropserv.so" -Wl,-soname,libpropserv.so

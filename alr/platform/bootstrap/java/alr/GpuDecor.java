@@ -53,6 +53,19 @@ final class GpuDecor {
     private static volatile int frames;
     private static long lastPng;
 
+    /** What each frame on its way is: null, the whole screen; otherwise the drawing on top of the SurfaceViews. */
+    private static final java.util.ArrayDeque<Under> under = new java.util.ArrayDeque<>();
+    private static final class Under {
+        final SurfaceFeed.Decor views;
+        final long at = System.nanoTime();
+        Under(SurfaceFeed.Decor views) { this.views = views; }
+    }
+    private static Under shownWith;   // frame thread: the last one taken from there
+    private static boolean overViews; // the last frame drawn
+
+    /** Whether a window has been drawn here, so that the GPU is set up already. */
+    static boolean started() { return ready; }
+
     /** Whether to draw this frame here. The first call prepares the GPU without waiting for it. */
     static boolean use(Activity a, int w, int h) {
         if (!WANTED || failed) return false;
@@ -129,6 +142,7 @@ final class GpuDecor {
         reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3 + FrameFile.HELD,
                 HardwareBuffer.USAGE_CPU_READ_OFTEN | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT);
         FrameFile f = files = new FrameFile();
+        synchronized (under) { under.clear(); }
         reader.setOnImageAvailableListener(r -> published(r, f), thread);
         renderer.setSurface(reader.getSurface());
         try {
@@ -143,21 +157,24 @@ final class GpuDecor {
     private static boolean windowsBefore;
     private static final java.util.ArrayDeque<Long> drawn = new java.util.ArrayDeque<>(); // when, for STATS
 
-    /** Draw the window. False: it has to be drawn in software. Nobody `asked`: only if something changed. */
-    static boolean draw(View decor, int w, int h, boolean asked) {
+    /** Draw the window, on top of `views` if there are any. False: it has to be drawn in software. Nobody `asked`: only
+     *  if something changed. */
+    static boolean draw(View decor, int w, int h, boolean asked, SurfaceFeed.Decor views) {
         try {
             boolean windows = SubWindows.any(decor);
-            drew = asked || !current || windows || windowsBefore || w != width || h != height || attached != decor
+            drew = asked || !current || overViews != (views != null) || windows || windowsBefore || w != width || h != height || attached != decor
                     || (privateFlags.getInt(decor) & (PFLAG_DRAWING_CACHE_VALID | PFLAG_INVALIDATED)) != PFLAG_DRAWING_CACHE_VALID;
             if (!drew) return true;
             windowsBefore = windows;
             if (w != width || h != height) resize(w, h);
             if (attached != decor) attach(decor);
+            overViews = views != null;
+            renderer.setOpaque(!overViews);
             updateDisplayList.invoke(renderer, decor);
             RenderNode node = (RenderNode) displayList().invoke(decor);
             RecordingCanvas canvas = root.beginRecording(w, h);
             try {
-                canvas.drawColor(Color.BLACK); // nothing is behind the window
+                if (!overViews) canvas.drawColor(Color.BLACK); // nothing is behind the window
                 canvas.drawRenderNode(node);
                 SubWindows.draw(canvas);
             } finally { root.endRecording(); }
@@ -166,7 +183,12 @@ final class GpuDecor {
                 drawn.add(System.nanoTime());
                 if (drawn.size() > 16) drawn.poll();
             }
+            synchronized (under) { under.add(new Under(views)); }
             int r = renderer.createRenderRequest().setVsyncTime(System.nanoTime()).syncAndDraw();
+            if ((r & HardwareRenderer.SYNC_FRAME_DROPPED) != 0) { // it had just drawn one: no picture comes of this
+                synchronized (under) { under.pollLast(); }
+                DecorLoop.request();
+            }
             if ((r & HardwareRenderer.SYNC_REDRAW_REQUESTED) != 0) DecorLoop.request();
             if ((r & (HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND | HardwareRenderer.SYNC_CONTEXT_IS_STOPPED)) != 0)
                 throw new IllegalStateException("renderer lost its surface: " + r);
@@ -225,8 +247,31 @@ final class GpuDecor {
     /** Frame thread: show the newest finished frame. */
     private static void published(ImageReader from, FrameFile files) {
         try {
-            Image image = from.acquireLatestImage();
+            Image image = null;
+            Under is = shownWith;
+            for (Image next; (next = from.acquireNextImage()) != null; image = next) {
+                if (image != null) image.close();
+                synchronized (under) {
+                    if (!under.isEmpty()) is = shownWith = under.poll(); // one for each
+                    // Should a frame have gone missing all the same, the count is right again after a pause.
+                    while (!under.isEmpty() && next.getTimestamp() - is.at > 100_000_000L && under.peek().at < next.getTimestamp())
+                        is = shownWith = under.poll();
+                }
+            }
             if (image == null) return;
+            if (is != null && is.views != null) {
+                SurfaceFeed.Decor views = is.views.image == null ? is.views : new SurfaceFeed.Decor(is.views); // each has one picture
+                if (last != null) files.retire(last);
+                last = null;
+                if (!current) {
+                    image.close();
+                    return;
+                }
+                try (android.hardware.SyncFence fence = image.getFence()) { fence.awaitForever(); }
+                if (DecorLoop.STATS) count(image.getTimestamp());
+                SurfaceFeed.show(views, image);
+                return;
+            }
             if (last != null) files.retire(last);
             last = image;
             if (!current) return;

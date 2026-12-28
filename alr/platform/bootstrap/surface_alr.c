@@ -33,6 +33,117 @@ EXPORT int Java_alr_SurfaceFeed_setDefaults(JNIEnv *env, jobject cls, jobject su
     return r;
 }
 
+/* What the window says its size is, and that of the buffers of a producer that does not choose. Only a queue's consumer
+ * can set it, and ImageReader has no call for that. Its native context (mNativeContext) keeps the consumer right before
+ * the producer, which the Surface can tell. */
+typedef struct { void *p; long more[3]; } Returned; /* big enough to come back through memory, as sp<> does */
+extern Returned _ZNK7android7Surface25getIGraphicBufferProducerEv(const void *);
+extern int _ZN7android12ConsumerBase20setDefaultBufferSizeEjj(void *, u32, u32);
+extern void _ZNK7android7RefBase9decStrongEPKv(const void *, const void *);
+EXPORT int Java_alr_SurfaceFeed_setSize(JNIEnv *env, jobject cls, long context, long surface, int w, int h) {
+    (void)env; (void)cls;
+    if (!context || !surface || w <= 0 || h <= 0) return -1;
+    void *producer = _ZNK7android7Surface25getIGraphicBufferProducerEv((void *)surface).p, **at = (void **)context;
+    if (!producer) return -2;
+    _ZNK7android7RefBase9decStrongEPKv((char *)producer + (*(long **)producer)[-3], 0); /* a virtual base */
+    for (int i = 1; i < 12; i++)
+        if (at[i] == producer && at[i - 1]) return _ZN7android12ConsumerBase20setDefaultBufferSizeEjj(at[i - 1], (u32)w, (u32)h);
+    return -3;
+}
+
+/* Where the memory of a direct buffer is. */
+EXPORT long Java_alr_SurfaceFeed_address(JNIEnv *env, jobject cls, jobject buffer) {
+    (void)cls;
+    return (long)((void *(*)(JNIEnv *, jobject))(*env)[230])(env, buffer);
+}
+
+EXPORT unsigned char Java_alr_SurfaceFeed_same(JNIEnv *env, jobject cls, long a, long b, long bytes) {
+    extern int memcmp(const void *, const void *, unsigned long);
+    (void)env; (void)cls;
+    return !memcmp((void *)a, (void *)b, (unsigned long)bytes);
+}
+
+/* Whether a w x h picture is transparent all over. */
+EXPORT unsigned char Java_alr_SurfaceFeed_empty(JNIEnv *env, jobject cls, long pixels, int stride, int w, int h) {
+    (void)env; (void)cls;
+    for (int y = 0; y < h; y++) {
+        const u32 *p = (const u32 *)(pixels + (long)y * stride);
+        u32 any = 0;
+        for (int x = 0; x < w; x++) any |= p[x];
+        if (any >> 24) return 0;
+    }
+    return 1;
+}
+
+/* `over` (premultiplied) on top of `to`. */
+static void blend_row(u32 *to, const u32 *over, int w) {
+    int x = 0;
+#ifdef __SSE2__
+    const __m128i zero = _mm_setzero_si128(), alpha = _mm_set1_epi32((int)0xff000000), full = _mm_set1_epi16(255), half = _mm_set1_epi16(128);
+    for (; x + 4 <= w; x += 4) {
+        __m128i s = _mm_loadu_si128((const __m128i *)(over + x)), a = _mm_and_si128(s, alpha);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, zero)) == 0xffff) continue;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, alpha)) != 0xffff) {
+            __m128i d = _mm_loadu_si128((const __m128i *)(to + x)), lo = _mm_unpacklo_epi8(s, zero), hi = _mm_unpackhi_epi8(s, zero);
+#define LEFT(v, u) ({ __m128i t = _mm_add_epi16(_mm_mullo_epi16(u, _mm_sub_epi16(full, \
+            _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, 0xff), 0xff))), half); _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8); })
+            s = _mm_adds_epu8(s, _mm_packus_epi16(LEFT(lo, _mm_unpacklo_epi8(d, zero)), LEFT(hi, _mm_unpackhi_epi8(d, zero))));
+#undef LEFT
+        }
+        _mm_storeu_si128((__m128i *)(to + x), _mm_or_si128(s, alpha));
+    }
+#endif
+    for (; x < w; x++) {
+        u32 s = over[x], left = 255 - (s >> 24), d = to[x], out = 0xff000000u;
+        if (left == 255) continue;
+        for (int i = 0; i < 24; i += 8) {
+            u32 v = (s >> i & 255) + ((d >> i & 255) * left + 127) / 255;
+            out |= (v > 255 ? 255 : v) << i;
+        }
+        to[x] = out;
+    }
+}
+
+/* The next frame: pictures in their places, black around them, the window's own drawing on top.
+ * v: out, fw, fh, drawing (0: none), its bytes per row, number of pictures, number of rectangles the drawing stays out of;
+ * for each picture its pixels, bytes per row, width, height, place (left, top, right, bottom), what shows of it (the same);
+ * the rectangles. */
+EXPORT void Java_alr_SurfaceFeed_mix(JNIEnv *env, jobject cls, jobject args, int count) {
+    enum { HEAD = 7, EACH = 12, MOST = 256, WIDEST = 8192 };
+    extern void *memcpy(void *, const void *, unsigned long);
+    (void)cls;
+    long v[MOST];
+    if (count > MOST) return;
+    ((void (*)(JNIEnv *, jobject, int, int, long *))(*env)[204])(env, args, 0, count, v);
+    int fw = (int)v[1], fh = (int)v[2], n = (int)v[5], m = (int)v[6];
+    u32 kept[WIDEST];
+    if (fw > WIDEST || HEAD + n * EACH + m * 4 > count) return;
+    for (int y = 0; y < fh; y++) {
+        u32 *row = (u32 *)v[0] + (long)y * fw;
+        int black = 1;
+        for (int i = 0; i < n; i++) { const long *p = v + HEAD + i * EACH; black &= !(y >= p[9] && y < p[11] && p[8] <= 0 && p[10] >= fw); }
+        if (black) for (int x = 0; x < fw; x++) row[x] = 0xff000000u;
+        for (int i = 0; i < n; i++) {
+            const long *p = v + HEAD + i * EACH;
+            if (y < p[9] || y >= p[11]) continue;
+            long sy = (y - p[5]) * p[3] / (p[7] - p[5]), w = p[6] - p[4];
+            const u32 *from = (const u32 *)(p[0] + (sy < p[3] ? sy : p[3] - 1) * p[1]);
+            int x0 = (int)p[8], x1 = (int)p[10];
+            if (p[2] == w) { memcpy(row + x0, from + (x0 - p[4]), (unsigned long)(x1 - x0) * 4); continue; }
+            u64 step = ((u64)p[2] << 32) / (u64)w, at = step * (u64)(x0 - p[4]) + step / 2;
+            for (int x = x0; x < x1; x++, at += step) row[x] = from[at >> 32];
+        }
+        if (!v[3]) continue;
+        const long *r = v + HEAD + n * EACH;
+        int stays = 0;
+        for (int i = 0; i < m; i++) stays |= y >= r[i * 4 + 1] && y < r[i * 4 + 3];
+        if (stays) memcpy(kept, row, (unsigned long)fw * 4);
+        blend_row(row, (const u32 *)(v[3] + y * v[4]), fw);
+        for (int i = 0; stays && i < m; i++, r += 4)
+            if (y >= r[1] && y < r[3] && r[2] > r[0]) memcpy(row + r[0], kept + r[0], (unsigned long)(r[2] - r[0]) * 4);
+    }
+}
+
 /* Bytes from one row of a 32-bit RGB buffer to the next. */
 EXPORT int Java_alr_SurfaceFeed_rowBytes(JNIEnv *env, jobject cls, jobject hb) {
     (void)cls;
@@ -174,7 +285,6 @@ static long surface_of(JNIEnv *env, jobject cls, long control) {
 static long surface_from(JNIEnv *env, jobject cls, long old, long control) {
     long s = surface_of(env, cls, control);
     if (s && s == old) { /* the caller keeps the one it has */
-        extern void _ZNK7android7RefBase9decStrongEPKv(const void *, const void *);
         _ZNK7android7RefBase9decStrongEPKv((void *)s, 0);
     }
     return s;

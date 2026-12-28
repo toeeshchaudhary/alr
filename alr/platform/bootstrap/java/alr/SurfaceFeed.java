@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import java.io.FileOutputStream;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -47,6 +48,21 @@ final class SurfaceFeed {
         }
     }
     static native int setDefaults(Surface surface, int width, int height, int format);
+    private static native int setSize(long reader, long surface, int width, int height);
+    private static native long address(ByteBuffer b);
+    private static native boolean same(long a, long b, long bytes);
+    private static native boolean empty(long pixels, int stride, int width, int height);
+    private static native void mix(long[] what, int count);
+
+    /** False with a helper from before these: it is only built by `alr framework setup`. */
+    static final boolean MIXES = NATIVE && mixes();
+    private static boolean mixes() {
+        try { return address(ByteBuffer.allocateDirect(4)) != 0; }
+        catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "an older native surface helper: video will be slow, run `alr framework setup`");
+            return false;
+        }
+    }
     private static native int rowBytes(android.hardware.HardwareBuffer b);
     private static native ByteBuffer lock(android.hardware.HardwareBuffer b);
     private static native void unlock(android.hardware.HardwareBuffer b);
@@ -65,6 +81,14 @@ final class SurfaceFeed {
         volatile Feed view; // the SurfaceView it is the surface of; a layer's can change
         Queue(ImageReader reader) { this.reader = reader; surface = reader.getSurface(); }
 
+        /** The size of the window, which some producers wait for before they draw at all. */
+        void size(int w, int h) {
+            try {
+                if (MIXES && setSize(CONTEXT.getLong(reader), OBJECT.getLong(surface), w, h) == 0) return;
+            } catch (Throwable t) { Log.w(TAG, "surface size: " + t); }
+            setDefaults(surface, w, h, PixelFormat.RGBA_8888); // the buffers alone
+        }
+
         void listen() { reader.setOnImageAvailableListener(r -> arrived(this), thread()); }
 
         void close() {
@@ -77,6 +101,15 @@ final class SurfaceFeed {
         }
     }
 
+    private static final Field CONTEXT = pointer(ImageReader.class, "mNativeContext"), OBJECT = pointer(Surface.class, "mNativeObject");
+    private static Field pointer(Class<?> of, String name) {
+        try {
+            Field f = of.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (ReflectiveOperationException e) { return null; }
+    }
+
     static final class Feed {
         final SurfaceView view;
         final Queue queue;
@@ -86,7 +119,7 @@ final class SurfaceFeed {
         int layer; // its number in Layers
         final Set<SurfaceHolder.Callback> told = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         volatile int frames;
-        boolean holeSeen; // main thread: its window has been transparent over it at least once
+        volatile boolean holeSeen; // its window has been transparent over it at least once
         Feed(SurfaceView view, Queue queue, Rect area, int bw, int bh) {
             this.view = view; this.queue = queue; this.area = area; this.bw = bw; this.bh = bh;
         }
@@ -106,8 +139,7 @@ final class SurfaceFeed {
         Picture(Queue queue, Feed feed) { this.queue = queue; this.feed = feed; }
 
         /** False when nothing of it is on screen. */
-        boolean place(int fw, int fh) {
-            Rect a = feed.area;
+        boolean place(Rect a, int fw, int fh) {
             if (queue == feed.queue) to = a;
             else {
                 float pw = (w > 0 && h > 0 ? w : iw) * sx, ph = (w > 0 && h > 0 ? h : ih) * sy;
@@ -124,39 +156,60 @@ final class SurfaceFeed {
     private static final Map<SurfaceView, Feed> feeds = new IdentityHashMap<>();
     private static volatile Feed current;
     private static volatile Feed[] all = {}; // the same feeds for the frame thread, the lowest first
-    private static volatile long published;  // uptime of the last composite
     private static android.os.Handler frames;
-    private static volatile Decor decor; // last Java decor draw
-    private static int[] spare;          // main thread: pixels to read the next decor draw into
+    private static volatile Decor decor; // what is composed with; frame thread
+    private static Decor coming;         // the next one, if the frame thread is behind; under the lock of `spare`
+    private static final ArrayDeque<ByteBuffer> spare = new ArrayDeque<>(); // memory for the software's drawings
+    private static ByteBuffer drawn;     // main thread: the last of those, unchanged until it is drawn into
 
-    /** An immutable copy of the decor, with the extent of what it draws in each row: usually nothing,
-     *  so that composing a frame touches few pixels. */
-    private static final class Decor {
-        final int[] px;          // ARGB, frame-sized
-        final int width;
-        final int[] left, right; // non-transparent columns of each row: [left, right)
-        final List<Feed> solid = new ArrayList<>(2); // the decor is not blended over these: the surface wins its rectangle
-        Decor(int[] px, int fw, int fh, Feed[] feeds) {
-            this.px = px;
-            width = fw;
-            left = new int[fh];
-            right = new int[fh];
+    /** The window's own drawing, to go on top: premultiplied RGBA, transparent where a SurfaceView shows. */
+    static final class Decor {
+        final int width, height;
+        final Map<Feed, Rect> areas = new IdentityHashMap<>(); // where the views were in it
+        final List<Feed> solid = new ArrayList<>(2); // it is not blended over these: the surface wins its rectangle
+        long pixels; // where they are, when MIXES
+        ByteBuffer px;
+        int stride;
+        boolean empty;
+        Image image; // the GPU's, which holds px
+        android.hardware.HardwareBuffer locked;
+        Decor(int width, int height) {
+            this.width = width;
+            this.height = height;
+            for (Feed f : all) areas.put(f, new Rect(f.area));
+        }
+
+        /** Another picture with the views in the same places. */
+        Decor(Decor like) {
+            width = like.width;
+            height = like.height;
+            areas.putAll(like.areas);
+        }
+
+        /** Its pixels are there. */
+        void ready() {
+            pixels = MIXES ? address(px) : 0;
+            java.nio.IntBuffer p = px.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
             // Opaque pixels over the surface are a missing hole only in the surface's own window, and
             // only until that window has shown one. Otherwise they are content on top of it: another
             // activity, or an opaque view such as a web page.
-            for (Feed f : feeds) {
+            for (Map.Entry<Feed, Rect> e : areas.entrySet()) {
+                Feed f = e.getKey();
                 if (!f.on || f.holeSeen) continue;
-                int cx = Math.min(fw - 1, Math.max(0, f.area.centerX())), cy = Math.min(fh - 1, Math.max(0, f.area.centerY()));
-                if ((px[cy * fw + cx] >>> 24) < 255) f.holeSeen = true;
+                int cx = Math.min(width - 1, Math.max(0, e.getValue().centerX())), cy = Math.min(height - 1, Math.max(0, e.getValue().centerY()));
+                if (p.get(cy * (stride / 4) + cx) >>> 24 < 255) f.holeSeen = true;
                 else solid.add(f);
             }
-            for (int y = 0; y < fh; y++) {
-                int from = y * fw, l = 0, r = fw;
-                while (l < r && px[from + l] >>> 24 == 0) l++;
-                while (r > l && px[from + r - 1] >>> 24 == 0) r--;
-                left[y] = l;
-                right[y] = r;
+            empty = MIXES && empty(pixels, stride, width, height);
+        }
+
+        void done() {
+            if (locked != null) {
+                unlock(locked);
+                locked.close();
             }
+            if (image != null) image.close();
+            else synchronized (spare) { spare.add(px); }
         }
     }
 
@@ -174,8 +227,9 @@ final class SurfaceFeed {
         return !found.isEmpty();
     }
 
-    /** Main thread, after each decor draw: hook new SurfaceViews, notify late callbacks, keep the decor. */
-    static void update(View root, Bitmap drawn, int fw, int fh) {
+    /** Main thread, with each drawing of the window: hook new SurfaceViews, notify late callbacks, see where they are.
+     *  Whether there is any to draw with. */
+    static boolean follow(View root, int fw, int fh) {
         List<SurfaceView> found = new ArrayList<>();
         collect(root, found);
         for (SurfaceView sv : found) {
@@ -191,7 +245,7 @@ final class SurfaceFeed {
                 }
                 feeds.put(sv, f);
                 if (current == null) current = f;
-                sv.invalidate(); // this draw was still without its hole
+                sv.invalidate(); // it has been drawn without its hole
             }
             if (f == null) continue;
             Rect now = area(sv); // it scrolls, or its page moves
@@ -199,23 +253,72 @@ final class SurfaceFeed {
             resize(f);
             notifyCallbacks(f);
         }
-        boolean moved = order(found);
-        if (current != null && drawn != null) {
-            int[] px = spare != null ? spare : new int[fw * fh];
-            drawn.getPixels(px, 0, fw, 0, 0, fw, fh);
-            Decor old = decor;
-            if (old != null && old.width == fw && java.util.Arrays.equals(old.px, px)) {
-                spare = px;
-                if (moved && active()) refreshSoon();
-            } else {
-                spare = null;
-                decor = new Decor(px, fw, fh, all);
-                // A playing video brings the new decor along; a paused one does not.
-                if (active()) thread().postDelayed(() -> {
-                    if (android.os.SystemClock.uptimeMillis() - published >= 40) show(null);
-                }, 50);
+        if (order(found) && active()) refreshSoon();
+        return current != null;
+    }
+
+    /** Main thread: the window as drawn in software. */
+    static void update(View root, Bitmap bitmap, int fw, int fh) {
+        if (!follow(root, fw, fh)) return;
+        int size = fw * fh * 4;
+        ByteBuffer px;
+        synchronized (spare) {
+            do px = spare.poll(); while (px != null && px.capacity() != size);
+        }
+        if (px == null || px == drawn) { // the last is kept to compare with
+            ByteBuffer kept = px;
+            synchronized (spare) {
+                px = spare.poll();
+                if (kept != null) spare.add(kept);
             }
         }
+        if (px == null || px.capacity() != size) px = ByteBuffer.allocateDirect(size);
+        px.clear();
+        bitmap.copyPixelsToBuffer(px);
+        px.clear();
+        Decor d = new Decor(fw, fh), old = decor;
+        boolean same = drawn != null && drawn.capacity() == size && old != null && old.areas.equals(d.areas)
+                && (MIXES ? same(address(drawn), address(px), size) : drawn.duplicate().clear().equals(px));
+        if (same) {
+            synchronized (spare) { spare.add(px); }
+            return;
+        }
+        drawn = d.px = px;
+        d.stride = fw * 4;
+        d.ready();
+        show(d);
+    }
+
+    /** The window as the GPU drew it, finished. `image` is closed when it is no longer needed. */
+    static void show(Decor d, Image image) {
+        d.image = image;
+        d.locked = image.getHardwareBuffer();
+        d.px = lock(d.locked);
+        d.stride = rowBytes(d.locked);
+        d.ready();
+        show(d);
+    }
+
+    /** Any thread: compose with this from now on. */
+    private static void show(Decor d) {
+        Decor missed;
+        synchronized (spare) {
+            missed = coming;
+            coming = d;
+        }
+        if (missed != null) missed.done();
+        else thread().post(SurfaceFeed::take);
+    }
+
+    private static void take() {
+        Decor d, old = decor;
+        synchronized (spare) {
+            d = coming;
+            coming = null;
+        }
+        decor = d;
+        if (old != null) old.done();
+        if ((d.image != null || active() || Layers.any()) && !early()) show((Feed) null);
     }
 
     /** Main thread: which feeds the window shows, in which order. True when that has changed. */
@@ -363,7 +466,7 @@ final class SurfaceFeed {
             if (w <= 0 || h <= 0 || w == f.bw && h == f.bh) return;
             f.bw = w;
             f.bh = h;
-            setDefaults(f.view.getHolder().getSurface(), w, h, PixelFormat.RGBA_8888);
+            f.queue.size(w, h);
             ((Rect) field("mSurfaceFrame").get(f.view)).set(0, 0, w, h);
             field("mSurfaceWidth").setInt(f.view, w);
             field("mSurfaceHeight").setInt(f.view, h);
@@ -393,61 +496,83 @@ final class SurfaceFeed {
         }
     }
 
-    /** ABGR (RGBA bytes) of an ARGB decor pixel over an ABGR surface pixel. */
-    private static int over(int dc, int under) {
-        int da = dc >>> 24, ia = 255 - da;
-        if (da == 255) return 0xff000000 | (dc & 0xff00) | (dc >> 16 & 0xff) | (dc & 0xff) << 16;
-        int r = ((dc >> 16 & 0xff) * da + (under & 0xff) * ia) / 255;
-        int g = ((dc >> 8 & 0xff) * da + (under >> 8 & 0xff) * ia) / 255;
-        int b = ((dc & 0xff) * da + (under >> 16 & 0xff) * ia) / 255;
-        return 0xff000000 | b << 16 | g << 8 | r;
-    }
-
     /** Fill `out`: the pictures (scaled when their size differs from their place's), black around them, decor on top. */
     private static void compose(List<Picture> pictures, Decor d, int fw, int fh) {
-        java.nio.IntBuffer to = out.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
-        int n = pictures.size();
-        int[] row = new int[fw];
-        int[][] src = new int[n][], col = new int[n][];
-        int[] have = new int[n];
-        java.nio.IntBuffer[] from = new java.nio.IntBuffer[n];
-        for (int i = 0; i < n; i++) {
-            Picture p = pictures.get(i);
-            from[i] = p.pixels.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
-            src[i] = new int[p.stride / 4];
-            col[i] = new int[fw];
-            have[i] = -1;
-            for (int x = p.clip.left; x < p.clip.right; x++)
-                col[i][x] = Math.min(p.iw - 1, (int) ((long) (x - p.to.left) * p.iw / p.to.width()));
+        List<Rect> solid = new ArrayList<>();
+        if (d != null) for (Feed f : d.solid) solid.add(place(f, d));
+        int n = pictures.size(), k = 7;
+        long[] v = new long[k + n * 12 + solid.size() * 4];
+        if (!MIXES || v.length > 256) {
+            composeSlowly(pictures, d, solid, fw, fh);
+            return;
         }
+        v[0] = address(out);
+        v[1] = fw;
+        v[2] = fh;
+        if (d != null && !d.empty) {
+            v[3] = d.pixels;
+            v[4] = d.stride;
+        }
+        v[5] = n;
+        v[6] = solid.size();
+        for (Picture p : pictures) {
+            v[k++] = address(p.pixels);
+            v[k++] = p.stride;
+            v[k++] = p.iw;
+            v[k++] = p.ih;
+            k = put(v, k, p.to);
+            k = put(v, k, p.clip);
+        }
+        for (Rect r : solid) k = put(v, k, new Rect(Math.max(0, r.left), r.top, Math.min(fw, r.right), r.bottom));
+        mix(v, k);
+    }
+
+    private static int put(long[] v, int k, Rect r) {
+        v[k] = r.left;
+        v[k + 1] = r.top;
+        v[k + 2] = r.right;
+        v[k + 3] = r.bottom;
+        return k + 4;
+    }
+
+    /** The same without the native half. */
+    private static void composeSlowly(List<Picture> pictures, Decor d, List<Rect> solid, int fw, int fh) {
+        java.nio.IntBuffer to = ints(out), over = d == null ? null : ints(d.px);
+        int[] row = new int[fw], top = new int[fw], src = new int[8192];
         for (int y = 0; y < fh; y++) {
             java.util.Arrays.fill(row, 0xff000000);
-            for (int i = 0; i < n; i++) {
-                Picture p = pictures.get(i);
+            for (Picture p : pictures) {
                 if (y < p.clip.top || y >= p.clip.bottom) continue;
-                int sy = Math.min(p.ih - 1, (int) ((long) (y - p.to.top) * p.ih / p.to.height())), x0 = p.clip.left, x1 = p.clip.right;
-                if (sy != have[i]) {
-                    from[i].position(sy * (p.stride / 4));
-                    from[i].get(src[i], 0, Math.min(p.iw, from[i].remaining()));
-                    have[i] = sy;
-                }
-                if (p.iw == p.to.width()) System.arraycopy(src[i], x0 - p.to.left, row, x0, x1 - x0);
-                else for (int x = x0; x < x1; x++) row[x] = src[i][col[i][x]];
+                java.nio.IntBuffer from = ints(p.pixels);
+                from.position(Math.min(p.ih - 1, (int) ((long) (y - p.to.top) * p.ih / p.to.height())) * (p.stride / 4));
+                from.get(src, 0, Math.min(p.iw, from.remaining()));
+                for (int x = p.clip.left; x < p.clip.right; x++)
+                    row[x] = src[Math.min(p.iw - 1, (int) ((long) (x - p.to.left) * p.iw / p.to.width()))];
             }
-            if (d != null) {
-                for (int x = d.left[y], p = y * fw + x; x < d.right[y]; x++, p++) {
-                    int dc = d.px[p];
-                    if (dc >>> 24 != 0 && (d.solid.isEmpty() || !covered(d.solid, x, y))) row[x] = over(dc, row[x]);
+            if (over != null) {
+                over.position(y * (d.stride / 4));
+                over.get(top);
+                next:
+                for (int x = 0; x < fw; x++) {
+                    int c = top[x], left = 255 - (c >>> 24), under = row[x];
+                    if (left == 255) continue;
+                    for (Rect r : solid) if (r.contains(x, y)) continue next;
+                    row[x] = 0xff000000 | c + ((under & 0xff) * left / 255 | (under >> 8 & 0xff) * left / 255 << 8
+                            | (under >> 16 & 0xff) * left / 255 << 16);
                 }
             }
             to.put(row);
         }
     }
 
-    /** Without a hole in the decor the surface wins its rectangle. */
-    private static boolean covered(List<Feed> solid, int x, int y) {
-        for (Feed f : solid) if (f.area.contains(x, y)) return true;
-        return false;
+    private static java.nio.IntBuffer ints(ByteBuffer b) {
+        return b.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).clear().asIntBuffer();
+    }
+
+    /** Where a view goes: where it was in the drawing it is shown with. */
+    private static Rect place(Feed f, Decor d) {
+        Rect r = d == null ? null : d.areas.get(f);
+        return r != null ? r : f.area;
     }
 
     private static ByteBuffer out; // direct, frame-sized; frame thread only
@@ -481,10 +606,22 @@ final class SurfaceFeed {
             return;
         }
         Feed f = q.view != null ? q.view : Layers.shownIn(q);
-        if (f != null) show(f);
+        if (f != null && (f.frames == 0 || !early())) show(f);
     }
 
-    private static final Runnable REFRESH = () -> { if (active() || Layers.any()) show(null); };
+    private static final long PERIOD_NS = Math.round(1e9 / MiniRuntime.DISPLAY_REFRESH);
+    private static long mixed; // frame thread: when a frame was last put together, 0 if it was shown as it is
+
+    /** Frame thread: no more frames than the screen can show are put together. The newest follow in a moment. */
+    private static boolean early() {
+        long wait = mixed + PERIOD_NS * 3 / 4 - System.nanoTime();
+        if (mixed == 0 || wait <= 0) return false;
+        android.os.Handler h = thread();
+        if (!h.hasCallbacks(REFRESH)) h.postDelayed(REFRESH, wait / 1_000_000 + 1);
+        return true;
+    }
+
+    private static final Runnable REFRESH = () -> { if (active() || Layers.any()) show((Feed) null); };
 
     /** Compose again with the frames there are. Any thread; what else changes in the next moment is drawn along. */
     static void refreshSoon() {
@@ -548,11 +685,11 @@ final class SurfaceFeed {
     }
 
     /** What is on screen, the lowest first. `changed` alone when no view is: its window may be on its way. */
-    private static List<Picture> pictures(Feed changed, int fw, int fh) {
+    private static List<Picture> pictures(Feed changed, Decor d, int fw, int fh) {
         List<Picture> found = new ArrayList<>();
         boolean any = false;
         for (Feed f : all) {
-            if (!f.on || !Rect.intersects(f.area, new Rect(0, 0, fw, fh))) continue;
+            if (!f.on || !Rect.intersects(place(f, d), new Rect(0, 0, fw, fh))) continue;
             any = true;
             add(f, found);
         }
@@ -572,32 +709,35 @@ final class SurfaceFeed {
         try {
             // The frame may have just turned: go by the decor it is composed with.
             Decor d = decor;
-            int fw = d == null ? MiniRuntime.frameW : d.width, fh = d == null ? MiniRuntime.frameH : d.right.length, size = fw * fh * 4;
-            found = pictures(changed, fw, fh);
+            int fw = d == null ? MiniRuntime.frameW : d.width, fh = d == null ? MiniRuntime.frameH : d.height, size = fw * fh * 4;
+            found = pictures(changed, d, fw, fh);
             if (changed != null) { // out of sight, beside the ones on screen
                 boolean seen = false;
                 for (Picture p : found) seen |= p.feed == changed;
                 if (!seen) return;
             }
-            published = android.os.SystemClock.uptimeMillis();
+            long began = System.nanoTime();
             for (int i = found.size() - 1; i >= 0; i--) {
                 Picture p = found.get(i);
                 android.hardware.HardwareBuffer hw = NATIVE ? p.queue.last.getHardwareBuffer() : null;
                 buffers.add(0, hw);
                 measure(p, hw);
-                boolean seen = p.place(fw, fh);
+                boolean seen = p.place(place(p.feed, d), fw, fh);
                 for (int k = i + 1; seen && k < found.size(); k++) seen = !found.get(k).clip.contains(p.clip);
                 if (seen) continue;
                 found.remove(i);
                 buffers.remove(0);
                 if (hw != null) hw.close();
             }
+            thread().removeCallbacks(REFRESH);
+            mixed = 0;
             Picture only = found.size() == 1 ? found.get(0) : null;
             boolean plain = only != null && only.to.equals(new Rect(0, 0, fw, fh)) && only.clip.equals(only.to);
-            for (int y = 0; plain && d != null && d.solid.isEmpty() && y < fh; y++) plain = d.left[y] >= d.right[y];
+            plain &= d == null || d.empty || !d.solid.isEmpty();
             plain &= only != null && only.iw == fw && only.ih == fh;
             android.hardware.HardwareBuffer whole = plain ? buffers.get(0) : null;
             if (whole == null || converts(whole.getFormat()) || !only.queue.files.show(whole, fw, fh)) { // otherwise the surface is the frame
+                mixed = began;
                 for (int i = 0; i < found.size(); i++) open(found.get(i), buffers.get(i));
                 ByteBuffer frame;
                 if (plain && only.stride == fw * 4) {
@@ -615,9 +755,10 @@ final class SurfaceFeed {
                 android.system.Os.rename(FRAME + ".stmp", FRAME);
             }
             MiniRuntime.everRendered = true;
+            if (DecorLoop.STATS) count(System.nanoTime() - began);
             Feed last = null;
             for (Picture p : found) {
-                if (p.feed == last || changed != null && p.feed != changed) continue;
+                if (p.feed == last || (changed != null ? p.feed != changed : p.feed.frames > 0)) continue;
                 last = p.feed;
                 int n = ++p.feed.frames;
                 if (n == 1 || n % 60 == 0)
@@ -630,5 +771,20 @@ final class SurfaceFeed {
             if (found != null) for (Picture p : found) if (p.locked != null) unlock(p.locked);
             for (android.hardware.HardwareBuffer hw : buffers) if (hw != null) hw.close();
         }
+    }
+
+    private static long statsSince, spent, worst;
+    private static int composed;
+
+    private static void count(long ns) {
+        long now = android.os.SystemClock.uptimeMillis();
+        composed++;
+        spent += ns;
+        worst = Math.max(worst, ns);
+        if (now - statsSince < 1000) return;
+        Log.i(TAG, "surfaces: " + composed + " shown, mean " + spent / composed / 10000 / 100.0 + " ms, worst " + worst / 10000 / 100.0 + " ms");
+        statsSince = now;
+        composed = 0;
+        spent = worst = 0;
     }
 }

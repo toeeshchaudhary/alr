@@ -147,9 +147,12 @@ final class DecorLoop {
             MiniRuntime.layoutDecor(decor, w, h); // a listener changed something
         if (DUMP && full && dumps++ % 10 == 0) MiniRuntime.dumpViews(decor, 0);
         SubWindows.beginDraw(decor);
-        if (MiniRuntime.everRendered && !SurfaceFeed.present(decor) && GpuDecor.use(activity, w, h)) {
+        boolean views = SurfaceFeed.present(decor);
+        // A game's few buttons are not worth a renderer of their own.
+        if (MiniRuntime.everRendered && (!views || SurfaceFeed.MIXES && (busy() || GpuDecor.started())) && GpuDecor.use(activity, w, h)) {
             SubWindows.update(decor, w, h);
-            if (GpuDecor.draw(decor, w, h, asked)) {
+            boolean over = views && SurfaceFeed.follow(decor, w, h);
+            if (GpuDecor.draw(decor, w, h, asked, over ? new SurfaceFeed.Decor(w, h) : null)) {
                 shown = null; // the last frame on screen is not one of these
                 return GpuDecor.drew;
             }
@@ -187,6 +190,22 @@ final class DecorLoop {
         if (!MiniRuntime.everRendered) Log.i(TAG, "rendered frame " + w + "x" + h + " view=" + decor.getClass().getName());
         MiniRuntime.everRendered = true;
         return true;
+    }
+
+    private static long busySince;
+    private static int lately;
+    private static boolean busy;
+
+    /** Whether the window is drawn often. */
+    private static boolean busy() {
+        long now = SystemClock.uptimeMillis();
+        if (now - busySince > 1000) {
+            busy = lately >= 10;
+            lately = 0;
+            busySince = now;
+        }
+        lately++;
+        return busy;
     }
 
     /** The last frame on screen was somebody else's. */

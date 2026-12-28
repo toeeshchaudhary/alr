@@ -30,7 +30,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 public class MiniRuntime {
-    private static final float DISPLAY_REFRESH = displayRefresh();
+    static final float DISPLAY_REFRESH = displayRefresh();
     private static float displayRefresh() {
         String value = System.getenv("ALR_DISPLAY_REFRESH");
         if (value != null) {
