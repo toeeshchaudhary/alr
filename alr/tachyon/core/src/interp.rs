@@ -687,8 +687,13 @@ impl Cpu {
                     return Err(self.unimpl(word, pc, "msr"));
                 }
             }
+            Insn::Sys { op1: 3, crn: 7, crm: 5, op2: 1, rt } => {
+                // IC IVAU: this line of guest code was (re)written. Loaders do this for every line of
+                // code they unpack, millions of them, none of it translated yet.
+                let addr = self.rx(rt);
+                crate::jit::invalidate_line(self, addr);
+            }
             Insn::Sys { crn: 7, crm: 5, .. } => {
-                // IC IVAU/IALLU: guest code was (re)written; drop stale translations.
                 crate::jit::invalidate_code();
                 self.flush_jit = true;
             }

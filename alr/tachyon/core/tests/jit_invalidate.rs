@@ -69,6 +69,63 @@ fn guest_ic_after_self_modification() {
 }
 
 #[test]
+fn ic_for_code_never_run_keeps_translations() {
+    // What a loader does after unpacking a library: `ic ivau` for each of its lines.
+    let words = assemble(&["ic ivau, x1", "add x1, x1, #64", "subs x0, x0, #1", "b.ne #-12", "ret"]);
+    let base = map_code(&words);
+    let unpacked = unsafe { libc_mmap(1 << 20) };
+    let mut jit = Jit::new();
+    let mut cpu = Cpu::default();
+    cpu.pc = base;
+    cpu.x[30] = STOP;
+    cpu.x[0] = (1 << 20) / 64;
+    cpu.x[1] = unpacked;
+    jit.run_until(&mut cpu, STOP).unwrap();
+    assert_eq!(cpu.x[1], unpacked + (1 << 20));
+    // Other tests in this process may invalidate now and then; 16384 lines would show.
+    assert!(jit.translated < 1000, "{} blocks translated", jit.translated);
+}
+
+#[test]
+fn ic_after_another_thread_reported_the_change() {
+    // The other thread's report leaves no page on record, but this thread's translation is still old.
+    let words = assemble(&[
+        "adr x2, #24",
+        "str x2, [x4]",     // ready
+        "ldar w5, [x3]",
+        "cbz w5, #-4",
+        "ic ivau, x2",
+        "isb",
+        "mov x0, #1",       // patched to mov x0, #7
+        "ret",
+    ]);
+    let base = map_code(&words);
+    let (go, ready) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU64::new(0));
+    use std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while ready.load(SeqCst) == 0 {
+                std::hint::spin_loop();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50)); // it is in the loop by then
+            unsafe { ((base + 24) as *mut u32).write_volatile(0xD280_00E0) };
+            invalidate_code_range(base, 32);
+            go.store(1, SeqCst);
+        });
+        let mut jit = Jit::new();
+        // Translate everything from the `ldar` on first: flag up, and `ic` for a line of no interest.
+        let raised = 1u32;
+        let mut cpu = Cpu::default();
+        (cpu.pc, cpu.x[30], cpu.x[2], cpu.x[3]) = (base + 8, STOP, 0x1000, &raised as *const _ as u64);
+        jit.run_until(&mut cpu, STOP).unwrap();
+        assert_eq!(cpu.x[0], 1);
+        (cpu.pc, cpu.x[30], cpu.x[3], cpu.x[4]) = (base, STOP, go.as_ptr() as u64, ready.as_ptr() as u64);
+        jit.run_until(&mut cpu, STOP).unwrap();
+        assert_eq!(cpu.x[0], 7);
+    });
+}
+
+#[test]
 fn code_cache_full_flushes_instead_of_panicking() {
     // A long chain of distinct tiny functions, far more blocks than a deliberately small cache
     // would hold, run repeatedly.

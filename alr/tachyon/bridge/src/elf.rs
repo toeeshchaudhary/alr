@@ -23,12 +23,13 @@
 use crate::loader::{Loader, TlsInfo};
 use crate::namespace::{self, Namespace};
 use crate::sys::{
-    self, map_anon, map_fixed_noreplace, protect, unmap, PAGE_SIZE, PROT_EXEC, PROT_NONE,
+    self, map_anon, map_file_over, map_fixed_noreplace, protect, unmap, PAGE_SIZE, PROT_EXEC, PROT_NONE,
     PROT_READ, PROT_WRITE,
 };
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -553,7 +554,10 @@ struct Mapping {
     segments: Vec<Segment>,
 }
 
-fn map_elf(parsed: &ParsedElf<'_>) -> Result<Mapping, String> {
+/// Place the library in memory. Like Android's linker this maps the file, not a copy of it: a guest
+/// may give pages back (`MADV_DONTNEED`) and expects the file's content in them afterwards, as
+/// packers do with the code they protect.
+fn map_elf(parsed: &ParsedElf<'_>, file: &fs::File) -> Result<Mapping, String> {
     let mut min_page = u64::MAX;
     let mut max_end = 0u64;
     for l in &parsed.loads {
@@ -590,7 +594,15 @@ fn map_elf(parsed: &ParsedElf<'_>) -> Result<Mapping, String> {
     let map_len = span_usize;
     let load_bias = (map_addr as u64).wrapping_sub(min_page);
 
-    // Copy segment file images and zero the bss tail.
+    // Whole pages come from the file, unless another segment shares the page or the file's offset does
+    // not match the address. The rest is copied; then the bss tail is zeroed.
+    let pages_of = |l: &Phdr| (align_down(l.p_vaddr, PAGE_SIZE), align_up(l.p_vaddr + l.p_memsz, PAGE_SIZE));
+    let shared = |l: &Phdr, page: u64| {
+        parsed.loads.iter().any(|o| {
+            let (lo, hi) = pages_of(o);
+            !std::ptr::eq(o, l) && o.p_memsz != 0 && lo <= page && page < hi
+        })
+    };
     for l in &parsed.loads {
         if l.p_memsz == 0 {
             continue;
@@ -599,12 +611,28 @@ fn map_elf(parsed: &ParsedElf<'_>) -> Result<Mapping, String> {
         let fstart = l.p_offset as usize;
         let flen = l.p_filesz as usize;
         unsafe {
-            if flen > 0 {
-                std::ptr::copy_nonoverlapping(
-                    parsed.file.as_ptr().add(fstart),
-                    dest as *mut u8,
-                    flen,
-                );
+            // [lo, hi): what the file is mapped for, as addresses in the library.
+            let file_end = l.p_vaddr + l.p_filesz;
+            let (mut lo, mut hi) = (align_down(l.p_vaddr, PAGE_SIZE), align_up(file_end, PAGE_SIZE));
+            if shared(l, lo) {
+                lo += PAGE_SIZE;
+            }
+            if hi > lo && shared(l, hi - PAGE_SIZE) {
+                hi -= PAGE_SIZE;
+            }
+            let mapped = flen > 0
+                && hi > lo
+                && l.p_offset % PAGE_SIZE == l.p_vaddr % PAGE_SIZE
+                && map_file_over(load_bias + lo, (hi - lo) as usize, file, l.p_offset + lo - l.p_vaddr, l.p_flags & PF_X != 0);
+            // Copy the parts before and after the mapping, or everything.
+            let (head, tail) = if mapped {
+                (lo.saturating_sub(l.p_vaddr) as usize, file_end.saturating_sub(hi) as usize)
+            } else {
+                (flen, 0)
+            };
+            for (from, n) in [(0, head), (flen - tail, tail)] {
+                let at = parsed.file.as_ptr().add(fstart + from);
+                std::ptr::copy_nonoverlapping(at, (dest as *mut u8).add(from), n);
             }
             let bss = (l.p_memsz - l.p_filesz) as usize;
             if bss > 0 {
@@ -1437,9 +1465,12 @@ impl ElfLoader {
         if let Some(h) = inner.by_path.get(&key) {
             return Ok(*h);
         }
-        let file = fs::read(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
+        let cannot = |e| format!("cannot read {}: {}", path, e);
+        let mut on_disk = fs::File::open(path).map_err(cannot)?;
+        let mut file = Vec::new();
+        on_disk.read_to_end(&mut file).map_err(cannot)?;
         let parsed = parse_elf(&file)?;
-        let mapping = map_elf(&parsed)?;
+        let mapping = map_elf(&parsed, &on_disk)?;
         {
             // Program headers live in the first PT_LOAD's file range (offset 0 in practice).
             let first = parsed.loads.first();

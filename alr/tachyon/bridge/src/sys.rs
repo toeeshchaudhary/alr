@@ -64,6 +64,25 @@ pub fn map_fixed_noreplace(addr: u64, len: usize, prot: i32) -> Result<*mut u8, 
     Ok(p as *mut u8)
 }
 
+/// Put a private, writable mapping of `file` from `offset` on over `[addr, addr + len)`, inside memory
+/// the caller reserved. With `exec`, only if the pages may be made executable later (not so on a
+/// `noexec` mount). False if it cannot be done; the memory is then still a private, writable one,
+/// but its content is undefined.
+pub fn map_file_over(addr: u64, len: usize, file: &std::fs::File, offset: u64, exec: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    let prot = if exec { PROT_READ | PROT_EXEC } else { PROT_READ | PROT_WRITE };
+    let at = addr as *mut c_void;
+    // SAFETY: the range is the caller's own.
+    unsafe {
+        let p = mmap(at, len, prot, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset as i64);
+        if p == at && (!exec || mprotect(at, len, PROT_READ | PROT_WRITE) == 0) {
+            return true;
+        }
+        mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+    false
+}
+
 pub fn unmap(addr: *mut u8, len: usize) -> Result<(), String> {
     let r = unsafe { munmap(addr as *mut c_void, len) };
     if r != 0 {

@@ -1261,3 +1261,25 @@ fn native_library_is_not_translated() {
     assert!(tachyon_bridge::get_trampoline_for_symbol(h, "no_such_function", "V", 1, 1).is_err());
     tachyon_bridge::unload_library(h).unwrap();
 }
+
+#[test]
+fn pages_given_back_have_the_file_content_again() {
+    // What packers rely on: MADV_DONTNEED on a library's pages brings back what is in the file.
+    extern "C" {
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+    let _g = guard();
+    let mut spec = simple_spec();
+    spec.text = (0..5 * 4096u32).map(|i| (i % 251) as u8 + 1).collect();
+    let text = spec.text.clone();
+    let (path, _) = write_fixture(&spec, "libgiveback.so");
+    let loader = ElfLoader::new();
+    let handle = loader.load(path.to_str().unwrap(), 0, std::ptr::null_mut()).expect("load");
+    let foo = loader.resolve(handle, "foo").unwrap();
+    let in_memory = || unsafe { std::slice::from_raw_parts(foo as *const u8, text.len()) }.to_vec();
+    assert!(in_memory() == text);
+    let page = (foo + 4095) & !4095;
+    assert_eq!(unsafe { madvise(page as *mut c_void, 3 * 4096, 4) }, 0);
+    assert!(in_memory() == text, "pages came back empty");
+    loader.unload(handle).expect("unload");
+}

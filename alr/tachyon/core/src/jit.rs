@@ -163,8 +163,8 @@ fn note_translated(start: u64, end: u64) {
     }
 }
 
-/// Tell every JIT in the process that guest code changed (`ic ivau`): each drops its
-/// translations at its next dispatch.
+/// Tell every JIT in the process that guest code changed: each drops its translations at its next
+/// dispatch.
 pub fn invalidate_code() {
     let _hold = crate::hold::Hold::new();
     TRANSLATED_PAGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -188,6 +188,15 @@ pub fn invalidate_code_range(addr: u64, len: u64) -> bool {
         invalidate_code();
     }
     hit
+}
+
+/// `ic ivau`: the guest rewrote code in the 64-byte line at `addr`. `cpu` leaves its translations if
+/// they are out of date, be it from this line or from one another thread reported earlier.
+pub(crate) fn invalidate_line(cpu: &mut Cpu, addr: u64) {
+    invalidate_code_range(addr & 0x00FF_FFFF_FFFF_FFC0, 64);
+    if CODE_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != cpu.jit_epoch {
+        cpu.flush_jit = true;
+    }
 }
 
 pub(crate) fn prepare_thread() {
@@ -2485,10 +2494,17 @@ impl Jit {
         let mut pc = start;
         let mut ended = false;
         let mut truncated = false;
+        let mut noted = None;
         for _ in 0..MAX_BLOCK_INSNS {
             if Some(pc) == stop {
                 truncated = true;
                 break;
+            }
+            // Before reading the code: a thread that rewrites it meanwhile must find the page here,
+            // or this block would stay out of date.
+            if noted != Some((pc + 4) >> 12) {
+                note_translated(pc, pc + 8);
+                noted = Some((pc + 4) >> 12);
             }
             let word = unsafe { std::ptr::read_unaligned(pc as *const u32) };
             let insn = decode(word);
@@ -2546,6 +2562,7 @@ impl Jit {
     pub fn run_until(&mut self, cpu: &mut Cpu, stop_pc: u64) -> Result<(), Fault> {
         while cpu.pc != stop_pc && cpu.exit.is_none() {
             let f = self.block(cpu.pc, Some(stop_pc));
+            cpu.jit_epoch = *self.epoch;
             self.lend_returns(cpu);
             let next = unsafe { (self.enter)(cpu, f) };
             cpu.pc = next;
@@ -2573,6 +2590,7 @@ impl Jit {
     pub fn step_block(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
         LAST_CPU.with(|c| c.set(cpu as *const Cpu));
         let f = self.block(cpu.pc, None);
+        cpu.jit_epoch = *self.epoch;
         BLOCKS.with(|b| b.set((self.first_block, self.cache.rx_ptr(self.cache.capacity()) as u64)));
         self.lend_returns(cpu);
         let next = unsafe { (self.enter)(cpu, f) };
