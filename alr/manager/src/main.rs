@@ -14,6 +14,7 @@ mod gpu;
 mod gpu_bridge;
 mod gpu_present;
 mod handoff;
+mod icon;
 mod microg;
 mod microphone;
 mod play;
@@ -21,6 +22,7 @@ mod packages;
 mod phones;
 mod dns;
 mod fdroid;
+mod scene;
 mod sys;
 mod tui;
 mod controls;
@@ -850,8 +852,15 @@ fn cmd_list(json: bool) -> Result<(), String> {
 /// Every setting on one screen, for all apps or one.
 fn cmd_settings(package: Option<&str>) -> Result<(), String> {
     if let Some(p) = package.filter(|p| !alr_apk::model::is_valid_package_name(p)) { return Err(format!("{p:?} is not a package")); }
-    let apps = installed_packages(&alr_root()).into_iter().map(|r| (r.package, r.label)).collect();
-    tui::run(configurator::Configurator::new(config::path(), apps, package)?)
+    let root = alr_root();
+    let apps = installed_packages(&root);
+    let icons = apps.iter().map(|r| tui::Source {
+        package: r.package.clone(), stamp: format!("{} {}", r.version_code, r.updated_at), dir: app_dir(&root, &r.package),
+        apks: r.apk_files.iter().map(|f| app_dir(&root, &r.package).join("apks").join(f)).collect(),
+    }).collect();
+    // Some older installs kept the number of a name that could not be read then.
+    let names = apps.into_iter().map(|r| { let l = if r.label.starts_with('@') { r.package.clone() } else { r.label }; (r.package, l) }).collect();
+    tui::run(configurator::Configurator::new(config::path(), names, package)?, icons)
 }
 
 /// Permission names whose grant matters to the host (camera/mic/location/storage/etc).

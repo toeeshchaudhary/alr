@@ -14,7 +14,10 @@
  <li>Apps can use your microphone, for voice messages and recordings. ALR asks you the first time an app wants it. The microphone is on only while the app records, your desktop shows which app that is, and <code>alr revoke</code> stops it, even in the middle of a recording. <code>alr config microphone=</code> chooses which one, or <code>off</code>. Tried with test apps, not yet with a real call. Run <code>alr framework setup</code> once after updating. <a href="https://github.com/toeeshchaudhary/alr/commit/71bcc8da0f4d9d27b66d819c7bad37991ca402c0"><code>71bcc8d</code></a></li>
  <li>Apps that turn sound into a file or a message themselves no longer wait forever when they start. They asked for a part of Android that was missing. <a href="https://github.com/toeeshchaudhary/alr/commit/71bcc8da0f4d9d27b66d819c7bad37991ca402c0"><code>71bcc8d</code></a></li>
 </ul><h3>Setup</h3><ul>
+ <li><code>alr settings</code> has a new look. A phone stands beside the settings with the icon of the app they are for; the next apps wait behind it and slide in with the left and right arrows. It turns on its side when you set a wide screen. Switches and sliders move, <code>/</code> finds an app by its name, and <code>-</code> and <code>+</code> step numbers. In a small terminal you get the list alone.</li>
  <li>New: <code>alr settings</code> shows every setting on one screen in the terminal, with your apps beside them. Move with the arrow keys, change with Enter, go back to normal with Backspace. It says what a setting does and refuses values that cannot work. A window for the same is still to come. <a href="https://github.com/toeeshchaudhary/alr/commit/f4c558e8c2c48e4b8238551541fc56068caf34e9"><code>f4c558e</code></a></li>
+</ul><h3>Tools</h3><ul>
+ <li>ALR misread long texts in some of the files inside an app. It reads them right now.</li>
 </ul><h3>Site</h3><ul>
  <li>The to-do list has a new entry, here and in the README: a configurator, in the terminal and as a window, to change settings without typing commands. <a href="https://github.com/toeeshchaudhary/alr/commit/fe07e03fa253a4d6ac549b7272308ef3e7a163d4"><code>fe07e03</code></a></li>
 </ul></div></section>

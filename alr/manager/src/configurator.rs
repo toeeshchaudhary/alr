@@ -1,4 +1,4 @@
-//! `alr settings`: see and change every setting, for all apps or for one. This is what it does; `tui.rs` is the terminal.
+//! `alr settings`: see and change every setting, for all apps or for one. This is what it does; `tui.rs` draws it.
 
 use crate::config::{self, Entries, Kind, Setting, SETTINGS};
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("Google", &["google", "microg", "microg_sha256"]),
 ];
 
-pub enum Key { Up, Down, Left, Right, Home, End, PageUp, PageDown, Tab, Enter, Erase, Delete, Escape, Clear, Quit, Char(char) }
+#[derive(Clone, Copy)]
+pub enum Key { Up, Down, Left, Right, Home, End, PageUp, PageDown, Tab, BackTab, Enter, Erase, Delete, Escape, Clear, Quit, Char(char) }
 
 /// Whose settings: `default` for every app, or a package.
 pub struct Place { pub section: String, pub label: String }
@@ -27,6 +28,8 @@ pub enum Mode {
     Edit(Vec<char>, usize),
     /// Choosing one of `choices`.
     Choose(usize),
+    /// Looking for an app: what was typed, and which of `matches` is meant.
+    Find(String, usize),
 }
 
 pub struct Configurator {
@@ -35,7 +38,6 @@ pub struct Configurator {
     pub places: Vec<Place>,
     pub place: usize,
     pub at: usize,
-    pub on_places: bool,
     pub mode: Mode,
     /// What happened last, and whether it went wrong.
     pub message: Option<(String, bool)>,
@@ -73,18 +75,26 @@ impl Configurator {
         }
         places.insert(0, Place { section: "default".into(), label: "Every app".into() });
         let place = wanted.and_then(|w| places.iter().position(|p| p.section == w)).unwrap_or(0);
-        Ok(Self { file, entries, places, place, at: 0, on_places: false, mode: Mode::Browse, message: None, broken: None })
+        Ok(Self { file, entries, places, place, at: 0, mode: Mode::Browse, message: None, broken: None })
     }
 
     pub fn section(&self) -> &str { &self.places[self.place].section }
     pub fn setting(&self) -> &'static Setting { shown().nth(self.at).expect("inside the list") }
 
-    /// Take over what others wrote meanwhile, such as F1 in a running app.
-    pub fn reload(&mut self) {
-        match config::read(&self.file) {
-            Ok(entries) => { self.entries = entries; self.broken = None; }
-            Err(e) => self.broken = Some(e),
-        }
+    /// Take over what others wrote meanwhile, such as F1 in a running app. Whether there was any of it.
+    pub fn reload(&mut self) -> bool {
+        let (entries, broken) = match config::read(&self.file) {
+            Ok(entries) => (entries, None),
+            Err(e) => (self.entries.clone(), Some(e)),
+        };
+        let new = entries != self.entries || broken != self.broken;
+        (self.entries, self.broken) = (entries, broken);
+        new
+    }
+
+    /// The place to show: while looking for one, the one that is meant.
+    pub fn seen(&self) -> usize {
+        match &self.mode { Mode::Find(text, at) => self.matches(text).get(*at).copied().unwrap_or(self.place), _ => self.place }
     }
 
     pub fn has_own(&self, place: &Place) -> bool { self.entries.iter().any(|e| e.0 == place.section) }
@@ -151,6 +161,38 @@ impl Configurator {
         }
     }
 
+    /// The next number up or down.
+    fn step(&mut self, up: bool) {
+        let setting = self.setting();
+        let Kind::Number(low, high) = setting.kind else { return };
+        let now = self.value(setting).0.parse::<i64>().ok();
+        let new = match setting.name {
+            "refresh" => {
+                const RATES: [i64; 9] = [30, 60, 90, 120, 144, 165, 185, 240, 360];
+                let now = now.unwrap_or(120);
+                if up { RATES.iter().find(|r| **r > now) } else { RATES.iter().rev().find(|r| **r < now) }.copied().unwrap_or(now)
+            }
+            name => {
+                let (by, start) = if name == "density" { (20, 320) } else { (512, 4096) };
+                let now = now.unwrap_or(start);
+                if up { now / by * by + by } else { (now - 1).div_euclid(by) * by }
+            }
+        };
+        self.save(&new.clamp(low, high).to_string());
+    }
+
+    /// Places whose name or package has `text` in it: names that start with it first, packages last.
+    pub fn matches(&self, text: &str) -> Vec<usize> {
+        let text = text.to_lowercase();
+        let mut out: Vec<_> = self.places.iter().enumerate().filter_map(|(i, p)| {
+            let name = p.label.to_lowercase();
+            let rank = if name.starts_with(&text) { 0 } else if name.contains(&text) { 1 } else if p.section.to_lowercase().contains(&text) { 2 } else { return None };
+            Some((rank, i))
+        }).collect();
+        out.sort();
+        out.into_iter().map(|o| o.1).collect()
+    }
+
     fn edit(&mut self, text: String) {
         let text: Vec<char> = text.chars().collect();
         let end = text.len();
@@ -164,6 +206,17 @@ impl Configurator {
         match std::mem::replace(&mut self.mode, Mode::Browse) {
             Mode::Browse => return self.browse(key),
             Mode::Edit(text, at) => self.typed(key, text, at),
+            Mode::Find(mut text, at) => {
+                let found = self.matches(&text);
+                match key {
+                    Key::Escape => {}
+                    Key::Enter => if let Some(place) = found.get(at) { self.place = *place; },
+                    Key::Char(c) => { text.push(c); self.mode = Mode::Find(text, 0); }
+                    Key::Erase => { if text.pop().is_some() { self.mode = Mode::Find(text, 0); } }
+                    Key::Clear => self.mode = Mode::Find(String::new(), 0),
+                    key => self.mode = Mode::Find(text, moved(at, found.len().max(1), &key)),
+                }
+            }
             Mode::Choose(at) => {
                 let choices = self.choices();
                 match key {
@@ -205,16 +258,16 @@ impl Configurator {
     fn browse(&mut self, key: Key) -> bool {
         match key {
             Key::Escape | Key::Char('q') => return false,
-            Key::Tab => self.on_places = !self.on_places,
-            Key::Left => self.on_places = true,
-            Key::Right => self.on_places = false,
-            Key::Enter | Key::Char(' ') if self.on_places => self.on_places = false,
+            Key::Left | Key::BackTab | Key::Char('h') => self.place = self.place.saturating_sub(1),
+            Key::Right | Key::Tab | Key::Char('l') => self.place = (self.place + 1).min(self.places.len() - 1),
+            Key::Char('/') => self.mode = Mode::Find(String::new(), 0),
             Key::Enter | Key::Char(' ') => self.change(),
-            Key::Erase | Key::Delete if !self.on_places => {
+            Key::Char('+' | '=') => self.step(true),
+            Key::Char('-') => self.step(false),
+            Key::Erase | Key::Delete => {
                 if self.is_here(self.setting()) { self.save(""); }
                 else { self.message = Some((format!("{} is not changed here.", self.setting().name), false)); }
             }
-            key if self.on_places => self.place = moved(self.place, self.places.len(), &key),
             key => self.at = moved(self.at, shown().count(), &key),
         }
         true
@@ -300,6 +353,34 @@ pub mod tests {
         types(&mut c, "1");
         c.key(Key::Escape);
         assert_eq!(text(&c), "[default]\nmemory = 999\n");
+        finish(c);
+    }
+
+    #[test]
+    fn steps_and_finds() {
+        let mut c = sample("step", "memory = 4096\n");
+        select(&mut c, "memory");
+        for (key, want) in [('+', "4608"), ('-', "4096"), ('-', "3584")] { c.key(Key::Char(key)); assert_eq!(c.value(c.setting()).0, want); }
+        for _ in 0..12 { c.key(Key::Char('-')); }
+        assert_eq!(c.value(c.setting()).0, "256");
+        select(&mut c, "refresh");
+        c.key(Key::Char('+'));
+        assert_eq!(c.value(c.setting()).0, "144");
+        c.key(Key::Char('/'));
+        types(&mut c, "zEb");
+        assert_eq!(c.matches("zEb"), [2]);
+        assert_eq!(c.matches("e"), [0, 1, 2]);
+        assert_eq!(c.matches("z"), [2, 1]); // Zebra, then z.b
+        c.key(Key::Enter);
+        assert_eq!((c.place, c.section()), (2, "a.b"));
+        c.key(Key::Right);
+        c.key(Key::Left);
+        assert_eq!(c.place, 1);
+        c.key(Key::Char('/'));
+        types(&mut c, "nothing like it");
+        c.key(Key::Down);
+        c.key(Key::Enter);
+        assert!(c.place == 1 && c.mode == Mode::Browse);
         finish(c);
     }
 

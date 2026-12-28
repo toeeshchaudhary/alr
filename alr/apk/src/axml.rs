@@ -105,21 +105,11 @@ fn u32le(d: &[u8], o: usize) -> Result<u32, String> {
         .ok_or_else(|| "axml: truncated u32".to_string())
 }
 
-fn read_uleb128(d: &[u8], p: &mut usize) -> Result<u32, String> {
-    let mut result = 0u32;
-    let mut shift = 0;
-    loop {
-        let b = *d.get(*p).ok_or("axml: truncated uleb128")?;
-        *p += 1;
-        result |= ((b & 0x7f) as u32) << shift;
-        if b & 0x80 == 0 {
-            return Ok(result);
-        }
-        shift += 7;
-        if shift > 28 {
-            return Err("axml: uleb128 too long".into());
-        }
-    }
+/// A length in a UTF-8 pool: one byte, or from 128 on two, high first.
+fn utf8_length(d: &[u8], p: &mut usize) -> Result<usize, String> {
+    let mut byte = || { *p += 1; d.get(*p - 1).map(|b| *b as usize).ok_or("axml: truncated length") };
+    let first = byte()?;
+    Ok(if first & 0x80 != 0 { (first & 0x7f) << 8 | byte()? } else { first })
 }
 
 impl StringPool {
@@ -144,8 +134,8 @@ impl StringPool {
                 return Err("axml: string offset out of bounds".into());
             }
             let s = if is_utf8 {
-                let _chars = read_uleb128(d, &mut p)?;
-                let byte_len = read_uleb128(d, &mut p)? as usize;
+                let _chars = utf8_length(d, &mut p)?;
+                let byte_len = utf8_length(d, &mut p)?;
                 let bytes = d.get(p..p + byte_len).ok_or("axml: utf8 string overrun")?;
                 String::from_utf8_lossy(bytes).into_owned()
             } else {
@@ -303,6 +293,20 @@ pub fn parse(data: &[u8]) -> Result<Node, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_utf8_strings() {
+        for n in [5usize, 127, 128, 300, 20000] {
+            let len = |n: usize| if n < 128 { vec![n as u8] } else { vec![0x80 | (n >> 8) as u8, n as u8] };
+            let mut text = [len(n), len(n)].concat();
+            text.extend(std::iter::repeat_n(b'x', n));
+            text.push(0);
+            let mut d = vec![1, 0, 28, 0];
+            for v in [32 + text.len() as u32, 1, 0, 0x100, 32, 0, 0] { d.extend(v.to_le_bytes()); }
+            d.extend(text);
+            assert_eq!(StringPool::parse(&d, 0).unwrap().strings[0].len(), n);
+        }
+    }
 
     #[test]
     fn rejects_garbage() {

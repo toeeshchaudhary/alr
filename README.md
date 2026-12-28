@@ -170,9 +170,11 @@ alr config com.example.game size=1920x1080         # for one app
 alr config com.example.game size=                  # back to normal
 ```
 
-`alr settings` puts them all on one screen in the terminal, with your apps beside them: arrow keys to move, `Enter` to
-change, `Backspace` to go back to normal. `alr settings com.example.game` starts at one app. Every change is saved at once
-and counts from the app's next start.
+`alr settings` puts them all on one screen in the terminal, beside a phone that shows the app they are for and turns when
+you give it a wide screen. Up and down go through the settings, left and right through your apps, `/` finds one. `Enter`
+changes, `-` and `+` step numbers, `Backspace` goes back to normal. `alr settings com.example.game` starts at one app. Every
+change is saved at once and counts from the app's next start. The phone needs a terminal of 88 by 22 characters with
+colours; in a smaller one you get the list alone.
 
 They are kept in `~/.config/alr/config.toml`, which you can also edit:
 

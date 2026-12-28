@@ -81,50 +81,91 @@ pub fn resolve_string(arsc: &[u8], res_id: u32) -> Option<String> {
 enum Value { Text(String), Reference(u32) }
 
 fn resolve(arsc: &[u8], res_id: u32) -> Option<Value> {
-    let pkg_id = ((res_id >> 24) & 0xff) as u32;
+    // The global value string pool immediately follows the table header.
+    let global = parse_pool(arsc, u16le(arsc, 2)? as usize)?;
+    let mut found = None;
+    chunks(arsc, res_id, |chunk| {
+        let Some((data_type, data)) = read_type_chunk(arsc, chunk, (res_id & 0xffff) as usize) else { return false };
+        found = match data_type {
+            0x03 => global.strings.get(data as usize).cloned().map(Value::Text),
+            0x01 => Some(Value::Reference(data)),
+            _ => Some(Value::Text(format!("@int:{}", data as i32))),
+        };
+        found.is_some()
+    })?;
+    found
+}
+
+/// Call `f` with where each type chunk that may hold `res_id` starts, until it says true.
+fn chunks(arsc: &[u8], res_id: u32, mut f: impl FnMut(usize) -> bool) -> Option<()> {
     let type_id = ((res_id >> 16) & 0xff) as u8;
-    let entry_id = (res_id & 0xffff) as usize;
     if u16le(arsc, 0)? != 0x0002 {
         return None;
     }
-    let header_size = u16le(arsc, 2)? as usize;
     let total = u32le(arsc, 4)? as usize;
-    // The global value string pool immediately follows the table header.
-    let global = parse_pool(arsc, header_size)?;
-    let mut p = header_size;
+    let mut p = u16le(arsc, 2)? as usize;
     while p + 8 <= total {
-        let ctype = u16le(arsc, p)?;
         let csize = u32le(arsc, p + 4)? as usize;
         if csize == 0 {
             return None;
         }
-        if ctype == 0x0200 {
-            let id = u32le(arsc, p + 8)?;
-            if id == pkg_id {
-                let ph = u16le(arsc, p + 2)? as usize;
-                let mut q = p + ph;
-                let pend = p + csize;
-                while q + 8 <= pend {
-                    let ttype = u16le(arsc, q)?;
-                    let tsize = u32le(arsc, q + 4)? as usize;
-                    if tsize == 0 {
-                        break;
-                    }
-                    if ttype == 0x0201 && arsc.get(q + 8) == Some(&type_id) {
-                        if let Some(v) = read_type_chunk(arsc, q, entry_id, &global) {
-                            return Some(v);
-                        }
-                    }
-                    q += tsize;
+        if u16le(arsc, p)? == 0x0200 && u32le(arsc, p + 8)? == res_id >> 24 {
+            let mut q = p + u16le(arsc, p + 2)? as usize;
+            while q + 8 <= p + csize {
+                let tsize = u32le(arsc, q + 4)? as usize;
+                if tsize == 0 {
+                    break;
                 }
+                if u16le(arsc, q)? == 0x0201 && arsc.get(q + 8) == Some(&type_id) && f(q) {
+                    return Some(());
+                }
+                q += tsize;
             }
         }
         p += csize;
     }
-    None
+    Some(())
 }
 
-fn read_type_chunk(arsc: &[u8], chunk: usize, entry_id: usize, global: &Pool) -> Option<Value> {
+/// The whole table of a package, for looking up many resources.
+pub struct Table { data: Vec<u8>, global: Pool }
+
+/// One of the values a resource has for different screens.
+pub struct Variant {
+    /// Of the screen it is meant for, in dpi; 0 when it does not say, 0xfffe for any.
+    pub density: u16,
+    /// The lowest Android version it is for.
+    pub sdk: u16,
+    pub night: bool,
+    /// As in Res_value.
+    pub data_type: u8,
+    pub data: u32,
+}
+
+impl Table {
+    pub fn new(data: Vec<u8>) -> Option<Table> {
+        let global = parse_pool(&data, u16le(&data, 2)? as usize)?;
+        Some(Table { data, global })
+    }
+
+    pub fn string(&self, index: u32) -> Option<&str> { self.global.strings.get(index as usize).map(String::as_str) }
+
+    pub fn variants(&self, res_id: u32) -> Vec<Variant> {
+        let mut out = vec![];
+        let d = &self.data;
+        let _ = chunks(d, res_id, |chunk| {
+            if let Some((data_type, data)) = read_type_chunk(d, chunk, (res_id & 0xffff) as usize) {
+                let at = |o| u16le(d, chunk + 20 + o).unwrap_or(0);
+                out.push(Variant { density: at(14), sdk: at(24), night: at(28) >> 8 & 0x30 == 0x20, data_type, data });
+            }
+            false
+        });
+        out
+    }
+}
+
+/// Type and data of an entry's Res_value.
+fn read_type_chunk(arsc: &[u8], chunk: usize, entry_id: usize) -> Option<(u8, u32)> {
     let header_size = u16le(arsc, chunk + 2)? as usize;
     let entry_count = u32le(arsc, chunk + 12)? as usize;
     let entries_start = u32le(arsc, chunk + 16)? as usize;
@@ -146,14 +187,9 @@ fn read_type_chunk(arsc: &[u8], chunk: usize, entry_id: usize, global: &Pool) ->
     }
     // ResTable_entry is 8 bytes; Res_value follows: size(2) res0(1) dataType(1) data(4)
     // FLAG_COMPACT: key(2) flags(1) dataType(1) data(4), nothing else.
-    let (data_type, data) = if flags & 0x0008 != 0 {
+    Some(if flags & 0x0008 != 0 {
         ((flags >> 8) as u8, u32le(arsc, e + 4)?)
     } else {
         (*arsc.get(e + 11)?, u32le(arsc, e + 12)?)
-    };
-    Some(match data_type {
-        0x03 => Value::Text(global.strings.get(data as usize)?.clone()),
-        0x01 => Value::Reference(data),
-        _ => Value::Text(format!("@int:{}", data as i32)),
     })
 }
