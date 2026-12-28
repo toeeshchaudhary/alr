@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub const GROUPS: &[(&str, &[&str])] = &[
     ("Screen", &["size", "density", "refresh", "rotate", "phone"]),
     ("Speed", &["gpu", "gpu_ui", "memory", "compile", "translate"]),
-    ("Sound and network", &["audio", "network"]),
+    ("Sound and network", &["audio", "microphone", "network"]),
     ("Controls and overlays", &["gestures", "mangohud", "log_hud"]),
     ("Google", &["google", "microg", "microg_sha256"]),
 ];

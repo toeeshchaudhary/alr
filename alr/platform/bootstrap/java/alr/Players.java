@@ -29,21 +29,24 @@ import java.util.Map;
 /** Native IMediaPlayerService ("media.player"), which android.media.MediaPlayer talks to. Android's own
  *  server needs an audioserver; this one plays with MediaExtractor, MediaCodec and AudioTrack in the
  *  app's process. MediaMetadataRetriever needs no sound: Android's server answers that, started when
- *  first asked for. Not implemented: recording, DRM, subtitles, volume shapers.
+ *  first asked for. Recorder.java records. Not implemented: DRM, subtitles, volume shapers.
  *
  *  Transaction codes and layouts: IMediaPlayerService.cpp, IMediaPlayer.h/.cpp, IMediaPlayerClient.cpp. */
 final class Players extends Binder {
     private static final String TAG = "ALRMedia";
-    private static final int CREATE = 1, CREATE_RETRIEVER = 3, LAST = 7;
+    private static final int CREATE = 1, CREATE_RECORDER = 2, CREATE_RETRIEVER = 3, LAST = 7;
     private static final int OK = 0, UNKNOWN_ERROR = 0x80000000, INVALID_OPERATION = -38, BAD_VALUE = -22;
 
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
         if (code > LAST) return super.onTransact(code, data, reply, flags);
-        IBinder result = null; // for recorder, remote display and codec list: "not available"
+        IBinder result = null; // for remote display and codec list: "not available"
         if (code == CREATE) {
             data.enforceInterface("android.media.IMediaPlayerService");
             result = new Player(data.readStrongBinder());
+        } else if (code == CREATE_RECORDER) {
+            data.enforceInterface("android.media.IMediaPlayerService");
+            result = new Recorder();
         } else if (code == CREATE_RETRIEVER) {
             result = retriever();
         }

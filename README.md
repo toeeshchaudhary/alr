@@ -196,6 +196,7 @@ mangohud = true
 | `rotate` | `true` | Turn the screen when the app asks for it |
 | `gpu` | `true` | Draw with the computer's Vulkan driver |
 | `audio` | `true` | Play sound |
+| `microphone` | the desktop's | Microphone for apps you allow to record: a PipeWire source by name (`pactl list short sources`), or `off` for none |
 | `network` | `true` | Let apps that declare `INTERNET` use the network |
 | `memory` | `4096` | Memory for the app in MiB, 256 to 8192 |
 | `translate` | `true` | Run ARM64-only apps through Tachyon |
@@ -212,8 +213,8 @@ from the file.
 
 ### Permissions
 
-An app starts without location, contacts, media, notification and similar access. When it asks for notifications
-or media, ALR asks you and remembers a yes. For anything else, and when there is no window to ask in, it is told no.
+An app starts without microphone, location, contacts, media, notification and similar access. When it asks for the
+microphone, notifications or media, ALR asks you and remembers a yes. For anything else, and when there is no window to ask in, it is told no.
 Its shared storage is a folder of its own, never your files. You can also decide beforehand:
 
 ```sh
@@ -282,10 +283,10 @@ calls to your GPU driver as your user. Only run apps you would also run on your 
 
 - **One app at a time.** Opening another app closes the first.
 - **No 32-bit code.** Apps that only ship `armeabi-v7a` or `x86` cannot be installed.
-- **No camera, microphone, Bluetooth, sensors or location.**
+- **No camera, Bluetooth, sensors or location.**
 - **No background life.** Alarms, jobs and notifications work while the app is open, and end with it.
 - **Firefox** and possibly other browsers with their own engine crash while starting.
-- **Media:** no recording, subtitles or protected (DRM) video.
+- **Media:** no video recording, subtitles or protected (DRM) video.
 - **YouTube** stops after about 40 seconds. microG gets a playback token, but Google's servers do not accept it.
 - **Play Integrity and anti-cheat.** ALR does not pretend to be a certified phone. Apps that insist on one refuse to run,
   and online games may ban accounts.

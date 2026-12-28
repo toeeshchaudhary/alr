@@ -150,11 +150,13 @@ OpenSLES_Platform.h:993bd76a087fd99e12205b9872c19567b0a17098f124ff71800bb1a3e5fe
 EOF
 }
 
-# AudioTrack needs the JNI declarations of any JDK (the function table is the same on Android).
+# AudioTrack and AudioRecord need the JNI declarations of any JDK (the function table is the same on Android).
 JNI_H="$(dirname "$(readlink -f "$(command -v javac)")")/../include"
-[ "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" -nt "$OUT/libaaudio.so" ] && rm -f "$OUT/libaaudio.so"
+for part in audiotrack audiorecord; do
+  [ "$ROOT/alr/platform/bootstrap/${part}_alr.c" -nt "$OUT/libaaudio.so" ] && rm -f "$OUT/libaaudio.so"
+done
 build_so "$ROOT/alr/platform/bootstrap/aaudio_alr.c" "$OUT/libaaudio.so" \
-  "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" -I"$JNI_H" -I"$JNI_H/linux" \
+  "$ROOT/alr/platform/bootstrap/audiotrack_alr.c" "$ROOT/alr/platform/bootstrap/audiorecord_alr.c" -I"$JNI_H" -I"$JNI_H/linux" \
   -U_FORTIFY_SOURCE -fvisibility=hidden -Wl,-soname,libaaudio.so
 
 # OpenSL ES plays through the libaaudio.so above.

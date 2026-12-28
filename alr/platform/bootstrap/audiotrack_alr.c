@@ -485,10 +485,13 @@ static const JNINativeMethod methods[] = {
     M("native_set_audio_description_mix_level_db", "(F)I", unsupported_float),
 };
 
+extern void alr_register_record(JNIEnv *);
+
 __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *e;
     if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    alr_register_record(e);
     jclass c = (*e)->FindClass(e, "android/media/AudioTrack");
     handle = c ? (*e)->GetFieldID(e, c, "mNativeTrackInJavaObj", "J") : 0;
     if (!handle) { /* leave the framework's natives alone */

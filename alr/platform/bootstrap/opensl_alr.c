@@ -1,6 +1,6 @@
 /* libOpenSLES.so for a sysroot without audioserver: PCM buffer queue players on top of aaudio_alr.c, which
  * converts rate and format, runs in real time and plays with `--audio` (silently without it).
- * Not implemented: recording, players that decode a file or URI, effects, playback rate, position events. */
+ * Recorders do the same the other way round. Not implemented: players that decode a file or URI, effects, playback rate, position events. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,8 +18,11 @@ extern int32_t AAudioStreamBuilder_delete(Builder *);
 extern void AAudioStreamBuilder_setSampleRate(Builder *, int32_t);
 extern void AAudioStreamBuilder_setChannelCount(Builder *, int32_t);
 extern void AAudioStreamBuilder_setFormat(Builder *, int32_t);
+extern void AAudioStreamBuilder_setDirection(Builder *, int32_t);
 extern int32_t AAudioStream_requestStart(Stream *);
+extern int32_t AAudioStream_requestStop(Stream *);
 extern int32_t AAudioStream_close(Stream *);
+extern int32_t AAudioStream_read(Stream *, void *, int32_t, int64_t);
 extern int32_t AAudioStream_write(Stream *, const void *, int32_t, int64_t);
 
 /* Every id the platform's library exports: an application that links one we do not serve must still load. */
@@ -39,18 +42,18 @@ enum { IDS(NUMBER) ID_COUNT };
     const SLInterfaceID SL_IID_##name = &id_##name;
 IDS(DEFINE)
 
-enum Kind { ENGINE, MIX, PLAYER };
+enum Kind { ENGINE, MIX, PLAYER, RECORDER };
 enum { U8, S16, S24, S32, FLOAT };
 typedef struct Object Object;
 typedef struct { const void *table; Object *owner; } Interface;
 typedef struct { const uint8_t *bytes; uint32_t size, offset; } Block;
 struct Object {
-    Interface object, engine, mix, play, queue, volume, config, send;
+    Interface object, engine, mix, play, record, queue, volume, config, send;
     enum Kind kind;
     int realized;
     slObjectCallback object_cb;
     void *object_ctx;
-    /* players: */
+    /* players and recorders: */
     pthread_mutex_t lock;
     pthread_cond_t wake;
     pthread_t thread;
@@ -74,7 +77,7 @@ __attribute__((visibility("default"))) void *(*alr_sl_callable)(void *);
 
 static void dispose(Object *p) {
     if (p->stream) AAudioStream_close(p->stream);
-    if (p->kind == PLAYER) {
+    if (p->kind >= PLAYER) {
         pthread_cond_destroy(&p->wake);
         pthread_mutex_destroy(&p->lock);
     }
@@ -152,6 +155,56 @@ static void *pump(void *arg) {
     return 0;
 }
 
+/* A recorder's: fills the blocks. The microphone is only on while it records. */
+static void *fill(void *arg) {
+    Object *p = arg;
+    uint32_t room = p->rate / 100, width = p->sample_bytes * p->channels;
+    uint8_t *in = malloc((size_t)room * width);
+    int on = 0;
+    LOCK(p);
+    while (!p->stopping) {
+        int wanted = p->state == SL_RECORDSTATE_RECORDING;
+        if (on != wanted) {
+            UNLOCK(p);
+            int failed = wanted ? AAudioStream_requestStart(p->stream) : AAudioStream_requestStop(p->stream);
+            LOCK(p);
+            on = wanted;
+            if (failed && wanted) p->state = SL_RECORDSTATE_STOPPED;
+            continue;
+        }
+        if (!in || !on || !p->count) {
+            pthread_cond_wait(&p->wake, &p->lock);
+            continue;
+        }
+        Block *b = &p->blocks[p->head];
+        uint32_t frames = (b->size - b->offset) / width, index = p->index;
+        if (frames > room) frames = room;
+        UNLOCK(p);
+        int32_t n = frames ? AAudioStream_read(p->stream, in, frames, 50000000LL) : 0;
+        LOCK(p);
+        /* The queue may have been cleared meanwhile: that memory is the application's again. */
+        if (n < 0 || !p->count || p->index != index || b != &p->blocks[p->head]) continue;
+        for (uint32_t i = 0; p->format == U8 && i < n * p->channels; i++) in[i] = (uint8_t)((((int16_t *)in)[i] >> 8) + 128);
+        memcpy((uint8_t *)b->bytes + b->offset, in, n * width);
+        b->offset += n * width;
+        p->frames += n;
+        if (b->size - b->offset >= width) continue;
+        p->head = (p->head + 1) % p->capacity;
+        p->count--;
+        p->index++;
+        slBufferQueueCallback cb = p->callback;
+        void *ctx = p->context;
+        UNLOCK(p);
+        if (cb) cb((SLBufferQueueItf)&p->queue, ctx);
+        LOCK(p);
+    }
+    int self = p->self_destroy;
+    UNLOCK(p);
+    free(in);
+    if (self) dispose(p);
+    return 0;
+}
+
 /* ---- buffer queue ---- */
 static SLresult enqueue(SLBufferQueueItf itf, const void *data, SLuint32 size) {
     if (!data || !size) return SL_RESULT_PARAMETER_INVALID;
@@ -222,6 +275,29 @@ static SLresult set_events(SLPlayItf itf, SLuint32 mask) {
     return SL_RESULT_SUCCESS;
 }
 
+/* ---- record ---- */
+static SLresult set_record(SLRecordItf itf, SLuint32 state) {
+    if (state < SL_RECORDSTATE_STOPPED || state > SL_RECORDSTATE_RECORDING) return SL_RESULT_PARAMETER_INVALID;
+    Object *p = OWNER(itf);
+    LOCK(p);
+    p->state = state;
+    if (state == SL_RECORDSTATE_STOPPED) p->frames = 0;
+    pthread_cond_signal(&p->wake);
+    UNLOCK(p);
+    return SL_RESULT_SUCCESS;
+}
+GET(get_record, SLRecordItf, SLuint32, p->state)
+GET(record_position, SLRecordItf, SLmillisecond, (SLmillisecond)(p->frames * 1000 / p->rate))
+GET(record_events, SLRecordItf, SLuint32, p->events)
+static SLresult record_cb(SLRecordItf itf, slRecordCallback cb, void *ctx) {
+    (void)itf; (void)cb; (void)ctx;
+    return SL_RESULT_SUCCESS;
+}
+static SLresult set_record_events(SLRecordItf itf, SLuint32 mask) {
+    OWNER(itf)->events = mask;
+    return SL_RESULT_SUCCESS;
+}
+
 /* ---- volume ---- */
 static SLresult set_level(SLVolumeItf itf, SLmillibel level) {
     if (level > 0) return SL_RESULT_PARAMETER_INVALID;
@@ -259,17 +335,20 @@ static SLresult open_stream(Object *p) {
     if (AAudio_createStreamBuilder(&b)) return SL_RESULT_MEMORY_FAILURE;
     AAudioStreamBuilder_setSampleRate(b, p->rate);
     AAudioStreamBuilder_setChannelCount(b, p->channels);
-    AAudioStreamBuilder_setFormat(b, 2 /* float */);
+    static const int same[] = {1, 1, 3, 4, 2};
+    int recorder = p->kind == RECORDER;
+    AAudioStreamBuilder_setDirection(b, recorder);
+    AAudioStreamBuilder_setFormat(b, recorder ? same[p->format] : 2 /* float */);
     int32_t r = AAudioStreamBuilder_openStream(b, &p->stream);
     AAudioStreamBuilder_delete(b);
-    if (r) return SL_RESULT_CONTENT_UNSUPPORTED;
-    AAudioStream_requestStart(p->stream);
-    return pthread_create(&p->thread, 0, pump, p) ? SL_RESULT_RESOURCE_ERROR : SL_RESULT_SUCCESS;
+    if (r) return recorder ? SL_RESULT_PERMISSION_DENIED : SL_RESULT_CONTENT_UNSUPPORTED;
+    if (!recorder) AAudioStream_requestStart(p->stream);
+    return pthread_create(&p->thread, 0, recorder ? fill : pump, p) ? SL_RESULT_RESOURCE_ERROR : SL_RESULT_SUCCESS;
 }
 static SLresult realize(SLObjectItf itf, SLboolean async) {
     Object *p = OWNER(itf);
     if (p->realized) return SL_RESULT_PRECONDITIONS_VIOLATED;
-    SLresult r = p->kind == PLAYER ? open_stream(p) : SL_RESULT_SUCCESS;
+    SLresult r = p->kind >= PLAYER ? open_stream(p) : SL_RESULT_SUCCESS;
     p->realized = r == SL_RESULT_SUCCESS;
     if (!async) return r;
     if (p->object_cb)
@@ -295,6 +374,8 @@ static const Interface *interface(const Object *p, SLInterfaceID id) {
     if (id == SL_IID_OBJECT) return &p->object;
     if (p->kind == ENGINE) return id == SL_IID_ENGINE ? &p->engine : 0;
     if (p->kind == MIX) return id == SL_IID_OUTPUTMIX ? &p->mix : 0;
+    if (id == SL_IID_RECORD) return p->kind == RECORDER ? &p->record : 0;
+    if (p->kind == RECORDER && id != SL_IID_BUFFERQUEUE && id != SL_IID_ANDROIDSIMPLEBUFFERQUEUE && id != SL_IID_ANDROIDCONFIGURATION) return 0;
     if (id == SL_IID_PLAY) return &p->play;
     if (id == SL_IID_BUFFERQUEUE || id == SL_IID_ANDROIDSIMPLEBUFFERQUEUE) return &p->queue;
     if (id == SL_IID_VOLUME) return &p->volume;
@@ -313,7 +394,7 @@ static SLresult get_interface(SLObjectItf itf, SLInterfaceID id, void *out) {
 }
 static void destroy(SLObjectItf itf) {
     Object *p = OWNER(itf);
-    if (p->kind == PLAYER && p->realized) {
+    if (p->kind >= PLAYER && p->realized) {
         /* From inside the buffer callback, the pump frees the player when it gets back. */
         int self = pthread_equal(pthread_self(), p->thread);
         if (self) pthread_detach(p->thread);
@@ -345,9 +426,8 @@ static SLresult hand_out(Object *p, SLObjectItf *out, SLuint32 n, const SLInterf
     *out = (SLObjectItf)&p->object;
     return SL_RESULT_SUCCESS;
 }
-static SLresult create_player(SLEngineItf e, SLObjectItf *out, SLDataSource *src, SLDataSink *sink,
-                              SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
-    (void)e; (void)sink;
+static SLresult create_queue(enum Kind kind, SLObjectItf *out, const SLDataSource *src,
+                             SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
     if (!out) return SL_RESULT_PARAMETER_INVALID;
     *out = 0;
     if (!src || !src->pLocator || !src->pFormat) return SL_RESULT_PARAMETER_INVALID;
@@ -363,13 +443,13 @@ static SLresult create_player(SLEngineItf e, SLObjectItf *out, SLDataSource *src
     if (format < 0 || f->endianness != SL_BYTEORDER_LITTLEENDIAN || rate < 8000 || rate > 192000
         || !f->numChannels || f->numChannels > 8) return SL_RESULT_CONTENT_UNSUPPORTED;
     if (!q->numBuffers) return SL_RESULT_PARAMETER_INVALID;
-    Object *p = create(PLAYER);
+    Object *p = create(kind);
     if (!p) return SL_RESULT_MEMORY_FAILURE;
     p->rate = rate;
     p->channels = f->numChannels;
     p->format = format;
     p->sample_bytes = f->containerSize / 8;
-    p->state = SL_PLAYSTATE_STOPPED;
+    p->state = SL_PLAYSTATE_STOPPED; /* the same number for a recorder */
     p->capacity = q->numBuffers;
     p->blocks = calloc(p->capacity, sizeof(Block));
     if (!p->blocks) {
@@ -377,6 +457,16 @@ static SLresult create_player(SLEngineItf e, SLObjectItf *out, SLDataSource *src
         return SL_RESULT_MEMORY_FAILURE;
     }
     return hand_out(p, out, n, ids, required);
+}
+static SLresult create_player(SLEngineItf e, SLObjectItf *out, SLDataSource *src, SLDataSink *sink,
+                              SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
+    (void)e; (void)sink;
+    return create_queue(PLAYER, out, src, n, ids, required);
+}
+static SLresult create_recorder(SLEngineItf e, SLObjectItf *out, SLDataSource *src, SLDataSink *sink,
+                                SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
+    (void)e; (void)src;
+    return create_queue(RECORDER, out, (const SLDataSource *)sink, n, ids, required); /* the same two pointers */
 }
 static SLresult create_mix(SLEngineItf e, SLObjectItf *out, SLuint32 n, const SLInterfaceID *ids, const SLboolean *required) {
     (void)e;
@@ -388,10 +478,12 @@ static Object *create(enum Kind kind) {
     static const struct SLObjectItf_ object = {
         realize, resume, object_state, get_interface, object_cb, (void *)noop, destroy, NO, NO, NO};
     static const struct SLEngineItf_ engine = {
-        NO, NO, create_player, NO, NO, NO, NO, create_mix, NO, NO, NO, NO, NO, NO, NO};
+        NO, NO, create_player, create_recorder, NO, NO, NO, create_mix, NO, NO, NO, NO, NO, NO, NO};
     static const void *const mix[] = {NO, NO, NO};
     static const struct SLPlayItf_ play = {
         set_play, get_play, get_duration, get_position, play_cb, set_events, get_events, NO, NO, NO, NO, NO};
+    static const struct SLRecordItf_ record = {
+        set_record, get_record, NO, record_position, record_cb, set_record_events, record_events, NO, NO, NO, NO, NO};
     static const struct SLBufferQueueItf_ queue = {enqueue, clear, queue_state, register_cb};
     static const struct SLVolumeItf_ volume = {
         set_level, get_level, get_max_level, set_mute, get_mute, enable_stereo, stereo_enabled, set_stereo, get_stereo};
@@ -404,11 +496,12 @@ static Object *create(enum Kind kind) {
     p->engine = (Interface){&engine, p};
     p->mix = (Interface){mix, p};
     p->play = (Interface){&play, p};
+    p->record = (Interface){&record, p};
     p->queue = (Interface){&queue, p};
     p->volume = (Interface){&volume, p};
     p->config = (Interface){config, p};
     p->send = (Interface){send, p};
-    if (kind == PLAYER) {
+    if (kind >= PLAYER) {
         pthread_mutex_init(&p->lock, 0);
         pthread_cond_init(&p->wake, 0);
     }

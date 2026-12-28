@@ -125,8 +125,9 @@ struct State {
 }
 
 /// What ALR can allow: what it is called, what that means, and Android's permissions for it.
-const PERMITS: [(&str, &str, &[&str]); 2] = [
+const PERMITS: [(&str, &str, &[&str]); 3] = [
     ("notifications", "It can show messages on your desktop.", &["POST_NOTIFICATIONS"]),
+    ("the microphone", "It can listen whenever it runs.", &["RECORD_AUDIO"]),
     ("media and files", "In its own folder. It never sees your files.", &["READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE",
         "MANAGE_EXTERNAL_STORAGE", "READ_MEDIA_AUDIO", "READ_MEDIA_VIDEO", "READ_MEDIA_IMAGES",
         "READ_MEDIA_VISUAL_USER_SELECTED", "ACCESS_MEDIA_LOCATION"]),
@@ -169,7 +170,7 @@ pub fn start(data: &Path, close: PathBuf, app: &AppRecord) -> Result<Desk, Strin
 fn mib(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1e6) }
 
 /// One line of plain text, whatever the app or its APK put there.
-fn plain(s: &str) -> String { line(s, 60) }
+pub fn plain(s: &str) -> String { line(s, 60) }
 
 fn line(s: &str, most: usize) -> String {
     let s: String = s.chars().filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff)).collect();
@@ -303,6 +304,7 @@ impl State {
         for (what, about, perms) in PERMITS {
             let asked: Vec<&str> = names.split(',').filter(|n| perms.iter().any(|p| n.strip_prefix("android.permission.") == Some(p))
                 && self.app.permissions.iter().any(|d| d == n)).collect();
+            if perms.contains(&"RECORD_AUDIO") && !crate::microphone::on() { continue; }
             if asked.is_empty() || self.refused.contains(&what) { continue; }
             if !self.ask(format!("Allow {what}?"), vec![about.to_string()], "Allow")? { self.refused.push(what); continue; }
             given.extend(asked.iter().map(|s| s.to_string()));

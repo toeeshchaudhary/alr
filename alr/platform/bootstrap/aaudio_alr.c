@@ -1,9 +1,11 @@
 /* libaaudio.so for a sysroot without audioserver. Output streams run in real time against
  * CLOCK_MONOTONIC: data callbacks and blocking writes are paced as by hardware. Samples go to the
  * launcher's PCM socket (48 kHz stereo s16, `alr ... --audio`), or nowhere when it is absent.
- * There is no input: opening a capture stream reports AAUDIO_ERROR_UNAVAILABLE.
+ * Input streams read the launcher's microphone socket (manager/src/microphone.rs), which gives mono s16 at the
+ * stream's own rate. Without the user's permission opening one reports AAUDIO_ERROR_UNAVAILABLE.
  * Built against Bionic without NDK headers; declarations follow AAudio.h. */
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,6 +18,8 @@ extern int socket(int, int, int);
 extern int connect(int, const void *, unsigned);
 extern int bind(int, const void *, unsigned);
 extern long send(int, const void *, unsigned long, int);
+extern long recv(int, void *, unsigned long, int);
+extern int ioctl(int, int, ...);
 extern int close(int);
 
 typedef int32_t result_t;
@@ -56,6 +60,9 @@ struct Stream {
     int64_t frozen_read; /* frames played, while not started */
     double resample_pos;
     float last[2], gain[2];
+    /* input; `written` counts the frames the app has read: */
+    int64_t heard_ns;    /* when sound last came, or up to when silence was given */
+    int silent;
 };
 
 static int64_t now_ns(void) {
@@ -71,6 +78,7 @@ static void sleep_until(int64_t ns) {
 
 /* Frames played so far. Called with the lock held. */
 static int64_t frames_read(Stream *s) {
+    if (s->c.direction) return s->written;
     if (s->state != S_STARTED) return s->frozen_read;
     int64_t dt = now_ns() - s->base_ns;
     int64_t n = s->base_frame + (dt > 0 ? (int64_t)((double)dt * s->c.rate / 1e9) : 0);
@@ -121,6 +129,114 @@ static void set_state(Stream *s, int state) {
     pthread_cond_broadcast(&s->changed);
 }
 
+/* ---- input ---- */
+/* Ask for the microphone. The connection when we may have it, or -1. */
+static int microphone(const char *request, int length) {
+    struct { unsigned short family; char path[108]; } addr = {1, "/dev/socket/alr-microphone"};
+    int fd = socket(1, 1 | 0x80000, 0); /* AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC */
+    if (fd < 0) return -1;
+    char yes = 0;
+    if (connect(fd, &addr, sizeof addr) == 0 && send(fd, request, length, 0x4000 /* MSG_NOSIGNAL */) == length) {
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, 1, 3000) > 0 && recv(fd, &yes, 1, 0) == 1 && yes == 'y') return fd;
+    }
+    close(fd);
+    return -1;
+}
+
+static int record(int32_t rate) {
+    char text[16] = "r ", digits[12];
+    int n = 2, d = 0;
+    for (; rate; rate /= 10) digits[d++] = (char)('0' + rate % 10);
+    while (d) text[n++] = digits[--d];
+    text[n++] = '\n';
+    return microphone(text, n);
+}
+
+/* Frames that wait to be read. Called with the lock held. */
+static int64_t waiting(Stream *s) {
+    int bytes = 0;
+    return s->fd >= 0 && ioctl(s->fd, 0x541b /* FIONREAD */, &bytes) == 0 ? bytes / 2 : 0;
+}
+
+/* Up to `frames` of what has come, in the stream's format. Called with the lock held. */
+static int32_t take(Stream *s, uint8_t *out, int32_t frames) {
+    int16_t in[1024];
+    if (frames > 1024) frames = 1024;
+    long n = 0;
+    if (s->fd >= 0) {
+        int64_t have = waiting(s); /* never half a sample */
+        if (have > frames) have = frames;
+        n = have ? recv(s->fd, in, 2UL * have, 0x40 /* MSG_DONTWAIT */) : 0;
+        struct pollfd p = {s->fd, POLLIN, 0};
+        if (!have && poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)) && !waiting(s)) { /* permission taken back, or no recorder */
+            close(s->fd);
+            s->fd = -1;
+        }
+    }
+    int64_t now = now_ns();
+    if (n > 0) {
+        n /= 2;
+        s->heard_ns = now;
+        s->silent = 0;
+    } else {
+        /* No microphone gives silence, not an application that waits forever. */
+        if (!s->silent) {
+            if (now - s->heard_ns < 500000000LL) return 0;
+            s->silent = 1;
+        }
+        n = (long)((double)(now - s->heard_ns) * s->c.rate / 1e9);
+        if (n > frames) n = frames;
+        if (n <= 0) return 0;
+        memset(in, 0, 2UL * n);
+        s->heard_ns += (int64_t)((double)n * 1e9 / s->c.rate);
+        if (now - s->heard_ns > 1000000000LL) s->heard_ns = now;
+    }
+    for (long i = 0; i < n; i++) {
+        for (int c = 0; c < s->c.channels; c++) {
+            switch (s->c.format) {
+            case F_I16: memcpy(out, &in[i], 2); out += 2; break;
+            case F_I24: out[0] = 0; memcpy(out + 1, &in[i], 2); out += 3; break;
+            case F_I32: { int32_t v = in[i] * 65536; memcpy(out, &v, 4); out += 4; break; }
+            default: { float v = in[i] / 32768.0f; memcpy(out, &v, 4); out += 4; }
+            }
+        }
+    }
+    s->written += n;
+    return (int32_t)n;
+}
+
+static void *input_thread(void *arg) {
+    Stream *s = arg;
+    int32_t frames = s->c.frames_per_cb > 0 ? s->c.frames_per_cb : s->burst, have = 0;
+    uint8_t *buf = calloc(frames, s->frame_bytes);
+    pthread_mutex_lock(&s->lock);
+    while (buf && s->running) {
+        int32_t n = take(s, buf + (long)have * s->frame_bytes, frames - have);
+        have += n;
+        if (have < frames) {
+            if (n) continue;
+            pthread_mutex_unlock(&s->lock);
+            sleep_until(now_ns() + 3000000);
+            pthread_mutex_lock(&s->lock);
+            continue;
+        }
+        have = 0;
+        pthread_mutex_unlock(&s->lock);
+        int r = s->c.data(s, s->c.data_user, buf, frames);
+        pthread_mutex_lock(&s->lock);
+        if (r != 0 && s->running) { /* AAUDIO_CALLBACK_RESULT_STOP */
+            s->running = 0;
+            if (s->fd >= 0) close(s->fd);
+            s->fd = -1;
+            set_state(s, S_STOPPED);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    free(buf);
+    return 0;
+}
+
 static void *callback_thread(void *arg) {
     Stream *s = arg;
     int32_t frames = s->c.frames_per_cb > 0 ? s->c.frames_per_cb : s->burst;
@@ -160,6 +276,10 @@ static void halt(Stream *s, int state) {
     if (join) s->has_thread = 0;
     pthread_t t = s->thread;
     set_state(s, state);
+    if (s->c.direction && s->fd >= 0) { /* nobody listens any longer */
+        close(s->fd);
+        s->fd = -1;
+    }
     pthread_mutex_unlock(&s->lock);
     if (join) pthread_join(t, 0);
 }
@@ -217,17 +337,22 @@ API void AAudioStreamBuilder_setPresentationEndCallback(Builder *b, void *f, voi
 API result_t AAudioStreamBuilder_openStream(Builder *b, Stream **out) {
     if (!b || !out) return E_NULL;
     *out = 0;
-    if (b->direction != 0) return E_UNAVAILABLE;
+    if (b->direction != 0 && b->direction != 1) return E_ARG;
     Config c = *b;
     if (c.rate == 0) c.rate = OUT_RATE;
-    if (c.channels == 0) c.channels = 2;
+    if (c.channels == 0) c.channels = c.direction ? 1 : 2;
     if (c.format == 0) c.format = F_I16;
-    if (c.rate < 8000 || c.rate > 1600000) return E_RATE;
+    if (c.rate < 8000 || c.rate > (c.direction ? 192000 : 1600000)) return E_RATE;
     if (c.channels < 1 || c.channels > 32 || c.capacity < 0 || c.frames_per_cb < 0) return E_RANGE;
     if (c.format < F_I16 || c.format > F_I32) return E_FORMAT;
     if (c.sharing == 0) c.sharing = 1; /* no exclusive (MMAP) path */
     if (c.session == 0) c.session = 1; /* AAUDIO_SESSION_ID_ALLOCATE */
     if (!c.mask && c.channels <= 2) c.mask = c.channels == 1 ? 1 : 3;
+    if (c.direction) {
+        int may = microphone("?\n", 2);
+        if (may < 0) return E_UNAVAILABLE;
+        close(may);
+    }
     Stream *s = calloc(1, sizeof *s);
     if (!s) return E_NO_MEMORY;
     static const int width[] = {0, 2, 4, 3, 4};
@@ -241,6 +366,11 @@ API result_t AAudioStreamBuilder_openStream(Builder *b, Stream **out) {
     s->gain[0] = s->gain[1] = 1;
     pthread_mutex_init(&s->lock, 0);
     pthread_cond_init(&s->changed, 0);
+    s->fd = -1;
+    if (c.direction) { /* the microphone is on from start to stop only */
+        *out = s;
+        return OK;
+    }
     struct { unsigned short family; char path[108]; } addr = {1, "/dev/socket/alr-audio"};
     s->fd = socket(1, 2 | 0x80000, 0); /* AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC */
     if (s->fd >= 0) bind(s->fd, &addr, 2); /* family only: an address of its own, so the mixer can tell streams apart */
@@ -268,13 +398,22 @@ API result_t AAudioStream_requestStart(Stream *s) {
         pthread_join(t, 0);
         pthread_mutex_lock(&s->lock);
     }
+    if (s->c.direction) {
+        s->fd = record(s->c.rate);
+        if (s->fd < 0) {
+            pthread_mutex_unlock(&s->lock);
+            return E_UNAVAILABLE;
+        }
+        s->silent = 0;
+        s->heard_ns = now_ns();
+    }
     s->base_ns = now_ns();
     s->base_frame = s->frozen_read;
     set_state(s, S_STARTED);
     result_t r = OK;
     if (s->c.data) {
         s->running = 1;
-        if (pthread_create(&s->thread, 0, callback_thread, s) == 0) {
+        if (pthread_create(&s->thread, 0, s->c.direction ? input_thread : callback_thread, s) == 0) {
             s->has_thread = 1;
         } else {
             s->running = 0;
@@ -346,7 +485,7 @@ API result_t AAudioStream_waitForStateChange(Stream *s, int in, int *next, int64
 }
 API result_t AAudioStream_write(Stream *s, const void *data, int32_t frames, int64_t timeout) {
     if (!s || !data) return E_NULL;
-    if (s->c.data) return E_STATE;
+    if (s->c.data || s->c.direction) return E_STATE;
     if (frames < 0) return E_ARG;
     int64_t deadline = now_ns() + timeout;
     int32_t done = 0;
@@ -373,9 +512,25 @@ API result_t AAudioStream_write(Stream *s, const void *data, int32_t frames, int
     pthread_mutex_unlock(&s->lock);
     return done;
 }
-API result_t AAudioStream_read(Stream *s, void *d, int32_t n, int64_t t) {
-    (void)s; (void)d; (void)n; (void)t;
-    return E_STATE;
+API result_t AAudioStream_read(Stream *s, void *data, int32_t frames, int64_t timeout) {
+    if (!s || !data) return E_NULL;
+    if (s->c.data || !s->c.direction) return E_STATE;
+    if (frames < 0) return E_ARG;
+    int64_t deadline = now_ns() + timeout;
+    int32_t done = 0;
+    pthread_mutex_lock(&s->lock);
+    while (done < frames && s->state == S_STARTED) {
+        int32_t n = take(s, (uint8_t *)data + (long)done * s->frame_bytes, frames - done);
+        done += n;
+        if (n) continue;
+        int64_t t = now_ns(), wake = t + 3000000;
+        if (timeout <= 0 || t >= deadline) break;
+        pthread_mutex_unlock(&s->lock);
+        sleep_until(wake < deadline ? wake : deadline);
+        pthread_mutex_lock(&s->lock);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return done;
 }
 
 /* ---- for audiotrack_alr.c ---- */
@@ -432,7 +587,7 @@ API result_t AAudioStream_getDeviceIds(Stream *s, int32_t *ids, int32_t *count) 
 }
 API int64_t AAudioStream_getFramesWritten(Stream *s) {
     pthread_mutex_lock(&s->lock);
-    int64_t n = s->written;
+    int64_t n = s->written + (s->c.direction ? waiting(s) : 0);
     pthread_mutex_unlock(&s->lock);
     return n;
 }
@@ -455,7 +610,7 @@ API result_t AAudioStream_getTimestamp(Stream *s, int clock, int64_t *frame, int
     if (!s || !frame || !ns) return E_NULL;
     pthread_mutex_lock(&s->lock);
     result_t r = s->state == S_STARTED && frames_read(s) > 0 ? OK : E_STATE;
-    *frame = frames_read(s);
+    *frame = frames_read(s) + (s->c.direction ? waiting(s) : 0);
     pthread_mutex_unlock(&s->lock);
     struct timespec t;
     clock_gettime(clock, &t);

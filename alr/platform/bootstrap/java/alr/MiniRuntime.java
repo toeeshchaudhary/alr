@@ -2019,6 +2019,7 @@ public class MiniRuntime {
                 add.invoke(null, dn, d);
             }
             add.invoke(null, "permission", SystemStubs.nativePermissionController());
+            add.invoke(null, "package_native", SystemStubs.packageNative());
             add.invoke(null, "media.player", new Players());
             add.invoke(null, "media.resource_manager", SystemStubs.mediaResourceManager());
             Log.i(TAG, "addService(activity,package,+dummies) done");

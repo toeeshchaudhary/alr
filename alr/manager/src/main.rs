@@ -15,6 +15,7 @@ mod gpu_bridge;
 mod gpu_present;
 mod handoff;
 mod microg;
+mod microphone;
 mod play;
 mod packages;
 mod phones;
@@ -3363,6 +3364,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     if open_window && std::env::var("ALR_DISPLAY_REFRESH").map_or(true, |v| v.is_empty()) {
         if let Some(hz) = window::monitor_refresh() { std::env::set_var("ALR_DISPLAY_REFRESH", phones::refresh(hz, phone.as_ref(), !config::on("ALR_PHONE_BUILT_IN")).to_string()); }
     }
+    if microphone::present() { std::env::set_var("ALR_HAS_MICROPHONE", "1"); } else { std::env::remove_var("ALR_HAS_MICROPHONE"); }
     let chosen = std::env::var("ALR_FRAME_SIZE").ok();
     // Without a chosen size the app's manifest decides which way up it starts (java/alr/Rotation.java).
     if chosen.is_some() { std::env::set_var("ALR_FRAME_CHOSEN", "1"); } else { std::env::remove_var("ALR_FRAME_CHOSEN"); }
@@ -3580,6 +3582,17 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     // Live presentation (frames streamed while the guest runs, input sent back) for every
     // activity type, not only NativeActivity.
     let native_window = open_window;
+    let _microphone = if microphone::on() {
+        let package = installed.map(|r| r.package.clone());
+        let may = move || match &package {
+            Some(p) => load_record(&alr_root(), p).is_ok_and(|r| r.granted_permissions.iter().any(|g| g == microphone::PERMISSION)),
+            None => std::env::var("ALR_GRANT_PERMISSIONS").as_deref() == Ok("1")
+                || std::env::var("ALR_GRANTED").is_ok_and(|g| g.split(',').any(|g| g == microphone::PERMISSION)),
+        };
+        let sockets = sysroot.join("dev/socket");
+        fs::create_dir_all(&sockets).map_err(|e| format!("mkdir {}: {e}", sockets.display()))?;
+        Some(microphone::Input::start(&sockets, &packages::plain(installed.map_or(&pkg, |r| &r.label)), Box::new(may))?)
+    } else { None };
     let mut window_report = None;
     if native_window {
         let path = frame_host_dir.join("frame.rgba");

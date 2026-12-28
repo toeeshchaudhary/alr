@@ -38,6 +38,7 @@ pub const SETTINGS: &[Setting] = &[
     s("gpu", "ALR_HOST_VULKAN", Kind::Bool, "true", "draw with this computer's Vulkan driver"),
     s("gpu_ui", "ALR_GPU_UI", Kind::Bool, "true", "draw app screens on the GPU too, as a phone does"),
     s("audio", "ALR_AUDIO", Kind::Bool, "true", "play sound"),
+    s("microphone", "ALR_MICROPHONE", Kind::Text, "", "microphone for apps you allow to record: a PipeWire source, or off; empty: the desktop's own"),
     s("network", "ALR_NETWORK", Kind::Bool, "true", "let apps that declare INTERNET use the network"),
     s("memory", "ALR_MEMORY_MIB", Kind::Number(256, 8192), "4096", "memory the app may use, in MiB"),
     s("translate", "ALR_TRANSLATE", Kind::Bool, "true", "run ARM64-only apps through Tachyon on x86-64"),

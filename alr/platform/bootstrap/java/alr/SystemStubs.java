@@ -313,6 +313,7 @@ final class SystemStubs {
         FEATURES.put("android.hardware.vulkan.compute", 0);
         for (String f : MiniRuntime.WEBVIEW_APKS)
             if (new java.io.File(f).isFile()) FEATURES.put("android.software.webview", 0);
+        if ("1".equals(System.getenv("ALR_HAS_MICROPHONE"))) FEATURES.put("android.hardware.microphone", 0);
         // For tests only: hardware that is not there, to find out why a store hides an app. ALR_EXTRA_FEATURES is a
         // list of names, or `phone` for what phones have. An app that then uses such hardware will not get it.
         String extra = System.getenv("ALR_EXTRA_FEATURES");
@@ -881,6 +882,39 @@ final class SystemStubs {
             reply.writeNoException();
             reply.writeInt(permission(perm, owner) == GRANTED ? 0 /* GRANTED */ : 2 /* HARD_DENIED */);
             return true;
+        });
+    }
+
+    /** What native code asks about packages. Audio encoders wait for this service until it is there. */
+    static Binder packageNative() {
+        return service("package_native", "android.content.pm.IPackageManagerNative", (m, data, reply) -> {
+            switch (m) {
+                case "getNamesForUids": {
+                    int[] uids = data.createIntArray();
+                    String[] names = new String[uids == null ? 0 : uids.length];
+                    for (int i = 0; i < names.length; i++) names[i] = packageForUid(uids[i]);
+                    reply.writeNoException();
+                    reply.writeStringArray(names);
+                    return true;
+                }
+                case "getTargetSdkVersionForPackage": case "getVersionCodeForPackage": case "isPackageDebuggable": {
+                    PackageInfo pi = infoForPackage(data.readString());
+                    if (pi == null || pi.applicationInfo == null) throw new IllegalArgumentException("no such package");
+                    reply.writeNoException();
+                    if (m.startsWith("getVersion")) reply.writeLong(pi.getLongVersionCode());
+                    else if (m.startsWith("getTarget")) reply.writeInt(pi.applicationInfo.targetSdkVersion);
+                    else reply.writeBoolean((pi.applicationInfo.flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0);
+                    return true;
+                }
+                case "hasSystemFeature": {
+                    Integer version = FEATURES.get(data.readString());
+                    reply.writeNoException();
+                    reply.writeBoolean(version != null && version >= data.readInt());
+                    return true;
+                }
+                default:
+                    return false;
+            }
         });
     }
 
