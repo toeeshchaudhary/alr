@@ -486,7 +486,7 @@ impl Still {
 
         // The phone has the shape of the window it will be.
         let upright = h > w;
-        let ch = fh * if upright { 0.5 } else { 0.46 };
+        let ch = fh * 0.5;
         let cw = fw * ch / fh;
         let small = cw.min(ch);
         let blank = Face::new(1, 1, vec![[255; 4]])?;
@@ -499,8 +499,10 @@ impl Still {
             Some(c) => c.draw(&mut front, middle, middle, side as f32 - 2.0, None),
             None => front = letter.clone(),
         }
-        let rest = Pose { at: (fw / 2.0, fh * if upright { 0.38 } else { 0.4 }), w: cw, h: ch, round: small * 0.12, thick: small * 0.07,
-            tilt: 14.0, pitch: 0.0, yaw: 0.0, axis: (0.0, 1.0), turn: 0.0, pop: 0.0 };
+        // It turns over its long side: over the short one it would sweep through the window and out at the top.
+        let (at, tilt, axis) = if upright { ((0.5, 0.38), 14.0, (0.0, 1.0)) } else { ((0.58, 0.41), 9.0, (1.0, 0.0)) };
+        let rest = Pose { at: (fw * at.0, fh * at.1), w: cw, h: ch, round: small * 0.12, thick: small * 0.07,
+            tilt, pitch: 0.0, yaw: 0.0, axis, turn: 0.0, pop: 0.0 };
         let block = |p: &Pixmap, side| Some(Face(Face::of(p)?.0, side));
         let hot = Some(GROUND[0]);
         Some(Still { w, h, letters, wall, size, blank, letter: block(&letter, hot)?, icon: block(&front, hot.filter(|_| icon.is_none()))?, rest })
@@ -736,27 +738,29 @@ let moments = [(0.25, None), (0.95, None), (1.25, None), (1.8, None), (2.2, None
         }
     }
 
-    /// ALR_LOADER_REEL=out.raw ALR_LOADER_APK=a.apk: every picture of the first 11 seconds at 60 a second, 405x900 BGRA.
+    /// ALR_LOADER_REEL=out.raw ALR_LOADER_APK=a.apk: every picture of the first 11 seconds at 60 a second, 405x900 BGRA,
+    /// or 1000x450 with ALR_LOADER_WIDE=1.
     #[test]
     #[ignore]
     fn reel() {
         use std::io::Write;
+        let (w, h) = if std::env::var_os("ALR_LOADER_WIDE").is_some() { (1000, 450) } else { (405, 900) };
         let (mut l, _) = loader(None, vec![std::env::var("ALR_LOADER_APK").unwrap().into()]);
         let (card, label) = l.art.recv().unwrap();
         (l.card, l.name) = (card, label.unwrap_or_default());
         let mut out = std::io::BufWriter::new(std::fs::File::create(std::env::var("ALR_LOADER_REEL").unwrap()).unwrap());
-        let mut to = vec![0u8; 405 * 900 * 4];
+        let mut to = vec![0u8; (w * h * 4) as usize];
         for i in 0..660 {
             l.done = Some(l.start + Duration::from_secs_f64(i as f64 / 60.0));
-            l.draw(&mut to, (405, 900), None);
+            l.draw(&mut to, (w, h), None);
             out.write_all(&to).unwrap();
         }
         // Then the end, begun at twelve moments: 46 pictures each.
-        l.app = Face::new(405, 900, (0..405 * 900).map(|i| if (i % 405 / 50 + i / 405 / 50) % 2 == 0 { [180, 110, 0, 255] } else { [240, 230, 220, 255] }).collect());
+        l.app = Face::new(w as usize, h as usize, (0..w * h).map(|i| if (i % w / 50 + i / w / 50) % 2 == 0 { [180, 110, 0, 255] } else { [240, 230, 220, 255] }).collect());
         for k in 0..12 {
             l.done = Some(l.start + Duration::from_secs_f32(0.3 + k as f32 * 0.55));
             for i in 0..46 {
-                l.draw(&mut to, (405, 900), Some(i as f32 / 60.0 / OPENING.as_secs_f32()));
+                l.draw(&mut to, (w, h), Some(i as f32 / 60.0 / OPENING.as_secs_f32()));
                 out.write_all(&to).unwrap();
             }
         }
