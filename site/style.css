@@ -94,3 +94,6 @@ footer div{display:flex;flex-wrap:wrap;gap:14px 34px;font-weight:650;font-size:1
 .day{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:20px 5vw;padding:clamp(40px,5vw,84px) var(--x);border-bottom:1px solid #cdc3bf}.day h2{font-size:clamp(28px,3vw,52px);line-height:1}.day>div{max-width:68ch}
 .sum{font-weight:750;font-size:clamp(20px,1.7vw,27px);line-height:1.25;margin-bottom:30px}.day h3{font-size:19px;letter-spacing:-.02em;line-height:1.2;margin:30px 0 10px}.day h3:first-child,.sum+h3{margin-top:0}.day ul{margin:0;padding-left:1.1em}.day li{margin:7px 0}.day li::marker{color:var(--hot)}.day code{font-size:.9em}
 @media(max-width:860px){.day{grid-template-columns:minmax(0,1fr)}}
+/* Pictures of an entry: side by side and equally high, --r is width/height. On a phone the wide ones get a row each. */
+.shots{display:flex;flex-wrap:wrap;gap:12px;margin:16px 0 26px}.shots a{flex:calc(var(--r)) 1 0;display:block}.shots img{display:block;width:100%;height:auto;background:var(--ink)}.shots figcaption{flex:0 0 100%;font-size:15px;line-height:1.4}
+@media(max-width:520px){.shots a{flex:0 0 calc(50% - 6px)}.shots a.wide{flex-basis:100%}}

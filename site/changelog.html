@@ -4,14 +4,21 @@
 <meta name="description" content="What changed in ALR, day by day.">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#ff4b1f">
 <link rel="icon" href="icon.svg?2"><link rel="preload" href="font/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?15">
+<link rel="stylesheet" href="style.css?16">
 </head><body class="log">
-<!-- Newest day first. Every commit adds its line here, in the same commit: see CLAUDE.md. -->
+<!-- Newest day first. Every commit adds its line here, in the same commit: see CLAUDE.md.
+     Pictures go inside the entry, after its text and commit link. They are WebP files in img/; --r is width/height, and
+     class="wide" is for those wider than high:
+     <figure class="shots"><a href="img/NAME.webp" style="--r:405/900"><img src="img/NAME.webp" width="405" height="900" loading="lazy" alt="WHAT IT SHOWS"></a><figcaption>Caption.</figcaption></figure> -->
 <nav><a class="logo" href="./"><svg viewBox="8 0 2593 688" role="img" aria-label="ALR"><g id="alr"><path d="M8 688 341 0H613L946 688H681L629 562H315L263 688Z"/><rect class="card" x="374" y="116" width="206" height="350" rx="34" transform="rotate(14 477 291)"/><path transform="translate(1000)" d="M0 688V0H247V499H693V688Z"/><path transform="translate(1757)" d="M0 688V0H596Q673 0 724 32 776 64 802 116 828 168 828 228 828 297 798 350 767 404 708 436L844 688H565L461 473H247V688ZM247 302H509Q537 302 556 284 575 267 575 236 575 215 566 200 557 186 542 178 528 171 509 171H247Z"/></g></svg></a><a href="./">Home</a><a href="https://github.com/toeeshchaudhary/alr">GitHub</a></nav>
 <main>
 <header><h1>Changelog</h1><p>ALR is version 0.1 and changes most days. Numbers come from one computer: Ryzen 3 3300X, GTX 1060.</p></header>
+<section class="day"><h2>2 January 2027</h2><div><h3>Site</h3><ul>
+ <li>Entries on this page can have pictures. The first two show the new loader.</li>
+</ul></div></section>
 <section class="day"><h2>1 January 2027</h2><div><h3>Desktop</h3><ul>
- <li>Apps open their window at once, with a loader in it. Until now nothing was on screen before the app's first picture. A phone slowly turns, with the app's icon on one side and ALR's A on the other, over the app's name in large type, and dark ink rises at the pace of that app's last start. In a wide window the phone lies on its side and turns over its long edge. On the last turn the app itself is on the phone, which grows into the window. The window opens in the shape the app had last time. Closing the window while it loads stops the app, and it says so when another app has to be closed first. Tried with two small apps, which start as fast as with a plain loader; not yet with a big game.</li>
+ <li>Apps open their window at once, with a loader in it. Until now nothing was on screen before the app's first picture. A phone slowly turns, with the app's icon on one side and ALR's A on the other, over the app's name in large type, and dark ink rises at the pace of that app's last start. In a wide window the phone lies on its side and turns over its long edge. On the last turn the app itself is on the phone, which grows into the window. The window opens in the shape the app had last time. Closing the window while it loads stops the app, and it says so when another app has to be closed first. Tried with two small apps, which start as fast as with a plain loader; not yet with a big game.
+  <figure class="shots"><a href="img/loader-upright.webp" style="--r:405/900"><img src="img/loader-upright.webp" width="405" height="900" loading="lazy" alt="Loader in an upright window: a white phone with the app's icon, the name Dicer below it, dark ink half way up"></a><a class="wide" href="img/loader-wide.webp" style="--r:1600/720"><img src="img/loader-wide.webp" width="1600" height="720" loading="lazy" alt="Loader in a wide window: the phone lies on its side, with the name Dicer at the bottom left"></a><figcaption>The app Dicer while it starts, in an upright and in a wide window.</figcaption></figure></li>
  <li>With the frame rate overlay (MangoHud) on, ALR no longer crashes when the window closes on a computer without a keyboard. With a keyboard it never did.</li>
 </ul></div></section>
 <section class="day"><h2>28 December 2026</h2><div><h3>Apps</h3><ul>
