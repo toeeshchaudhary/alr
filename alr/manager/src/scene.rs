@@ -106,14 +106,11 @@ fn no_icon(to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
     fill(to, rounded(size * 0.35, size * 0.6, size * 0.06), Color::WHITE, at.pre_rotate(14.0), within);
 }
 
-/// The A of ALR.
-pub const LETTER: &str = "M8 688 341 0H613L946 688H681L629 562H315L263 688Z";
-
-/// That A, for every app. Its card has the colour of what is behind the whole on a phone, white elsewhere.
-fn logo(to: &mut Pixmap, x: f32, y: f32, size: f32, card: Color, within: Option<&Mask>) {
+/// The A of ALR, for every app. Its card has the colour of what is behind the whole on a phone, white elsewhere.
+pub fn logo(to: &mut Pixmap, x: f32, y: f32, size: f32, card: Color, within: Option<&Mask>) {
     let s = size / 946.0;
     let place = Transform::from_row(s, 0.0, 0.0, s, x - size / 2.0, y - 344.0 * s);
-    fill(to, icon::path(LETTER), rgb(INK), place, within);
+    fill(to, icon::path("M8 688 341 0H613L946 688H681L629 562H315L263 688Z"), rgb(INK), place, within);
     fill(to, rounded(206.0, 350.0, 34.0), card, place.pre_translate(477.0, 291.0).pre_rotate(14.0), within);
 }
 
@@ -146,16 +143,33 @@ fn write(to: &mut Picture, text: &str, mut x: f32, line: f32, size: f32, color: 
     }
 }
 
-/// `text` in white on black, at most `w` wide and `most` tall, and the size it came to. It stands at three quarters of
-/// the height. None when the font lacks a character.
-pub fn words(text: &str, w: f32, most: f32) -> Option<(Picture, f32)> {
-    if text.trim().is_empty() || text.chars().any(|c| c != ' ' && font().lookup_glyph_index(c) == 0) { return None; }
-    let size = most.min(most * w / width(text, most)).max(8.0);
-    let h = (size / 0.75).ceil() as usize;
-    let w = w.max(1.0) as usize;
+/// From one line to the next, of the size.
+pub const PITCH: f32 = 0.9;
+
+/// `text` on up to three lines, broken where it can be largest inside `w` and `h`, and that size. Empty when the font
+/// lacks a character.
+pub fn lines(text: &str, w: f32, h: f32, most: f32) -> (Vec<String>, f32) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() || words.iter().flat_map(|w| w.chars()).any(|c| font().lookup_glyph_index(c) == 0) { return (vec![], 0.0); }
+    let n = words.len();
+    let mut best = (vec![], 0.0);
+    for (a, b) in (1..=n).flat_map(|a| (a..=n).map(move |b| (a, b))) {
+        let all: Vec<String> = [&words[..a], &words[a..b], &words[b..]].iter().filter(|l| !l.is_empty()).map(|l| l.join(" ")).collect();
+        let widest = all.iter().map(|l| width(l, 100.0)).fold(1.0, f32::max);
+        let size = most.min(100.0 * w / widest).min(h / (all.len() as f32 * PITCH));
+        // Another line has to be worth it.
+        if size > best.1 * 1.1 || size > best.1 && all.len() <= best.0.len() { best = (all, size); }
+    }
+    best
+}
+
+/// `text` in white on black, `w` wide, standing at three quarters of the height.
+pub fn words(text: &str, w: f32, size: f32) -> Option<Picture> {
+    if size < 1.0 { return None; }
+    let (w, h) = (w.max(1.0) as usize, (size / 0.75).ceil() as usize);
     let mut to = Picture { w, h, dots: vec![[0; 3]; w * h] };
     write(&mut to, text, 0.0, h as f32 * 0.75, size, [255; 3]);
-    Some((to, size))
+    Some(to)
 }
 
 /// `text` as large as fits, standing on the same line whatever its size. None when the font lacks a character.

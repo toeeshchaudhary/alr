@@ -1572,7 +1572,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         use crate::gpu_present::GpuPresenter;
         // SAFETY: `conn` and `surface` outlive the presenter, which is dropped before teardown.
         match unsafe { GpuPresenter::new(conn.backend().display_ptr().cast(), surface.id().as_ptr().cast(),
-            frame.get(), (w, h)) } {
+            frame.get(), (w, h), state.keyboard.is_some()) } {
             Ok(g) => Some(g),
             Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); None }
         }
@@ -1722,7 +1722,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             if gpu.take().is_some() {
                 // SAFETY: as above; the old presenter is gone.
                 match unsafe { crate::gpu_present::GpuPresenter::new(conn.backend().display_ptr().cast(),
-                    surface.id().as_ptr().cast(), size, (w, h)) } {
+                    surface.id().as_ptr().cast(), size, (w, h), state.keyboard.is_some()) } {
                     Ok(g) => gpu = Some(g),
                     Err(e) => { eprintln!("alr: MangoHud overlay off: {e}"); direct_active = false; }
                 }
@@ -1752,7 +1752,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 if let Some(vp) = viewport.take() { vp.destroy(); }
                 // SAFETY: as above.
                 match unsafe { crate::gpu_present::GpuPresenter::new(conn.backend().display_ptr().cast(),
-                    surface.id().as_ptr().cast(), frame.get(), (w, h)) } {
+                    surface.id().as_ptr().cast(), frame.get(), (w, h), state.keyboard.is_some()) } {
                     Ok(g) => gpu = Some(g),
                     Err(e) => {
                         eprintln!("alr: MangoHud overlay off: {e}");

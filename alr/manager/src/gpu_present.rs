@@ -58,6 +58,21 @@ pub fn prepare_mangohud() -> Option<bool> {
     Some(wanted)
 }
 
+/// MangoHud would clean up the surface that stays behind when the process ends, and crash then. What is registered
+/// last runs first, so this ends the process before, with the same exit code.
+fn end_before_mangohud() {
+    extern "C" {
+        fn on_exit(f: extern "C" fn(libc::c_int, *mut c_void), arg: *mut c_void) -> libc::c_int;
+    }
+    extern "C" fn end(code: libc::c_int, _: *mut c_void) {
+        // SAFETY: flushes what C code has written, then ends the process.
+        unsafe { libc::fflush(std::ptr::null_mut()); libc::_exit(code) }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the function is there as long as the process.
+    ONCE.call_once(|| unsafe { on_exit(end, std::ptr::null_mut()); });
+}
+
 fn vk_err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -70,6 +85,8 @@ pub struct GpuPresenter {
     surface: vk::SurfaceKHR,
     physical: vk::PhysicalDevice,
     device: Option<Device>,
+    /// A surface stays behind, and the instance with it.
+    kept: bool,
 }
 
 struct Device {
@@ -106,7 +123,8 @@ impl GpuPresenter {
     /// # Safety
     /// `display` and `surface` must be live libwayland `wl_display`/`wl_surface` pointers that
     /// outlive the presenter, and nothing else may attach buffers to the surface meanwhile.
-    pub unsafe fn new(display: *mut c_void, surface: *mut c_void, frame: (i32, i32), window: (i32, i32))
+    /// `keyboard`: the desktop has one.
+    pub unsafe fn new(display: *mut c_void, surface: *mut c_void, frame: (i32, i32), window: (i32, i32), keyboard: bool)
         -> Result<Self, String> {
         let entry = ash::Entry::load().map_err(|e| format!("load libvulkan: {e}"))?;
         // Implicit layers are listed too, so this catches a loader that ignored the manifest.
@@ -123,11 +141,16 @@ impl GpuPresenter {
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
         // From here Drop cleans up whatever was created before a failure.
         let mut this = GpuPresenter { surface_fn, surface: vk::SurfaceKHR::null(),
-            physical: vk::PhysicalDevice::null(), device: None, _entry: entry, instance };
-        this.surface = ash::khr::wayland_surface::Instance::new(&this._entry, &this.instance)
-            .create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default()
-                .display(display.cast()).surface(surface.cast()), None)
-            .map_err(vk_err("vkCreateWaylandSurfaceKHR"))?;
+            physical: vk::PhysicalDevice::null(), device: None, _entry: entry, instance, kept: !keyboard };
+        let wayland = ash::khr::wayland_surface::Instance::new(&this._entry, &this.instance);
+        let info = vk::WaylandSurfaceCreateInfoKHR::default().display(display.cast()).surface(surface.cast());
+        this.surface = wayland.create_wayland_surface(&info, None).map_err(vk_err("vkCreateWaylandSurfaceKHR"))?;
+        // With the last surface MangoHud (0.8.4) destroys its keyboard without looking whether it has one, and
+        // crashes. On a desktop without a keyboard a second surface, never used nor destroyed, keeps it from that.
+        if this.kept {
+            wayland.create_wayland_surface(&info, None).map_err(vk_err("vkCreateWaylandSurfaceKHR"))?;
+            end_before_mangohud();
+        }
         let family = this.pick_device()?;
         let size = |(w, h): (i32, i32)| (w.max(1) as u32, h.max(1) as u32);
         this.create_device(family, size(frame), size(window))?;
@@ -425,7 +448,7 @@ impl Drop for GpuPresenter {
                 d.raw.destroy_device(None);
             }
             self.surface_fn.destroy_surface(self.surface, None);
-            self.instance.destroy_instance(None);
+            if !self.kept { self.instance.destroy_instance(None); }
         }
     }
 }
