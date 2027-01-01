@@ -1,7 +1,7 @@
-//! What a window shows until its app does. A phone, the card of ALR's logo, is thrown about and lands on its other side
-//! each time; the app's icon or the A bursts out of its screen. Behind it runs a wall of the app's name, and ink rises
-//! as far as the last start of this app says it should be. Every landing shakes the ink and the letters of the name.
-//! Once there is something to see, the phone is thrown a last time: the app is on it, and it lands as the window.
+//! What a window shows until its app does. A phone, the card of ALR's logo, turns slowly; the app's icon is on one side
+//! of it and the A on the other. Nothing else asks for attention: a faint wall of the app's name drifts by behind it,
+//! and ink rises as far as the last start of this app says it should be. Once there is something to see, the phone
+//! turns once more: the app is on it, and it grows into the window.
 
 use crate::icon;
 use crate::scene::{self, Card, HOT, INK};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::*;
 
 /// How long the card takes to become the window.
-pub const OPENING: Duration = Duration::from_millis(760);
+pub const OPENING: Duration = Duration::from_millis(850);
 /// How long an app may show one plain colour, as games do while they start, before it is taken at its word.
 const PLAIN: Duration = Duration::from_secs(5);
 /// A start nothing is known about.
@@ -165,27 +165,25 @@ impl Loader {
         let t = held + p * OPENING.as_secs_f32();
         let ink = s.ink(self.level(now), t);
         s.ground(to, &ink, t);
-        s.letters(to, &ink, t, t - self.named, p);
+        s.letters(to, &ink, t - self.named, p);
         let (pose, n) = s.pose(held);
         let usual = |n: usize| if n % 2 == 0 { &s.icon } else { &s.letter };
         if opening.is_none() {
-            let (front, pop) = if pose.turned() { (n + 1, 0.0) } else { (n, pose.pop) };
-            return pose.draw(to, w, &s.blank, Some((usual(front), pop)));
+            return pose.draw(to, w, &s.blank, Some((usual(n + pose.turned() as usize), pose.pop)));
         }
-        // The side that cannot be seen yet gets the app, and the throw ends with that side up.
+        // The side that cannot be seen yet gets the app, and the turn ends with that side up.
         let (seen, until) = if pose.turned() { (n + 1, 360.0) } else { (n, 180.0) };
         let (round, grow) = (ease(p), ease(p).powf(1.4));
         let mix = |a: f32, b: f32, by: f32| a + (b - a) * by;
-        let crouch = 1.0 - 0.12 * ((p / 0.34).min(1.0) * std::f32::consts::PI).sin();
         let end = Pose {
             at: (mix(pose.at.0, w as f32 / 2.0, grow), mix(pose.at.1, h as f32 / 2.0, grow)),
-            w: mix(pose.w, w as f32, grow) * crouch, h: mix(pose.h, h as f32, grow) * crouch,
+            w: mix(pose.w, w as f32, grow), h: mix(pose.h, h as f32, grow),
             round: mix(pose.round, 0.0, grow), thick: mix(pose.thick, 0.0, grow),
             tilt: mix(pose.tilt, (pose.tilt / 360.0).round() * 360.0, round), pitch: mix(pose.pitch, 0.0, round), yaw: mix(pose.yaw, 0.0, round),
             turn: mix(pose.turn, until, round), ..pose
         };
         if end.turned() == pose.turned() {
-            end.draw(to, w, &s.blank, Some((usual(seen), pose.pop * (1.0 - p / 0.2).max(0.0))));
+            end.draw(to, w, &s.blank, Some((usual(seen), pose.pop * (1.0 - ease(p / 0.4)))));
         } else {
             end.draw(to, w, self.app.as_ref().unwrap_or(&s.blank), None);
         }
@@ -197,51 +195,18 @@ fn ease(t: f32) -> f32 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0 }
 }
 
-/// Takes its time to get going, and comes down with speed: it stops in the last moment only.
-fn throw(t: f32) -> f32 {
-    const UP: f32 = 0.45;
-    const DOWN: f32 = 0.14;
-    let (t, all) = (t.clamp(0.0, 1.0), 1.0 - (UP + DOWN) / 2.0);
-    if t < UP { t * t / (2.0 * UP * all) } else if t < 1.0 - DOWN { (t - UP / 2.0) / all } else { 1.0 - (1.0 - t).powi(2) / (2.0 * DOWN * all) }
-}
-
-/// Arrives early, goes a little too far and comes back.
-fn spring(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0) - 1.0;
-    1.0 + 2.9 * t * t * t + 1.9 * t * t
-}
+/// Comes in fast and settles without a stop to be seen.
+fn settle(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4) }
 
 fn blend(a: u8, b: u8, by: f32) -> u8 { (a as f32 + (b as f32 - a as f32) * by).round() as u8 }
 
-/// When the phone first lands, and from one landing to the next; the first part of that it rests.
-const LANDS: f32 = 0.55;
-const BEAT: f32 = 1.05;
-const REST: f32 = 0.3;
-
-/// A throw: half a turn around an axis of the phone. Only its own right or down will do: around any other it would land
-/// on its side. What makes one throw unlike another is how far it also rolls and nods on the way.
-struct Throw { axis: (f32, f32), lean: f32, spins: f32, nod: f32 }
-
-const THROWS: [Throw; 4] = [
-    Throw { axis: (0.0, 1.0), lean: -10.0, spins: 0.0, nod: 0.0 },
-    Throw { axis: (0.0, 1.0), lean: 12.0, spins: 0.0, nod: 50.0 },
-    Throw { axis: (1.0, 0.0), lean: -14.0, spins: 0.0, nod: 0.0 },
-    Throw { axis: (0.0, 1.0), lean: 14.0, spins: 360.0, nod: -35.0 },
-];
-
-/// The sum of what the last landings still do: `what` gets the seconds since one, and which it was.
-fn echoes(t: f32, what: impl Fn(f32, usize) -> f32) -> f32 {
-    if t < LANDS { return 0.0; }
-    let n = ((t - LANDS) / BEAT) as usize;
-    (n.saturating_sub(3)..=n).map(|n| what(t - LANDS - n as f32 * BEAT, n)).sum()
-}
-
-/// Seconds since the phone last landed.
-fn landed(t: f32) -> Option<f32> { (t >= LANDS).then(|| (t - LANDS) % BEAT) }
+/// How long the phone takes to come in, and then for each half turn.
+const ENTERS: f32 = 0.9;
+const TURN: f32 = 2.8;
 
 /// The wall, where there is no ink, where the first wave is, and under ink. As wl_shm has it: blue, green, red.
 const GROUND: [[u8; 3]; 3] = [[HOT[2], HOT[1], HOT[0]], [0x10, 0x26, 0xa0], [INK[2], INK[1], INK[0]]];
-const WALL: [[u8; 3]; 3] = [[0x0c, 0x34, 0xe0], [0x0e, 0x20, 0x8c], [0x18, 0x1e, 0x2e]];
+const WALL: [[u8; 3]; 3] = [[0x16, 0x3f, 0xf0], [0x10, 0x23, 0x97], [0x12, 0x15, 0x1f]];
 
 /// What stays the same between two pictures of one size.
 struct Still {
@@ -267,7 +232,7 @@ struct Face(Vec<(usize, usize, Vec<[u8; 4]>)>, Option<[u8; 3]>);
 #[derive(Clone, Copy)]
 struct Pose {
     at: (f32, f32), w: f32, h: f32, round: f32, thick: f32, tilt: f32, pitch: f32, yaw: f32,
-    /// How far into a throw around `axis`: at 180 the other side is up, the right way round.
+    /// How far into a half turn around `axis`: at 180 the other side is up, the right way round.
     axis: (f32, f32), turn: f32,
     /// How far what is on the screen stands out of it.
     pop: f32,
@@ -376,7 +341,7 @@ impl Space {
 }
 
 impl Pose {
-    /// Is the far side the one to be seen? That depends on how the phone lies, not only on the throw.
+    /// Is the far side the one to be seen? That depends on how the phone lies, not only on the turn.
     fn turned(&self) -> bool { self.space().front[2] < 0.0 }
 
     fn space(&self) -> Space {
@@ -384,7 +349,7 @@ impl Pose {
         let (s, c) = self.turn.to_radians().sin_cos();
         let (kx, ky) = self.axis;
         let place = |v: V| {
-            // Around the axis of the throw, which lies in the phone.
+            // Around the axis of the turn, which lies in the phone.
             let (along, cross) = (kx * v[0] + ky * v[1], [ky * v[2], -kx * v[2], kx * v[1] - ky * v[0]]);
             let v = plus(plus(v.map(|x| x * c), cross, s), [kx, ky, 0.0], along * (1.0 - c));
             let v = [v[0] * cy + v[2] * sy, v[1], v[2] * cy - v[0] * sy];
@@ -399,7 +364,7 @@ impl Pose {
         let height = to.len() / 4 / width;
         let space = self.space();
         let (hw, hh, half) = (self.w / 2.0, self.h / 2.0, self.thick / 2.0);
-        // On the far side right and left, or up and down, are swapped: so that it is right after the throw.
+        // On the far side right and left, or up and down, are swapped: so that it is right after the turn.
         let (kx, ky) = self.axis;
         let back = self.turned();
         let way = if back { -1.0 } else { 1.0 };
@@ -541,60 +506,43 @@ impl Still {
         Some(Still { w, h, letters, wall, size, blank, letter: block(&letter, hot)?, icon: block(&front, hot.filter(|_| icon.is_none()))?, rest })
     }
 
-    /// The phone `t` seconds after the start, and how often it has been thrown.
+    /// The phone `t` seconds after the start, and how many half turns it has behind it.
     fn pose(&self, t: f32) -> (Pose, usize) {
-        let h = self.h as f32;
-        // It never lies quite still, so that it can be seen to be solid.
-        let mut pose = Pose { yaw: -20.0 + 9.0 * (t * 1.9).sin(), pitch: 13.0 + 6.0 * (t * 1.4).cos(), ..self.rest };
-        if t < LANDS {
-            let p = spring(t / LANDS);
-            pose.at.1 += (1.0 - p) * h * 0.95;
-            pose.tilt = 14.0 + (1.0 - p) * 150.0;
-            return (pose, 0);
-        }
-        let n = ((t - LANDS) / BEAT) as usize;
-        let since = (t - LANDS) % BEAT;
-        let before = if n == 0 { 14.0 } else { THROWS[(n - 1) % THROWS.len()].lean };
-        let Throw { axis, lean, spins, nod } = THROWS[n % THROWS.len()];
-        let p = throw((since - REST) / (BEAT - REST));
-        let high = (p * std::f32::consts::PI).sin();
-        // It gives way a little under its own weight, before a throw as after one.
-        let give = (-7.0 * since).exp() * (24.0 * since).sin() * 0.07 + 0.05 * (1.0 - ((since - REST) / 0.14).abs()).max(0.0);
-        let scale = 1.0 - give + 0.1 * high;
-        (pose.w, pose.h) = (pose.w * scale, pose.h * scale);
-        pose.at.1 -= high * h * 0.055;
-        pose.axis = axis;
-        pose.turn = 180.0 * p;
-        pose.tilt = before + (lean + spins - before) * p;
-        pose.pitch += nod * high;
-        pose.pop = if since < REST + 0.16 { spring(since / 0.26) * (1.0 - ((since - REST) / 0.16).clamp(0.0, 1.0)) } else { 0.0 };
+        let turns = (t - ENTERS * 0.6).max(0.0) / TURN;
+        let (n, x) = (turns as usize, turns.fract());
+        // Slow while a side is to be seen, quicker in between, and never quite still.
+        let round = std::f32::consts::TAU;
+        let turn = 180.0 * (x - 0.9 * (x * round).sin() / round);
+        // What is on the screen lifts off as it comes to face the window, and lies down before it leaves.
+        let facing = ((turn.to_radians().cos().abs() - 0.45) / 0.55).clamp(0.0, 1.0);
+        let pose = Pose {
+            at: (self.rest.at.0, self.rest.at.1 + (1.0 - settle(t / ENTERS)) * self.h as f32 * 0.9),
+            yaw: -16.0, pitch: 9.0 + 2.0 * (t * 0.9).sin(), turn, pop: facing * facing * (3.0 - 2.0 * facing) * settle(t / (ENTERS * 1.6)), ..self.rest
+        };
         (pose, n)
     }
 
-    /// How high the ink stands in every column: the wave in front, and the one behind it. A landing sets it rocking.
+    /// How high the ink stands in every column: the wave in front, and the one behind it.
     fn ink(&self, level: f32, t: f32) -> Vec<(f32, f32)> {
         let (w, h) = (self.w as f32, self.h as f32);
-        // Both begin at nothing, or the ink would jump.
-        let shake = echoes(t, |s, _| { let x = s / 0.16; x * (1.0 - x).exp() }).min(1.3);
-        let sway = echoes(t, |s, n| (-2.0 * s).exp() * (6.5 * s).sin() * if n % 2 == 0 { 1.0 } else { -1.0 });
-        let lean = (4.0 * (t * 1.1).sin() + 9.0 * sway).to_radians().tan() * (h / w).min(1.0);
-        let high = h * (0.010 + 0.016 * shake);
+        let lean = (2.5 * (t * 0.6).sin()).to_radians().tan() * (h / w).min(1.0);
+        let high = h * 0.009;
         let room = h * 0.08 + lean.abs() * w / 2.0;
         let middle = h + room - level * (h + 2.0 * room);
         (0..self.w).map(|x| {
             let (x, k) = (x as f32, x as f32 / h * std::f32::consts::TAU);
             let wave = |k1: f32, k2: f32, v: f32| high * ((k * k1 + t * v).sin() + 0.5 * (k * k2 - t * v * 1.7).sin());
             let base = middle + (x - w / 2.0) * lean;
-            (base + wave(1.3, 2.9, 3.1), base - h * 0.035 - (x - w / 2.0) * lean * 0.5 + wave(1.0, 2.3, -2.3))
+            (base + wave(1.1, 2.1, 1.2), base - h * 0.035 - (x - w / 2.0) * lean * 0.5 + wave(0.9, 1.7, -0.9))
         }).collect()
     }
 
-    /// The wall, rows of the name that run against each other, and the ink in front of it.
+    /// The wall, rows of the name that drift by, and the ink in front of it.
     fn ground(&self, to: &mut [u8], ink: &[(f32, f32)], t: f32) {
         let (sin, cos) = (-14f32).to_radians().sin_cos();
         let (wide, tall, cover) = (self.wall.0, self.wall.1, &self.wall.2);
         let pitch = tall as f32 * 1.16;
-        let run = self.w.min(self.h) as f32 * 0.16 * t;
+        let run = self.w.min(self.h) as f32 * 0.05 * t;
         // All there is from the plain ground to the letters, for the three grounds.
         let shades: [Vec<[u8; 3]>; 3] = std::array::from_fn(|i| (0..256).map(|c| std::array::from_fn(|k| blend(GROUND[i][k], WALL[i][k], c as f32 / 255.0))).collect());
         share(to, self.w, 0..self.h, self.w * self.h > 200_000, |y, row| {
@@ -610,7 +558,7 @@ impl Still {
                     let down = y * cos - x * sin;
                     line = (down / pitch).floor() as i32;
                     within = (down - line as f32 * pitch).max(0.0);
-                    at = (x * cos + y * sin + if line & 1 == 0 { run } else { -run } + line as f32 * wide as f32 * 0.37).rem_euclid(wide as f32);
+                    at = (x * cos + y * sin + run + line as f32 * wide as f32 * 0.37).rem_euclid(wide as f32);
                 }
                 let c = if within >= tall as f32 - 1.0 { 0 } else {
                     let (x0, y0) = ((at as usize).min(wide - 1), within as usize);
@@ -628,15 +576,12 @@ impl Still {
         });
     }
 
-    /// The name: it comes up letter by letter, jumps where the phone lands, and falls when the app is there (`p`).
-    fn letters(&self, to: &mut [u8], ink: &[(f32, f32)], t: f32, since: f32, p: f32) {
-        let (w, h) = (self.w as f32, self.h as f32);
+    /// The name: it comes up letter by letter, and sinks when the app is there (`p`).
+    fn letters(&self, to: &mut [u8], ink: &[(f32, f32)], since: f32, p: f32) {
+        let h = self.h as f32;
         for (i, l) in self.letters.iter().enumerate() {
-            let coming = 1.0 - spring((since - 0.12 - i as f32 * 0.028) / 0.42);
-            let far = (l.x + l.w as f32 / 2.0 - w / 2.0).abs() / w;
-            let jump = landed(t).map_or(0.0, |s| ((s - far * 0.3) / 0.3).clamp(0.0, 1.0) * std::f32::consts::PI).sin() * (1.0 - far);
-            let fall = (p * 2.2 - far * 0.8).max(0.0).powi(2);
-            let y = l.y + coming * (h - l.y + self.size * 0.2) - jump * self.size * 0.3 + fall * h * 0.3;
+            let coming = 1.0 - settle((since - 0.1 - i as f32 * 0.03) / 0.8);
+            let y = l.y + coming * (h - l.y + self.size * 0.2) + ease(p * 1.3) * (h - l.y + self.size * 0.2);
             let (top, part) = (y.floor() as i32, y - y.floor());
             let left = l.x.round() as i32;
             for row in 0..=l.h as i32 {
@@ -701,7 +646,7 @@ mod tests {
         assert!(all.windows(2).all(|p| p[0] <= p[1]) && at(6.0) > 0.89 && at(20.0) < 1.0, "{all:?}");
     }
 
-    /// Everything moves from one picture to the next, over two rounds of throws; nothing jumps.
+    /// Everything moves from one picture to the next, over four half turns; nothing jumps.
     #[test]
     fn nothing_jumps() {
         for (w, h) in [(405usize, 900usize), (1600, 900)] {
@@ -722,22 +667,22 @@ mod tests {
                     let (a, b) = space.seen(x * pose.w / 2.0, y * pose.h / 2.0, 0.0);
                     (pose.at.0 + a, pose.at.1 + b)
                 });
-                (corners, n + back as usize, if back { 0.0 } else { pose.pop }, outline)
+                (corners, n + back as usize, pose.pop, outline)
             };
-            // Steps so small that even the fastest throw hardly moves in one.
+            // Steps so small that even the way in hardly moves it in one.
             let step = 1.0 / 4800.0;
-            for i in 0..(2.0 * 4.0 * BEAT / step) as usize {
+            for i in 0..(4.0 * TURN / step) as usize {
                 let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
                 let ((was, side, out, old), (is, now, far, new)) = (at(a), at(b));
                 assert!(now == side || now == side + 1, "a side was left out at {b}");
                 let most = was.iter().zip(is).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).fold(0.0, f32::max);
                 // The phone itself, whichever of its corners is which.
                 let apart = old.iter().map(|a| new.iter().map(|b| (a.0 - b.0).hypot(a.1 - b.1)).fold(f32::MAX, f32::min)).fold(0.0, f32::max);
-                assert!(apart < h as f32 * 0.006, "the phone lies differently by {apart} at {b}");
+                assert!(apart < h as f32 * 0.004, "the phone lies differently by {apart} at {b}");
                 // Between two sides the corners change places.
-                assert!(now != side || most < h as f32 * 0.006, "the phone jumps by {most} at {b}");
+                assert!(now != side || most < h as f32 * 0.004, "the phone jumps by {most} at {b}");
                 assert!(now != side || (out - far).abs() < 0.01, "the icon jumps from {out} to {far} at {b}");
-                if i % 4 != 0 && (a - LANDS).rem_euclid(BEAT) < BEAT - step { continue; }
+                if i % 4 != 0 { continue; }
                 let ink = s.ink(0.5, a).iter().zip(s.ink(0.5, b)).map(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs())).fold(0.0, f32::max);
                 assert!(ink < h as f32 * 0.001, "the ink jumps by {ink} at {b}");
             }
@@ -806,10 +751,10 @@ let moments = [(0.25, None), (0.95, None), (1.25, None), (1.8, None), (2.2, None
             l.draw(&mut to, (405, 900), None);
             out.write_all(&to).unwrap();
         }
-        // Then the end, begun at twelve moments of two throws: 46 pictures each.
+        // Then the end, begun at twelve moments: 46 pictures each.
         l.app = Face::new(405, 900, (0..405 * 900).map(|i| if (i % 405 / 50 + i / 405 / 50) % 2 == 0 { [180, 110, 0, 255] } else { [240, 230, 220, 255] }).collect());
         for k in 0..12 {
-            l.done = Some(l.start + Duration::from_secs_f32(0.3 + k as f32 * 0.37));
+            l.done = Some(l.start + Duration::from_secs_f32(0.3 + k as f32 * 0.55));
             for i in 0..46 {
                 l.draw(&mut to, (405, 900), Some(i as f32 / 60.0 / OPENING.as_secs_f32()));
                 out.write_all(&to).unwrap();
