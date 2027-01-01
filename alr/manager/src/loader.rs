@@ -69,6 +69,8 @@ pub struct Loader {
     dir: Option<PathBuf>,
     usual: Duration,
     start: Instant,
+    /// Since when this app is the one that starts; the time another one took does not count.
+    begun: Instant,
     queued: Option<Instant>,
     /// Another app holds Android.
     blocked: bool,
@@ -99,7 +101,7 @@ impl Loader {
         });
         Loader {
             usual: dir.as_deref().and_then(last).map_or(USUAL, |l| l.0),
-            stage: l.stage, dir, start: Instant::now(), queued: None, blocked: false, art, card: None, name: String::new(),
+            stage: l.stage, dir, start: Instant::now(), begun: Instant::now(), queued: None, blocked: false, art, card: None, name: String::new(),
             first: None, seen: None, done: None, still: None, picture: vec![], app: None, named: 0.0,
         }
     }
@@ -121,8 +123,7 @@ impl Loader {
             self.blocked = blocked;
             self.still = None;
         }
-        // The time another app took is not this one's.
-        if blocked { self.start = Instant::now(); }
+        if blocked { self.begun = Instant::now(); }
         if !self.staged() { return false; }
         let Some(stamp) = crate::window::frame_file_stamp(frame) else { return false };
         let first = *self.first.get_or_insert_with(Instant::now);
@@ -142,13 +143,13 @@ impl Loader {
     pub fn note(&mut self, (w, h): (i32, i32)) {
         self.app = Face::new(w as usize, h as usize, std::mem::take(&mut self.picture).chunks_exact(4).map(|p| [p[2], p[1], p[0], 255]).collect());
         let Some(dir) = &self.dir else { return };
-        let text = format!("{} {}\n", self.start.elapsed().as_millis(), if w > h { "wide" } else { "tall" });
+        let text = format!("{} {}\n", self.begun.elapsed().as_millis(), if w > h { "wide" } else { "tall" });
         if let Err(e) = std::fs::write(dir.join("launch.txt"), text) { eprintln!("alr: remember the launch: {e}"); }
     }
 
     /// How high the ink stands, of 1. It keeps rising when a start takes longer than the last one, but never arrives.
     fn level(&self, now: Instant) -> f32 {
-        let t = now.saturating_duration_since(self.start).as_secs_f32() / self.usual.as_secs_f32();
+        let t = now.saturating_duration_since(self.begun).as_secs_f32() / self.usual.as_secs_f32();
         if t < 1.0 { t * 0.9 } else { 1.0 - 0.1 * (1.0 - t).exp() }
     }
 
@@ -180,10 +181,10 @@ impl Loader {
             at: (mix(pose.at.0, w as f32 / 2.0, grow), mix(pose.at.1, h as f32 / 2.0, grow)),
             w: mix(pose.w, w as f32, grow) * crouch, h: mix(pose.h, h as f32, grow) * crouch,
             round: mix(pose.round, 0.0, grow), thick: mix(pose.thick, 0.0, grow),
-            tilt: mix(pose.tilt, 0.0, round), pitch: mix(pose.pitch, 0.0, round), yaw: mix(pose.yaw, 0.0, round),
+            tilt: mix(pose.tilt, (pose.tilt / 360.0).round() * 360.0, round), pitch: mix(pose.pitch, 0.0, round), yaw: mix(pose.yaw, 0.0, round),
             turn: mix(pose.turn, until, round), ..pose
         };
-        if end.turned() == pose.turned() && (end.turn < 270.0 || until < 360.0) {
+        if end.turned() == pose.turned() {
             end.draw(to, w, &s.blank, Some((usual(seen), pose.pop * (1.0 - p / 0.2).max(0.0))));
         } else {
             end.draw(to, w, self.app.as_ref().unwrap_or(&s.blank), None);
@@ -194,6 +195,14 @@ impl Loader {
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0 }
+}
+
+/// Takes its time to get going, and comes down with speed: it stops in the last moment only.
+fn throw(t: f32) -> f32 {
+    const UP: f32 = 0.45;
+    const DOWN: f32 = 0.14;
+    let (t, all) = (t.clamp(0.0, 1.0), 1.0 - (UP + DOWN) / 2.0);
+    if t < UP { t * t / (2.0 * UP * all) } else if t < 1.0 - DOWN { (t - UP / 2.0) / all } else { 1.0 - (1.0 - t).powi(2) / (2.0 * DOWN * all) }
 }
 
 /// Arrives early, goes a little too far and comes back.
@@ -209,13 +218,23 @@ const LANDS: f32 = 0.55;
 const BEAT: f32 = 1.05;
 const REST: f32 = 0.3;
 
-/// The throws, one after the other: the axis in the phone it turns around, how it leans afterwards, and whole turns on the way.
-const THROWS: [((f32, f32), f32, f32); 4] = [
-    ((0.0, 1.0), -10.0, 0.0),
-    ((0.7071, 0.7071), 12.0, 0.0),
-    ((1.0, 0.0), -14.0, 0.0),
-    ((0.7071, -0.7071), 14.0, 360.0),
+/// A throw: half a turn around an axis of the phone. Only its own right or down will do: around any other it would land
+/// on its side. What makes one throw unlike another is how far it also rolls and nods on the way.
+struct Throw { axis: (f32, f32), lean: f32, spins: f32, nod: f32 }
+
+const THROWS: [Throw; 4] = [
+    Throw { axis: (0.0, 1.0), lean: -10.0, spins: 0.0, nod: 0.0 },
+    Throw { axis: (0.0, 1.0), lean: 12.0, spins: 0.0, nod: 50.0 },
+    Throw { axis: (1.0, 0.0), lean: -14.0, spins: 0.0, nod: 0.0 },
+    Throw { axis: (0.0, 1.0), lean: 14.0, spins: 360.0, nod: -35.0 },
 ];
+
+/// The sum of what the last landings still do: `what` gets the seconds since one, and which it was.
+fn echoes(t: f32, what: impl Fn(f32, usize) -> f32) -> f32 {
+    if t < LANDS { return 0.0; }
+    let n = ((t - LANDS) / BEAT) as usize;
+    (n.saturating_sub(3)..=n).map(|n| what(t - LANDS - n as f32 * BEAT, n)).sum()
+}
 
 /// Seconds since the phone last landed.
 fn landed(t: f32) -> Option<f32> { (t >= LANDS).then(|| (t - LANDS) % BEAT) }
@@ -357,7 +376,8 @@ impl Space {
 }
 
 impl Pose {
-    fn turned(&self) -> bool { (90.0..270.0).contains(&self.turn) }
+    /// Is the far side the one to be seen? That depends on how the phone lies, not only on the throw.
+    fn turned(&self) -> bool { self.space().front[2] < 0.0 }
 
     fn space(&self) -> Space {
         let ((sz, cz), (sx, cx), (sy, cy)) = (self.tilt.to_radians().sin_cos(), self.pitch.to_radians().sin_cos(), self.yaw.to_radians().sin_cos());
@@ -534,18 +554,19 @@ impl Still {
         }
         let n = ((t - LANDS) / BEAT) as usize;
         let since = (t - LANDS) % BEAT;
-        let before = if n == 0 { 14.0 } else { THROWS[(n - 1) % THROWS.len()].1 };
-        let (axis, after, spins) = THROWS[n % THROWS.len()];
-        let p = ease((since - REST) / (BEAT - REST));
+        let before = if n == 0 { 14.0 } else { THROWS[(n - 1) % THROWS.len()].lean };
+        let Throw { axis, lean, spins, nod } = THROWS[n % THROWS.len()];
+        let p = throw((since - REST) / (BEAT - REST));
         let high = (p * std::f32::consts::PI).sin();
         // It gives way a little under its own weight, before a throw as after one.
-        let give = (-9.0 * since).exp() * (26.0 * since).cos() * 0.05 + 0.05 * (1.0 - ((since - REST) / 0.14).abs()).max(0.0);
+        let give = (-7.0 * since).exp() * (24.0 * since).sin() * 0.07 + 0.05 * (1.0 - ((since - REST) / 0.14).abs()).max(0.0);
         let scale = 1.0 - give + 0.1 * high;
         (pose.w, pose.h) = (pose.w * scale, pose.h * scale);
         pose.at.1 -= high * h * 0.055;
         pose.axis = axis;
         pose.turn = 180.0 * p;
-        pose.tilt = before + (after + spins - before) * p;
+        pose.tilt = before + (lean + spins - before) * p;
+        pose.pitch += nod * high;
         pose.pop = if since < REST + 0.16 { spring(since / 0.26) * (1.0 - ((since - REST) / 0.16).clamp(0.0, 1.0)) } else { 0.0 };
         (pose, n)
     }
@@ -553,8 +574,9 @@ impl Still {
     /// How high the ink stands in every column: the wave in front, and the one behind it. A landing sets it rocking.
     fn ink(&self, level: f32, t: f32) -> Vec<(f32, f32)> {
         let (w, h) = (self.w as f32, self.h as f32);
-        let shake = landed(t).map_or(0.0, |s| (-2.4 * s).exp());
-        let sway = landed(t).map_or(0.0, |s| (-2.0 * s).exp() * (6.5 * s).sin()) * if ((t - LANDS) / BEAT) as i32 % 2 == 0 { 1.0 } else { -1.0 };
+        // Both begin at nothing, or the ink would jump.
+        let shake = echoes(t, |s, _| { let x = s / 0.16; x * (1.0 - x).exp() }).min(1.3);
+        let sway = echoes(t, |s, n| (-2.0 * s).exp() * (6.5 * s).sin() * if n % 2 == 0 { 1.0 } else { -1.0 });
         let lean = (4.0 * (t * 1.1).sin() + 9.0 * sway).to_radians().tan() * (h / w).min(1.0);
         let high = h * (0.010 + 0.016 * shake);
         let room = h * 0.08 + lean.abs() * w / 2.0;
@@ -673,10 +695,53 @@ mod tests {
     #[test]
     fn ink_rises_and_never_arrives() {
         let (l, _) = loader(None, vec![]);
-        let at = |s: f32| l.level(l.start + Duration::from_secs_f32(s));
+        let at = |s: f32| l.level(l.begun + Duration::from_secs_f32(s));
         assert_eq!(at(0.0), 0.0);
         let all: Vec<f32> = (0..60).map(|s| at(s as f32)).collect();
         assert!(all.windows(2).all(|p| p[0] <= p[1]) && at(6.0) > 0.89 && at(20.0) < 1.0, "{all:?}");
+    }
+
+    /// Everything moves from one picture to the next, over two rounds of throws; nothing jumps.
+    #[test]
+    fn nothing_jumps() {
+        for (w, h) in [(405usize, 900usize), (1600, 900)] {
+            let s = Still::new(w, h, "Dicer", false, None).unwrap();
+            // Where the corners of the picture that is up are seen, which picture it is, and how far it stands out.
+            let at = |t: f32| {
+                let (pose, n) = s.pose(t);
+                let (space, back) = (pose.space(), pose.turned());
+                let (kx, ky) = pose.axis;
+                let corners = [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| {
+                    let (u, v) = (x * pose.w / 2.0, y * pose.h / 2.0);
+                    let l = 2.0 * (kx * u + ky * v);
+                    let (u, v) = if back { (l * kx - u, l * ky - v) } else { (u, v) };
+                    let (a, b) = space.seen(u, v, 0.0);
+                    (pose.at.0 + a, pose.at.1 + b)
+                });
+                let outline = [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| {
+                    let (a, b) = space.seen(x * pose.w / 2.0, y * pose.h / 2.0, 0.0);
+                    (pose.at.0 + a, pose.at.1 + b)
+                });
+                (corners, n + back as usize, if back { 0.0 } else { pose.pop }, outline)
+            };
+            // Steps so small that even the fastest throw hardly moves in one.
+            let step = 1.0 / 4800.0;
+            for i in 0..(2.0 * 4.0 * BEAT / step) as usize {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                let ((was, side, out, old), (is, now, far, new)) = (at(a), at(b));
+                assert!(now == side || now == side + 1, "a side was left out at {b}");
+                let most = was.iter().zip(is).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).fold(0.0, f32::max);
+                // The phone itself, whichever of its corners is which.
+                let apart = old.iter().map(|a| new.iter().map(|b| (a.0 - b.0).hypot(a.1 - b.1)).fold(f32::MAX, f32::min)).fold(0.0, f32::max);
+                assert!(apart < h as f32 * 0.006, "the phone lies differently by {apart} at {b}");
+                // Between two sides the corners change places.
+                assert!(now != side || most < h as f32 * 0.006, "the phone jumps by {most} at {b}");
+                assert!(now != side || (out - far).abs() < 0.01, "the icon jumps from {out} to {far} at {b}");
+                if i % 4 != 0 && (a - LANDS).rem_euclid(BEAT) < BEAT - step { continue; }
+                let ink = s.ink(0.5, a).iter().zip(s.ink(0.5, b)).map(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs())).fold(0.0, f32::max);
+                assert!(ink < h as f32 * 0.001, "the ink jumps by {ink} at {b}");
+            }
+        }
     }
 
     #[test]
@@ -723,6 +788,32 @@ let moments = [(0.25, None), (0.95, None), (1.25, None), (1.8, None), (2.2, None
             let mut e = png::Encoder::new(file, (w * moments.len()) as u32, h as u32);
             e.set_color(png::ColorType::Rgba);
             e.write_header().unwrap().write_image_data(&out).unwrap();
+        }
+    }
+
+    /// ALR_LOADER_REEL=out.raw ALR_LOADER_APK=a.apk: every picture of the first 11 seconds at 60 a second, 405x900 BGRA.
+    #[test]
+    #[ignore]
+    fn reel() {
+        use std::io::Write;
+        let (mut l, _) = loader(None, vec![std::env::var("ALR_LOADER_APK").unwrap().into()]);
+        let (card, label) = l.art.recv().unwrap();
+        (l.card, l.name) = (card, label.unwrap_or_default());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(std::env::var("ALR_LOADER_REEL").unwrap()).unwrap());
+        let mut to = vec![0u8; 405 * 900 * 4];
+        for i in 0..660 {
+            l.done = Some(l.start + Duration::from_secs_f64(i as f64 / 60.0));
+            l.draw(&mut to, (405, 900), None);
+            out.write_all(&to).unwrap();
+        }
+        // Then the end, begun at twelve moments of two throws: 46 pictures each.
+        l.app = Face::new(405, 900, (0..405 * 900).map(|i| if (i % 405 / 50 + i / 405 / 50) % 2 == 0 { [180, 110, 0, 255] } else { [240, 230, 220, 255] }).collect());
+        for k in 0..12 {
+            l.done = Some(l.start + Duration::from_secs_f32(0.3 + k as f32 * 0.37));
+            for i in 0..46 {
+                l.draw(&mut to, (405, 900), Some(i as f32 / 60.0 / OPENING.as_secs_f32()));
+                out.write_all(&to).unwrap();
+            }
         }
     }
 }
