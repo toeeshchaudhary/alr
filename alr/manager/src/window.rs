@@ -1232,6 +1232,7 @@ fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State,
     let mut up = Some(up);
     while !state.close_requested {
         if guest_done.is_some_and(|d| !matches!(d.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) { return Ok(false); }
+        let until = Instant::now() + Duration::from_millis(16);
         let held = state.settle(toplevel, surface);
         // The app starts the other way up.
         if let Some(size) = Some(path).filter(|_| loader.staged()).and_then(published_size).filter(|s| *s != frame.get()) {
@@ -1255,7 +1256,6 @@ fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State,
         }
         queue.flush().map_err(|e| format!("Wayland flush failed: {e}"))?;
         if state.configured { if let Some(up) = up.take() { let _ = up.send(()); } }
-        let until = Instant::now() + Duration::from_millis(16);
         // Sleep through what the compositor says meanwhile, or its answers would set the pace.
         loop {
             let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;

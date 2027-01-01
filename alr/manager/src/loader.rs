@@ -1,9 +1,9 @@
-//! What a window shows until its app does: the phone of ALR's logo, a card that flips between the A and the app's icon,
-//! over the app's name, and ink that rises as far as the last start of this app says it should be. Once there is
-//! something to see, the card flips a last time: the app is on its other side, and it grows into the window.
+//! What a window shows until its app does. A phone, the card of ALR's logo, is thrown about and lands on its other side
+//! each time; the app's icon or the A bursts out of its screen. Behind it runs a wall of the app's name, and ink rises
+//! as far as the last start of this app says it should be. Every landing shakes the ink and the letters of the name.
+//! Once there is something to see, the phone is thrown a last time: the app is on it, and it lands as the window.
 
 use crate::icon;
-use crate::picture::Picture;
 use crate::scene::{self, Card, HOT, INK};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::*;
 
 /// How long the card takes to become the window.
-pub const OPENING: Duration = Duration::from_millis(640);
+pub const OPENING: Duration = Duration::from_millis(760);
 /// How long an app may show one plain colour, as games do while they start, before it is taken at its word.
 const PLAIN: Duration = Duration::from_secs(5);
 /// A start nothing is known about.
@@ -83,17 +83,9 @@ pub struct Loader {
     /// The app's first picture, for the last flip.
     picture: Vec<u8>,
     app: Option<Face>,
+    /// When the name was there, seconds after the start.
+    named: f32,
 }
-
-/// What stays the same between two pictures of one size: the name, and the sides of the card.
-struct Still { w: usize, h: usize, cover: Vec<u8>, letter: Face, icon: Face, card: Place }
-
-/// Where the card is, and how it lies.
-#[derive(Clone, Copy)]
-struct Place { at: (f32, f32), w: f32, h: f32, round: f32, thick: f32, tilt: f32, flip: f32 }
-
-/// A picture on the card, in halving sizes: width, height, and the pixels as wl_shm has them.
-struct Face(Vec<(usize, usize, Vec<[u8; 4]>)>);
 
 impl Loader {
     pub fn new(l: Loading) -> Loader {
@@ -108,7 +100,7 @@ impl Loader {
         Loader {
             usual: dir.as_deref().and_then(last).map_or(USUAL, |l| l.0),
             stage: l.stage, dir, start: Instant::now(), queued: None, blocked: false, art, card: None, name: String::new(),
-            first: None, seen: None, done: None, still: None, picture: vec![], app: None,
+            first: None, seen: None, done: None, still: None, picture: vec![], app: None, named: 0.0,
         }
     }
 
@@ -119,6 +111,7 @@ impl Loader {
         if let Ok((card, label)) = self.art.try_recv() {
             self.card = card;
             self.name = label.unwrap_or_default();
+            self.named = self.start.elapsed().as_secs_f32();
             self.still = None;
         }
         let waits = self.stage.at.load(SeqCst) == 1;
@@ -159,31 +152,42 @@ impl Loader {
         if t < 1.0 { t * 0.9 } else { 1.0 - 0.1 * (1.0 - t).exp() }
     }
 
-    /// `opening` goes from 0 to 1 while the card becomes the window.
+    /// `opening` goes from 0 to 1 while the phone becomes the window.
     pub fn draw(&mut self, to: &mut [u8], (w, h): (i32, i32), opening: Option<f32>) {
         let (w, h) = (w.max(1) as usize, h.max(1) as usize);
         if self.still.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) { self.still = Still::new(w, h, &self.name, self.blocked, self.card.as_ref()); }
         let Some(s) = &self.still else { return };
         let now = self.done.unwrap_or_else(Instant::now);
-        let (flip, lift) = flip(now.saturating_duration_since(self.start).as_secs_f32());
-        // The A is on the even sides of the card, the icon on the odd ones.
-        let side = ((flip + 90.0) / 180.0).floor() as i64;
-        let usual = |n: i64| if n % 2 == 0 { &s.letter } else { &s.icon };
-        let mut card = Place { flip, w: s.card.w * lift, h: s.card.h * lift, ..s.card };
-        let mut face = usual(side);
-        if let Some(p) = opening {
-            let p = ease(p);
-            let mix = |a: f32, b: f32| a + (b - a) * p;
-            // On to the next side, a quarter turn away at least: what is on it cannot be seen yet.
-            let flip = mix(flip, (side + 1) as f32 * 180.0);
-            if ((flip + 90.0) / 180.0).floor() as i64 > side { face = self.app.as_ref().unwrap_or(usual(side + 1)); }
-            card = Place {
-                at: (mix(card.at.0, w as f32 / 2.0), mix(card.at.1, h as f32 / 2.0)), w: mix(card.w, w as f32), h: mix(card.h, h as f32),
-                round: mix(card.round, 0.0), thick: mix(card.thick, 0.0), tilt: mix(card.tilt, 0.0), flip,
-            };
+        let held = now.saturating_duration_since(self.start).as_secs_f32();
+        let p = opening.unwrap_or(0.0).clamp(0.0, 1.0);
+        // The phone goes on from where it was; the rest does not stop for it.
+        let t = held + p * OPENING.as_secs_f32();
+        let ink = s.ink(self.level(now), t);
+        s.ground(to, &ink, t);
+        s.letters(to, &ink, t, t - self.named, p);
+        let (pose, n) = s.pose(held);
+        let usual = |n: usize| if n % 2 == 0 { &s.icon } else { &s.letter };
+        if opening.is_none() {
+            let (front, pop) = if pose.turned() { (n + 1, 0.0) } else { (n, pose.pop) };
+            return pose.draw(to, w, &s.blank, Some((usual(front), pop)));
         }
-        s.ground(to, self.level(now));
-        card.draw(to, w, face);
+        // The side that cannot be seen yet gets the app, and the throw ends with that side up.
+        let (seen, until) = if pose.turned() { (n + 1, 360.0) } else { (n, 180.0) };
+        let (round, grow) = (ease(p), ease(p).powf(1.4));
+        let mix = |a: f32, b: f32, by: f32| a + (b - a) * by;
+        let crouch = 1.0 - 0.12 * ((p / 0.34).min(1.0) * std::f32::consts::PI).sin();
+        let end = Pose {
+            at: (mix(pose.at.0, w as f32 / 2.0, grow), mix(pose.at.1, h as f32 / 2.0, grow)),
+            w: mix(pose.w, w as f32, grow) * crouch, h: mix(pose.h, h as f32, grow) * crouch,
+            round: mix(pose.round, 0.0, grow), thick: mix(pose.thick, 0.0, grow),
+            tilt: mix(pose.tilt, 0.0, round), pitch: mix(pose.pitch, 0.0, round), yaw: mix(pose.yaw, 0.0, round),
+            turn: mix(pose.turn, until, round), ..pose
+        };
+        if end.turned() == pose.turned() && (end.turn < 270.0 || until < 360.0) {
+            end.draw(to, w, &s.blank, Some((usual(seen), pose.pop * (1.0 - p / 0.2).max(0.0))));
+        } else {
+            end.draw(to, w, self.app.as_ref().unwrap_or(&s.blank), None);
+        }
     }
 }
 
@@ -192,11 +196,80 @@ fn ease(t: f32) -> f32 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0 }
 }
 
-/// How far around the card is after `t` seconds, in degrees, and how much nearer: it rests on a side, then flips.
-fn flip(t: f32) -> (f32, f32) {
-    let turns = t / 1.25;
-    let p = ease((turns.fract() - 0.3) / 0.7);
-    (180.0 * (turns.floor() + p), 1.0 + 0.07 * (p * std::f32::consts::PI).sin())
+/// Arrives early, goes a little too far and comes back.
+fn spring(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + 2.9 * t * t * t + 1.9 * t * t
+}
+
+fn blend(a: u8, b: u8, by: f32) -> u8 { (a as f32 + (b as f32 - a as f32) * by).round() as u8 }
+
+/// When the phone first lands, and from one landing to the next; the first part of that it rests.
+const LANDS: f32 = 0.55;
+const BEAT: f32 = 1.05;
+const REST: f32 = 0.3;
+
+/// The throws, one after the other: the axis in the phone it turns around, how it leans afterwards, and whole turns on the way.
+const THROWS: [((f32, f32), f32, f32); 4] = [
+    ((0.0, 1.0), -10.0, 0.0),
+    ((0.7071, 0.7071), 12.0, 0.0),
+    ((1.0, 0.0), -14.0, 0.0),
+    ((0.7071, -0.7071), 14.0, 360.0),
+];
+
+/// Seconds since the phone last landed.
+fn landed(t: f32) -> Option<f32> { (t >= LANDS).then(|| (t - LANDS) % BEAT) }
+
+/// The wall, where there is no ink, where the first wave is, and under ink. As wl_shm has it: blue, green, red.
+const GROUND: [[u8; 3]; 3] = [[HOT[2], HOT[1], HOT[0]], [0x10, 0x26, 0xa0], [INK[2], INK[1], INK[0]]];
+const WALL: [[u8; 3]; 3] = [[0x0c, 0x34, 0xe0], [0x0e, 0x20, 0x8c], [0x18, 0x1e, 0x2e]];
+
+/// What stays the same between two pictures of one size.
+struct Still {
+    w: usize,
+    h: usize,
+    letters: Vec<Letter>,
+    /// The name once, and its size: width, height, cover.
+    wall: (usize, usize, Vec<u8>),
+    size: f32,
+    blank: Face,
+    letter: Face,
+    icon: Face,
+    rest: Pose,
+}
+
+struct Letter { x: f32, y: f32, w: usize, h: usize, cover: Vec<u8> }
+
+/// A picture in halving sizes: width, height, and the pixels as wl_shm has them. Then the colour of its sides, when it
+/// stands out as a block; without one they are darker than the picture.
+struct Face(Vec<(usize, usize, Vec<[u8; 4]>)>, Option<[u8; 3]>);
+
+/// Where the phone is and how it lies, angles in degrees.
+#[derive(Clone, Copy)]
+struct Pose {
+    at: (f32, f32), w: f32, h: f32, round: f32, thick: f32, tilt: f32, pitch: f32, yaw: f32,
+    /// How far into a throw around `axis`: at 180 the other side is up, the right way round.
+    axis: (f32, f32), turn: f32,
+    /// How far what is on the screen stands out of it.
+    pop: f32,
+}
+
+/// `work` for every row of `rows`, shared between a few threads when there is much of it. Not all of them: Android is
+/// starting at the same time.
+fn share(to: &mut [u8], width: usize, rows: std::ops::Range<usize>, heavy: bool, work: impl Fn(usize, &mut [u8]) + Sync) {
+    if rows.is_empty() { return; }
+    let part = &mut to[rows.start * width * 4..rows.end * width * 4];
+    let hands = if heavy { std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(4)) } else { 1 };
+    let each = rows.len().div_ceil(hands * 4).max(1);
+    let all = std::sync::Mutex::new(part.chunks_mut(each * width * 4).enumerate());
+    let run = || loop {
+        let Some((n, some)) = all.lock().unwrap().next() else { return };
+        for (i, row) in some.chunks_exact_mut(width * 4).enumerate() { work(rows.start + n * each + i, row); }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..hands { s.spawn(run); }
+        run();
+    });
 }
 
 impl Face {
@@ -211,14 +284,14 @@ impl Face {
             }).collect();
             all.push((hw, hh, half));
         }
-        Some(Face(all))
+        Some(Face(all, None))
     }
 
     fn of(p: &Pixmap) -> Option<Face> {
-        Face::new(p.width() as usize, p.height() as usize, p.pixels().iter().map(|p| [p.blue(), p.green(), p.red(), 255]).collect())
+        Face::new(p.width() as usize, p.height() as usize, p.pixels().iter().map(|p| [p.blue(), p.green(), p.red(), p.alpha()]).collect())
     }
 
-    /// The size that suits a card this wide.
+    /// The size that suits one shown this wide.
     fn size(&self, w: f32) -> &(usize, usize, Vec<[u8; 4]>) { self.0.iter().rev().find(|f| f.0 as f32 >= w).unwrap_or(&self.0[0]) }
 }
 
@@ -255,158 +328,308 @@ fn around(mut dots: Vec<(f32, f32)>) -> Option<tiny_skia::Path> {
     path.finish()
 }
 
-/// The edge of the card, seen while it flips.
-const EDGE: [f32; 4] = [0xb4 as f32, 0xbc as f32, 0xc8 as f32, 255.0];
+type V = [f32; 3];
+fn dot(a: V, b: V) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn plus(a: V, b: V, by: f32) -> V { [a[0] + b[0] * by, a[1] + b[1] * by, a[2] + b[2] * by] }
 
-impl Place {
-    fn draw(&self, to: &mut [u8], width: usize, face: &Face) {
+/// The edge of the phone.
+const EDGE: [f32; 3] = [0xb4 as f32, 0xbc as f32, 0xc8 as f32];
+
+/// The phone in space, seen from `eye` in front of its middle: where its right, its down and its front point.
+struct Space { right: V, down: V, front: V, eye: f32 }
+
+impl Space {
+    /// Where the ray through a point of the window meets the plane `d` in front of the phone's middle, in the phone's own right and down.
+    fn hit(&self, a: f32, b: f32, d: f32) -> Option<(f32, f32)> {
+        let under = self.front[0] * a + self.front[1] * b - self.front[2] * self.eye;
+        if under.abs() < self.eye * 1e-3 { return None; }
+        let by = (d - self.front[2] * self.eye) / under;
+        if by <= 0.0 { return None; }
+        let p = [a * by, b * by, self.eye * (1.0 - by)];
+        Some((dot(p, self.right), dot(p, self.down)))
+    }
+
+    fn seen(&self, u: f32, v: f32, d: f32) -> (f32, f32) {
+        let p = plus(plus(self.right.map(|c| c * u), self.down, v), self.front, d);
+        let by = self.eye / (self.eye - p[2]).max(self.eye * 0.05);
+        (p[0] * by, p[1] * by)
+    }
+}
+
+impl Pose {
+    fn turned(&self) -> bool { (90.0..270.0).contains(&self.turn) }
+
+    fn space(&self) -> Space {
+        let ((sz, cz), (sx, cx), (sy, cy)) = (self.tilt.to_radians().sin_cos(), self.pitch.to_radians().sin_cos(), self.yaw.to_radians().sin_cos());
+        let (s, c) = self.turn.to_radians().sin_cos();
+        let (kx, ky) = self.axis;
+        let place = |v: V| {
+            // Around the axis of the throw, which lies in the phone.
+            let (along, cross) = (kx * v[0] + ky * v[1], [ky * v[2], -kx * v[2], kx * v[1] - ky * v[0]]);
+            let v = plus(plus(v.map(|x| x * c), cross, s), [kx, ky, 0.0], along * (1.0 - c));
+            let v = [v[0] * cy + v[2] * sy, v[1], v[2] * cy - v[0] * sy];
+            let v = [v[0], v[1] * cx - v[2] * sx, v[1] * sx + v[2] * cx];
+            [v[0] * cz - v[1] * sz, v[0] * sz + v[1] * cz, v[2]]
+        };
+        Space { right: place([1.0, 0.0, 0.0]), down: place([0.0, 1.0, 0.0]), front: place([0.0, 0.0, 1.0]), eye: 2.1 * self.w.max(self.h) }
+    }
+
+    /// `screen` covers the side that is up; `thing` stands on it, as far out as the number says.
+    fn draw(&self, to: &mut [u8], width: usize, screen: &Face, thing: Option<(&Face, f32)>) {
         let height = to.len() / 4 / width;
-        let (sin, cos) = self.flip.to_radians().sin_cos();
-        let (tsin, tcos) = self.tilt.to_radians().sin_cos();
-        let eye = 2.4 * self.w.max(self.h);
+        let space = self.space();
         let (hw, hh, half) = (self.w / 2.0, self.h / 2.0, self.thick / 2.0);
-        let picture = face.size(self.w * 0.9);
-        // The whole card, edge included, as one shape: what its two sides span together.
+        // On the far side right and left, or up and down, are swapped: so that it is right after the throw.
+        let (kx, ky) = self.axis;
+        let back = self.turned();
+        let way = if back { -1.0 } else { 1.0 };
+        let side = move |u: f32, v: f32| if back { let l = 2.0 * (kx * u + ky * v); (l * kx - u, l * ky - v) } else { (u, v) };
+
+        // The whole phone, edge included, as one shape: what its two sides span together.
         let mut dots = vec![];
         for (d, x, y) in [half, -half].into_iter().flat_map(|d| [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| (d, x, y))) {
             for i in 0..=8 {
                 let (rs, rc) = (i as f32 / 8.0 * std::f32::consts::FRAC_PI_2).sin_cos();
-                let (u, v) = (x * (hw - self.round * (1.0 - rc)), y * (hh - self.round * (1.0 - rs)));
-                let grow = eye / (eye + u * sin - d * cos);
-                let (a, b) = ((u * cos + d * sin) * grow, v * grow);
-                dots.push((self.at.0 + a * tcos - b * tsin, self.at.1 + a * tsin + b * tcos));
+                let (a, b) = space.seen(x * (hw - self.round * (1.0 - rc)), y * (hh - self.round * (1.0 - rs)), d);
+                dots.push((self.at.0 + a, self.at.1 + b));
             }
         }
-        let Some(shape) = around(dots) else { return };
-        let b = shape.bounds();
         let span = |from: f32, till: f32, most: usize| from.floor().clamp(0.0, most as f32) as usize..till.ceil().clamp(0.0, most as f32) as usize;
-        let (columns, rows) = (span(b.left(), b.right(), width), span(b.top(), b.bottom(), height));
-        let Some(mut mask) = Mask::new(columns.len() as u32, rows.len() as u32) else { return };
-        mask.fill_path(&shape, FillRule::Winding, true, Transform::from_translate(-(columns.start as f32), -(rows.start as f32)));
-        // Where the plane `d` in front of the card's middle is hit, and how much of the pixel it covers there.
-        let hit = |a: f32, b: f32, d: f32| -> Option<(f32, f32, f32)> {
-            let (over, under) = (a * (eye - d * cos) - eye * d * sin, eye * cos - a * sin);
-            if under.abs() < eye * 1e-3 { return None; }
-            let u = over / under;
-            let near = (eye + u * sin - d * cos) / eye;
-            let v = b * near;
-            let (x, y) = (u.abs() - hw + self.round, v.abs() - hh + self.round);
-            let (out, nx, ny) = if x > 0.0 && y > 0.0 { let l = x.hypot(y); (l, x / l, y / l) } else if x > y { (x, 1.0, 0.0) } else { (y, 0.0, 1.0) };
-            let grow = ((eye - d * cos) * under + over * sin) / (under * under);
-            let pixel = (nx * grow).hypot(ny * near).max(1e-4);
-            Some((u, v, (0.5 - (out - self.round) / pixel).clamp(0.0, 1.0)))
-        };
-        // The side towards the eye, if one is.
-        let front = if eye * cos > half { 1.0 } else if -eye * cos > half { -1.0 } else { 0.0 };
-        let line = |y: usize, row: &mut [u8]| {
-            let covers = &mask.data()[(y - rows.start) * columns.len()..][..columns.len()];
-            for (x, all) in columns.clone().zip(covers).filter(|c| *c.1 > 0) {
-                let (dx, dy) = (x as f32 + 0.5 - self.at.0, y as f32 + 0.5 - self.at.1);
-                let (a, b) = (dx * tcos + dy * tsin, dy * tcos - dx * tsin);
-                let (mut sum, mut cover) = ([0.0; 4], 0.0);
-                if front != 0.0 {
-                    if let Some((u, v, c)) = hit(a, b, half * front).filter(|h| h.2 > 0.0) {
-                        (sum, cover) = (sample(picture, 0.5 + u * front / self.w, 0.5 + v / self.h), c);
+        let small = self.w.min(self.h);
+        let (wide, deep) = (small * 0.66, small * 0.17);
+        if let Some(shape) = around(dots) {
+            let b = shape.bounds();
+            let (columns, rows) = (span(b.left(), b.right(), width), span(b.top(), b.bottom(), height));
+            let Some(mut mask) = Mask::new(columns.len() as u32, rows.len() as u32) else { return };
+            mask.fill_path(&shape, FillRule::Winding, true, Transform::from_translate(-(columns.start as f32), -(rows.start as f32)));
+            let facing = space.front[2] * way * space.eye > half;
+            let picture = screen.size(self.w * 0.9);
+            let shade = thing.filter(|t| t.1 > 0.02).map(|(f, pop)| (f.size(wide * 0.5), pop * small * 0.16));
+            share(to, width, rows.clone(), rows.len() * columns.len() > 150_000, |y, row| {
+                let covers = &mask.data()[(y - rows.start) * columns.len()..][..columns.len()];
+                for (x, all) in columns.clone().zip(covers).filter(|c| *c.1 > 0) {
+                    let (a, b) = (x as f32 + 0.5 - self.at.0, y as f32 + 0.5 - self.at.1);
+                    let (mut sum, mut cover) = ([0.0; 4], 0.0);
+                    if let Some((u, v)) = facing.then(|| space.hit(a, b, half * way)).flatten() {
+                        let off = |u: f32, v: f32| {
+                            let (x, y) = (u.abs() - hw + self.round, v.abs() - hh + self.round);
+                            (if x > 0.0 && y > 0.0 { x.hypot(y) } else { x.max(y) }) - self.round
+                        };
+                        let out = off(u, v);
+                        cover = if out < -4.0 - small * 0.02 { 1.0 } else {
+                            // How much of the phone a step to the next pixel is.
+                            let step = |h: Option<(f32, f32)>| h.map_or(1e3, |(u, v)| off(u, v) - out);
+                            let pixel = step(space.hit(a + 1.0, b, half * way)).abs().max(step(space.hit(a, b + 1.0, half * way)).abs()).max(1e-4);
+                            (0.5 - out / pixel).clamp(0.0, 1.0)
+                        };
+                        if cover > 0.0 {
+                            let (u, v) = side(u, v);
+                            sum = if let [only] = picture.2[..] { only.map(f32::from) } else { sample(picture, 0.5 + u / self.w, 0.5 + v / self.h) };
+                            if let Some((f, far)) = shade {
+                                let (u, v) = ((u - far) / wide, (v - far) / wide);
+                                if u.abs() < 0.5 && v.abs() < 0.5 {
+                                    let dark = 1.0 - 0.2 * sample(f, 0.5 + u, 0.5 + v)[3] / 255.0;
+                                    for c in &mut sum[..3] { *c *= dark; }
+                                }
+                            }
+                        }
+                    }
+                    let all = (*all as f32 / 255.0).max(cover);
+                    for ((p, s), e) in row[x * 4..x * 4 + 3].iter_mut().zip(sum).zip(EDGE) {
+                        *p = (*p as f32 * (1.0 - all) + s * cover + e * (all - cover) + 0.5) as u8;
                     }
                 }
-                let all = (*all as f32 / 255.0).max(cover);
-                for ((p, s), e) in row[x * 4..x * 4 + 4].iter_mut().zip(sum).zip(EDGE) {
-                    *p = (*p as f32 * (1.0 - all) + s * cover + e * (all - cover) + 0.5) as u8;
+            });
+        }
+
+        // What stands on the screen: its picture many times over, darker ones behind, is a block of its shape.
+        let Some((face, pop)) = thing else { return };
+        if space.front[2] * way <= 0.0 { return; }
+        let (near, far) = (way * (half + (small * 0.05 + deep) * pop.max(0.0)), way * (half + small * 0.05 * pop.max(0.0)));
+        let size = wide / 2.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (u, v, d) in [near, far].into_iter().flat_map(|d| [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| (x * size, y * size, d))) {
+            let (u, v) = side(u, v);
+            let (a, b) = space.seen(u, v, d);
+            (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(a), y1.max(b));
+        }
+        let (columns, rows) = (span(self.at.0 + x0, self.at.0 + x1, width), span(self.at.1 + y0, self.at.1 + y1, height));
+        let picture = face.size(wide * 0.9);
+        let layers = ((deep * pop.max(0.0)).ceil() as usize).clamp(1, 20);
+        share(to, width, rows.clone(), rows.len() * columns.len() > 60_000, |y, row| for x in columns.clone() {
+            let (a, b) = (x as f32 + 0.5 - self.at.0, y as f32 + 0.5 - self.at.1);
+            let (Some(n), Some(f)) = (space.hit(a, b, near), space.hit(a, b, far)) else { continue };
+            let (n, f) = (side(n.0, n.1), side(f.0, f.1));
+            let (mut sum, mut left) = ([0.0f32; 3], 1.0f32);
+            for l in 0..layers {
+                let by = if layers > 1 { l as f32 / (layers - 1) as f32 } else { 0.0 };
+                let (u, v) = ((n.0 + (f.0 - n.0) * by) / wide, (n.1 + (f.1 - n.1) * by) / wide);
+                if u.abs() >= 0.5 || v.abs() >= 0.5 { continue; }
+                let c = sample(picture, 0.5 + u, 0.5 + v);
+                match face.1 {
+                    _ if l == 0 => for (s, c) in sum.iter_mut().zip(c) { *s += c * left; },
+                    Some(own) => for (s, o) in sum.iter_mut().zip(own) { *s += o as f32 * c[3] / 255.0 * left; },
+                    None => for (s, c) in sum.iter_mut().zip(c) { *s += c * 0.5 * left; },
                 }
+                left *= 1.0 - c[3] / 255.0;
+                if left < 0.01 { break; }
             }
-        };
-        let part = &mut to[rows.start * width * 4..rows.end * width * 4];
-        // Large cards are shared out, or the last flip would stutter in a wide window.
-        let hands = if rows.len() * columns.len() > 200_000 { std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) } else { 1 };
-        let each = rows.len().div_ceil(hands * 4).max(1);
-        let work = std::sync::Mutex::new(part.chunks_mut(each * width * 4).enumerate());
-        let run = || loop {
-            let Some((n, some)) = work.lock().unwrap().next() else { return };
-            for (i, row) in some.chunks_exact_mut(width * 4).enumerate() { line(rows.start + n * each + i, row); }
-        };
-        std::thread::scope(|s| {
-            for _ in 1..hands { s.spawn(run); }
-            run();
+            if left < 1.0 { for (p, s) in row[x * 4..x * 4 + 3].iter_mut().zip(sum) { *p = (*p as f32 * left + s + 0.5).min(255.0) as u8; } }
         });
     }
-}
-
-fn blend(a: u8, b: u8, by: f32) -> u8 { (a as f32 + (b as f32 - a as f32) * by).round() as u8 }
-
-/// For each amount of cover the colour, in the order of wl_shm, with `ink` of the ground gone dark.
-fn colours(ink: f32) -> [[u8; 4]; 256] {
-    std::array::from_fn(|c| {
-        let c = c as f32 / 255.0;
-        let by = c + ink - 2.0 * c * ink;
-        [blend(HOT[2], INK[2], by), blend(HOT[1], INK[1], by), blend(HOT[0], INK[0], by), 255]
-    })
 }
 
 impl Still {
     fn new(w: usize, h: usize, name: &str, blocked: bool, icon: Option<&Card>) -> Option<Still> {
         let (fw, fh) = (w as f32, h as f32);
         let edge = (fw.min(fh) * 0.07).round();
-        let mut cover = vec![0; w * h];
         let text = if blocked { "Close the other app first" } else { name };
-        let (lines, size) = scene::lines(text, fw - 2.0 * edge, fh * 0.22, fh * 0.16);
+        let (lines, size) = scene::lines(text, fw - 2.0 * edge, fh * 0.24, fh * if h > w { 0.17 } else { 0.21 });
+        let mut letters = vec![];
         for (i, line) in lines.iter().rev().enumerate() {
             let foot = fh - edge - i as f32 * size * scene::PITCH;
-            let Some(words) = scene::words(line, fw - 2.0 * edge, size) else { break };
-            lay(&mut cover, (w, h), &words, (edge as usize, (foot - words.h as f32 * 0.75).max(0.0) as usize));
+            letters.extend(scene::letters(line, size).into_iter().map(|(x, y, w, h, cover)| Letter { x: edge + x, y: foot + y, w, h, cover }));
         }
-        // The card has the shape of the window it will be.
-        let tall = if h > w { 0.5 } else { 0.44 };
-        let (ch, cw) = (fh * tall, fw * tall);
-        let (pw, ph) = (cw.ceil().max(1.0) as u32, ch.ceil().max(1.0) as u32);
-        let blank = || { let mut p = Pixmap::new(pw, ph)?; p.fill(Color::WHITE); Some(p) };
-        let (mx, my, small) = (pw as f32 / 2.0, ph as f32 / 2.0, cw.min(ch));
-        let mut letter = blank()?;
-        scene::logo(&mut letter, mx, my, small * 0.8, Color::from_rgba8(HOT[0], HOT[1], HOT[2], 255), None);
-        let mut front = blank()?;
+        let loud = name.to_uppercase();
+        let loud = if scene::lines(&loud, 1e4, 100.0, 50.0).0.is_empty() { "ALR" } else { &loud };
+        let wall_size = (fw.min(fh) * 0.2).max(8.0);
+        let long = scene::width(loud, wall_size) + wall_size * 0.3;
+        let all = scene::words(loud, long, wall_size)?;
+        // Capitals only need the part above the line.
+        let (top, tall) = ((all.h as f32 * 0.75 - wall_size * 0.7) as usize, (wall_size * 0.71) as usize);
+        let wall = (all.w, tall, all.dots[top * all.w..(top + tall) * all.w].iter().map(|d| d[0]).collect());
+
+        // The phone has the shape of the window it will be.
+        let upright = h > w;
+        let ch = fh * if upright { 0.5 } else { 0.46 };
+        let cw = fw * ch / fh;
+        let small = cw.min(ch);
+        let blank = Face::new(1, 1, vec![[255; 4]])?;
+        let side = ((small * 0.66 * 1.3).ceil() as u32).max(2);
+        let middle = side as f32 / 2.0;
+        let mut letter = Pixmap::new(side, side)?;
+        scene::logo(&mut letter, middle, middle, side as f32 * 0.98, Color::from_rgba8(HOT[0], HOT[1], HOT[2], 255), None);
+        let mut front = Pixmap::new(side, side)?;
         match icon {
-            Some(c) => c.draw(&mut front, mx, my, small * 0.68, None),
-            None => scene::logo(&mut front, mx, my, small * 0.8, Color::from_rgba8(HOT[0], HOT[1], HOT[2], 255), None),
+            Some(c) => c.draw(&mut front, middle, middle, side as f32 - 2.0, None),
+            None => front = letter.clone(),
         }
-        let card = Place { at: (fw / 2.0, fh * if h > w { 0.385 } else { 0.4 }), w: cw, h: ch, round: small * 0.12, thick: small * 0.05, tilt: 14.0, flip: 0.0 };
-        Some(Still { w, h, cover, letter: Face::of(&letter)?, icon: Face::of(&front)?, card })
+        let rest = Pose { at: (fw / 2.0, fh * if upright { 0.38 } else { 0.4 }), w: cw, h: ch, round: small * 0.12, thick: small * 0.07,
+            tilt: 14.0, pitch: 0.0, yaw: 0.0, axis: (0.0, 1.0), turn: 0.0, pop: 0.0 };
+        let block = |p: &Pixmap, side| Some(Face(Face::of(p)?.0, side));
+        let hot = Some(GROUND[0]);
+        Some(Still { w, h, letters, wall, size, blank, letter: block(&letter, hot)?, icon: block(&front, hot.filter(|_| icon.is_none()))?, rest })
     }
 
-    /// Everything but the card. The edge of the ink leans as the card does.
-    fn ground(&self, to: &mut [u8], level: f32) {
-        let lean = 14f32.to_radians().tan();
+    /// The phone `t` seconds after the start, and how often it has been thrown.
+    fn pose(&self, t: f32) -> (Pose, usize) {
+        let h = self.h as f32;
+        // It never lies quite still, so that it can be seen to be solid.
+        let mut pose = Pose { yaw: -20.0 + 9.0 * (t * 1.9).sin(), pitch: 13.0 + 6.0 * (t * 1.4).cos(), ..self.rest };
+        if t < LANDS {
+            let p = spring(t / LANDS);
+            pose.at.1 += (1.0 - p) * h * 0.95;
+            pose.tilt = 14.0 + (1.0 - p) * 150.0;
+            return (pose, 0);
+        }
+        let n = ((t - LANDS) / BEAT) as usize;
+        let since = (t - LANDS) % BEAT;
+        let before = if n == 0 { 14.0 } else { THROWS[(n - 1) % THROWS.len()].1 };
+        let (axis, after, spins) = THROWS[n % THROWS.len()];
+        let p = ease((since - REST) / (BEAT - REST));
+        let high = (p * std::f32::consts::PI).sin();
+        // It gives way a little under its own weight, before a throw as after one.
+        let give = (-9.0 * since).exp() * (26.0 * since).cos() * 0.05 + 0.05 * (1.0 - ((since - REST) / 0.14).abs()).max(0.0);
+        let scale = 1.0 - give + 0.1 * high;
+        (pose.w, pose.h) = (pose.w * scale, pose.h * scale);
+        pose.at.1 -= high * h * 0.055;
+        pose.axis = axis;
+        pose.turn = 180.0 * p;
+        pose.tilt = before + (after + spins - before) * p;
+        pose.pop = if since < REST + 0.16 { spring(since / 0.26) * (1.0 - ((since - REST) / 0.16).clamp(0.0, 1.0)) } else { 0.0 };
+        (pose, n)
+    }
+
+    /// How high the ink stands in every column: the wave in front, and the one behind it. A landing sets it rocking.
+    fn ink(&self, level: f32, t: f32) -> Vec<(f32, f32)> {
         let (w, h) = (self.w as f32, self.h as f32);
-        let (dry, wet) = (colours(0.0), colours(1.0));
-        // From all below the window to all above it.
-        let middle = h + lean * w / 2.0 - level * (h + lean * w);
-        for (y, (row, cover)) in to.chunks_exact_mut(self.w * 4).zip(self.cover.chunks_exact(self.w)).enumerate() {
-            let depth = y as f32 + 0.5 - middle;
-            let whole = if depth <= -lean * w / 2.0 - 1.0 { Some(&dry) } else if depth >= lean * w / 2.0 + 1.0 { Some(&wet) } else { None };
-            for (x, (p, c)) in row.chunks_exact_mut(4).zip(cover).enumerate() {
-                let c = *c as usize;
-                let from = whole.unwrap_or_else(|| {
-                    if depth + (x as f32 + 0.5 - w / 2.0) * lean > 0.0 { &wet } else { &dry }
-                });
-                p.copy_from_slice(&from[c]);
+        let shake = landed(t).map_or(0.0, |s| (-2.4 * s).exp());
+        let sway = landed(t).map_or(0.0, |s| (-2.0 * s).exp() * (6.5 * s).sin()) * if ((t - LANDS) / BEAT) as i32 % 2 == 0 { 1.0 } else { -1.0 };
+        let lean = (4.0 * (t * 1.1).sin() + 9.0 * sway).to_radians().tan() * (h / w).min(1.0);
+        let high = h * (0.010 + 0.016 * shake);
+        let room = h * 0.08 + lean.abs() * w / 2.0;
+        let middle = h + room - level * (h + 2.0 * room);
+        (0..self.w).map(|x| {
+            let (x, k) = (x as f32, x as f32 / h * std::f32::consts::TAU);
+            let wave = |k1: f32, k2: f32, v: f32| high * ((k * k1 + t * v).sin() + 0.5 * (k * k2 - t * v * 1.7).sin());
+            let base = middle + (x - w / 2.0) * lean;
+            (base + wave(1.3, 2.9, 3.1), base - h * 0.035 - (x - w / 2.0) * lean * 0.5 + wave(1.0, 2.3, -2.3))
+        }).collect()
+    }
+
+    /// The wall, rows of the name that run against each other, and the ink in front of it.
+    fn ground(&self, to: &mut [u8], ink: &[(f32, f32)], t: f32) {
+        let (sin, cos) = (-14f32).to_radians().sin_cos();
+        let (wide, tall, cover) = (self.wall.0, self.wall.1, &self.wall.2);
+        let pitch = tall as f32 * 1.16;
+        let run = self.w.min(self.h) as f32 * 0.16 * t;
+        // All there is from the plain ground to the letters, for the three grounds.
+        let shades: [Vec<[u8; 3]>; 3] = std::array::from_fn(|i| (0..256).map(|c| std::array::from_fn(|k| blend(GROUND[i][k], WALL[i][k], c as f32 / 255.0))).collect());
+        share(to, self.w, 0..self.h, self.w * self.h > 200_000, |y, row| {
+            let y = y as f32 + 0.5;
+            // Along a row of the window only these two change, by the same amount each time.
+            let (mut line, mut at, mut within) = (i32::MIN, 0.0f32, -1.0f32);
+            for (x, (p, (front, behind))) in row.chunks_exact_mut(4).zip(ink).enumerate() {
+                within -= sin;
+                at += cos;
+                if at >= wide as f32 { at -= wide as f32; }
+                if !(0.0..pitch).contains(&within) || line == i32::MIN {
+                    let x = x as f32;
+                    let down = y * cos - x * sin;
+                    line = (down / pitch).floor() as i32;
+                    within = (down - line as f32 * pitch).max(0.0);
+                    at = (x * cos + y * sin + if line & 1 == 0 { run } else { -run } + line as f32 * wide as f32 * 0.37).rem_euclid(wide as f32);
+                }
+                let c = if within >= tall as f32 - 1.0 { 0 } else {
+                    let (x0, y0) = ((at as usize).min(wide - 1), within as usize);
+                    let (fx, fy) = (((at - x0 as f32) * 64.0) as u32, ((within - y0 as f32) * 64.0) as u32);
+                    let x1 = if x0 + 1 == wide { 0 } else { x0 + 1 };
+                    let (up, low) = (&cover[y0 * wide..][..wide], &cover[(y0 + 1) * wide..][..wide]);
+                    ((up[x0] as u32 * (64 - fx) + up[x1] as u32 * fx) * (64 - fy) + (low[x0] as u32 * (64 - fx) + low[x1] as u32 * fx) * fy) as usize >> 12
+                };
+                let (a, b) = ((y - behind + 0.5).clamp(0.0, 1.0), (y - front + 0.5).clamp(0.0, 1.0));
+                let colour = if b >= 1.0 { shades[2][c] } else if a <= 0.0 && b <= 0.0 { shades[0][c] } else {
+                    std::array::from_fn(|i| blend(blend(shades[0][c][i], shades[1][c][i], a), shades[2][c][i], b))
+                };
+                p.copy_from_slice(&[colour[0], colour[1], colour[2], 255]);
             }
-            if whole.is_none() {
-                // The pixel the edge goes through, and its neighbours, for a smooth one.
-                let cross = w / 2.0 - depth / lean;
-                for x in (cross - 4.0).max(0.0) as usize..((cross + 5.0).max(0.0) as usize).min(self.w) {
-                    let ink = (depth + (x as f32 + 0.5 - w / 2.0) * lean + 0.5).clamp(0.0, 1.0);
-                    let c = cover[x] as usize;
-                    for i in 0..3 { row[x * 4 + i] = blend(dry[c][i], wet[c][i], ink); }
+        });
+    }
+
+    /// The name: it comes up letter by letter, jumps where the phone lands, and falls when the app is there (`p`).
+    fn letters(&self, to: &mut [u8], ink: &[(f32, f32)], t: f32, since: f32, p: f32) {
+        let (w, h) = (self.w as f32, self.h as f32);
+        for (i, l) in self.letters.iter().enumerate() {
+            let coming = 1.0 - spring((since - 0.12 - i as f32 * 0.028) / 0.42);
+            let far = (l.x + l.w as f32 / 2.0 - w / 2.0).abs() / w;
+            let jump = landed(t).map_or(0.0, |s| ((s - far * 0.3) / 0.3).clamp(0.0, 1.0) * std::f32::consts::PI).sin() * (1.0 - far);
+            let fall = (p * 2.2 - far * 0.8).max(0.0).powi(2);
+            let y = l.y + coming * (h - l.y + self.size * 0.2) - jump * self.size * 0.3 + fall * h * 0.3;
+            let (top, part) = (y.floor() as i32, y - y.floor());
+            let left = l.x.round() as i32;
+            for row in 0..=l.h as i32 {
+                let to_y = top + row;
+                if to_y < 0 || to_y >= self.h as i32 { continue; }
+                let get = |r: i32, x: usize| if r < 0 || r >= l.h as i32 { 0.0 } else { l.cover[r as usize * l.w + x] as f32 };
+                for x in (0..l.w).filter(|x| (0..self.w as i32).contains(&(left + *x as i32))) {
+                    let c = (get(row, x) * (1.0 - part) + get(row - 1, x) * part) / 255.0;
+                    if c <= 0.0 { continue; }
+                    let to_x = (left + x as i32) as usize;
+                    let wet = (to_y as f32 + 1.0 - ink[to_x].0).clamp(0.0, 1.0);
+                    let at = (to_y as usize * self.w + to_x) * 4;
+                    for (k, p) in to[at..at + 3].iter_mut().enumerate() { *p = blend(*p, blend(GROUND[2][k], GROUND[0][k], wet), c); }
                 }
             }
-        }
-    }
-}
-
-/// White words on black, added to the cover.
-fn lay(cover: &mut [u8], (w, h): (usize, usize), words: &Picture, (left, top): (usize, usize)) {
-    for (y, line) in words.dots.chunks_exact(words.w).enumerate().take_while(|(y, _)| top + y < h) {
-        for (x, d) in line.iter().enumerate().take_while(|(x, _)| left + x < w) {
-            let c = &mut cover[(top + y) * w + left + x];
-            *c = (*c).max(d[0]);
         }
     }
 }
@@ -480,7 +703,7 @@ mod tests {
         let (card, label) = l.art.recv().unwrap();
         (l.card, l.name) = (card, label.unwrap_or_default());
         if let Ok(name) = std::env::var("ALR_LOADER_NAME") { l.name = name; }
-        let moments = [(0.1, None), (0.78, None), (0.85, None), (1.3, None), (4.5, None), (4.5, Some(0.35)), (4.5, Some(0.5)), (4.5, Some(0.62))];
+let moments = [(0.25, None), (0.95, None), (1.25, None), (1.8, None), (2.2, None), (2.35, None), (2.9, None), (4.35, None), (5.0, Some(0.2)), (5.0, Some(0.45)), (5.0, Some(0.6)), (5.0, Some(0.75))];
         for (n, (w, h)) in [(405usize, 900usize), (1600, 900)].into_iter().enumerate() {
             l.app = Face::new(w, h, (0..w * h).map(|i| if (i % w / 50 + i / w / 50) % 2 == 0 { [180, 110, 0, 255] } else { [240, 230, 220, 255] }).collect());
             let mut out = vec![0u8; w * moments.len() * h * 4];

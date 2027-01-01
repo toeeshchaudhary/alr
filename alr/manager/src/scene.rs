@@ -126,7 +126,7 @@ fn font() -> &'static Font {
 /// Set tight, as on the site.
 const TIGHT: f32 = -0.045;
 
-fn width(text: &str, size: f32) -> f32 { text.chars().map(|c| font().metrics(c, size).advance_width + TIGHT * size).sum() }
+pub fn width(text: &str, size: f32) -> f32 { text.chars().map(|c| font().metrics(c, size).advance_width + TIGHT * size).sum() }
 
 /// `text` standing on `line`.
 fn write(to: &mut Picture, text: &str, mut x: f32, line: f32, size: f32, color: [u8; 3]) {
@@ -161,6 +161,17 @@ pub fn lines(text: &str, w: f32, h: f32, most: f32) -> (Vec<String>, f32) {
         if size > best.1 * 1.1 || size > best.1 && all.len() <= best.0.len() { best = (all, size); }
     }
     best
+}
+
+/// The letters of `text` one by one: where each is from the start of the line on it stands on, its size, and its cover.
+pub fn letters(text: &str, size: f32) -> Vec<(f32, f32, usize, usize, Vec<u8>)> {
+    let mut x = 0.0;
+    text.chars().map(|c| {
+        let (m, cover) = font().rasterize(c, size);
+        let at = x + m.xmin as f32;
+        x += m.advance_width + TIGHT * size;
+        (at, -(m.ymin as f32) - m.height as f32, m.width, m.height, cover)
+    }).filter(|l| l.2 > 0).collect()
 }
 
 /// `text` in white on black, `w` wide, standing at three quarters of the height.
