@@ -39,7 +39,7 @@ fn paint(c: Color) -> Paint<'static> {
 }
 
 /// A rounded rectangle around the origin.
-fn rounded(w: f32, h: f32, r: f32) -> Option<Path> {
+pub fn rounded(w: f32, h: f32, r: f32) -> Option<Path> {
     let (x, y, r) = (w / 2.0, h / 2.0, r.min(w / 2.0).min(h / 2.0));
     let k = r * 0.4477;
     let mut p = PathBuilder::new();
@@ -90,7 +90,7 @@ impl Card {
     }
 
     /// Around `x`, `y`, `size` wide.
-    fn draw(&self, to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
+    pub fn draw(&self, to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
         let from = self.0.iter().rev().find(|p| p.width() as f32 >= size).unwrap_or(&self.0[0]);
         let s = size / from.width() as f32;
         // Whole pixels where it matters.
@@ -106,11 +106,14 @@ fn no_icon(to: &mut Pixmap, x: f32, y: f32, size: f32, within: Option<&Mask>) {
     fill(to, rounded(size * 0.35, size * 0.6, size * 0.06), Color::WHITE, at.pre_rotate(14.0), within);
 }
 
-/// The A of ALR, for every app. Its card has the colour of what is behind the whole on a phone, white elsewhere.
+/// The A of ALR.
+pub const LETTER: &str = "M8 688 341 0H613L946 688H681L629 562H315L263 688Z";
+
+/// That A, for every app. Its card has the colour of what is behind the whole on a phone, white elsewhere.
 fn logo(to: &mut Pixmap, x: f32, y: f32, size: f32, card: Color, within: Option<&Mask>) {
     let s = size / 946.0;
     let place = Transform::from_row(s, 0.0, 0.0, s, x - size / 2.0, y - 344.0 * s);
-    fill(to, icon::path("M8 688 341 0H613L946 688H681L629 562H315L263 688Z"), rgb(INK), place, within);
+    fill(to, icon::path(LETTER), rgb(INK), place, within);
     fill(to, rounded(206.0, 350.0, 34.0), card, place.pre_translate(477.0, 291.0).pre_rotate(14.0), within);
 }
 
@@ -141,6 +144,18 @@ fn write(to: &mut Picture, text: &str, mut x: f32, line: f32, size: f32, color: 
         }
         x += m.advance_width + TIGHT * size;
     }
+}
+
+/// `text` in white on black, at most `w` wide and `most` tall, and the size it came to. It stands at three quarters of
+/// the height. None when the font lacks a character.
+pub fn words(text: &str, w: f32, most: f32) -> Option<(Picture, f32)> {
+    if text.trim().is_empty() || text.chars().any(|c| c != ' ' && font().lookup_glyph_index(c) == 0) { return None; }
+    let size = most.min(most * w / width(text, most)).max(8.0);
+    let h = (size / 0.75).ceil() as usize;
+    let w = w.max(1.0) as usize;
+    let mut to = Picture { w, h, dots: vec![[0; 3]; w * h] };
+    write(&mut to, text, 0.0, h as f32 * 0.75, size, [255; 3]);
+    Some((to, size))
 }
 
 /// `text` as large as fits, standing on the same line whatever its size. None when the font lacks a character.

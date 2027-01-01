@@ -46,6 +46,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_client::protocol::{wl_region::{self, WlRegion}, wl_subcompositor::{self, WlSubcompositor}, wl_subsurface::{self, WlSubsurface}};
+use crate::loader::{Loader, OPENING};
 use crate::controls::{gamepad::Gamepad, Controls};
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
@@ -56,8 +57,6 @@ pub enum DrawOp {
     Fill(u32),
     Rect(i32, i32, i32, i32, u32),
     Text(String, i32, i32, u32),
-    /// Raw RGBA8888 pixel buffer (top-left origin) supplied by a renderer.
-    Image { width: i32, height: i32, rgba: Vec<u8> },
 }
 
 pub struct WindowOptions {
@@ -126,6 +125,8 @@ struct State {
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     input: Option<File>,
+    /// An app's window, also while the app is not there yet.
+    streamed: bool,
     pointer: Option<WlPointer>,
     /// Pointer position in image pixels, so a surface resize cannot re-scale a stale point.
     cursor: Option<(f64, f64)>,
@@ -467,7 +468,7 @@ impl Dispatch<WlSeat, ()> for State {
                         if k.version() >= 3 { k.release(); }
                     }
                 }
-                if state.input.is_some() && caps.contains(Capability::Pointer) {
+                if state.streamed && caps.contains(Capability::Pointer) {
                     state.pointer.get_or_insert_with(|| proxy.get_pointer(qh, ()));
                 } else if let Some(p) = state.pointer.take() {
                     state.touch(3);
@@ -570,6 +571,18 @@ impl State {
         toplevel.set_min_size(w, h);
         toplevel.set_max_size(w, h);
         self.asking = Some(((w, h), Instant::now() + Duration::from_millis(700)));
+    }
+
+    /// Another size than the one asked for only counts once the compositor had time to agree: it may tile the window,
+    /// or show it full screen. Returns that size while it has to wait.
+    fn settle(&mut self, toplevel: &XdgToplevel, surface: &WlSurface) -> Option<(i32, i32)> {
+        let (size, until) = self.asking?;
+        if self.pending_size != Some(size) && Instant::now() < until { return self.pending_size.take(); }
+        self.asking = None;
+        toplevel.set_min_size(0, 0); // resizable by hand again
+        toplevel.set_max_size(0, 0);
+        surface.commit();
+        None
     }
 
     /// Hand the editor an event: pointer position and window size in window pixels.
@@ -779,7 +792,7 @@ impl Dispatch<WlKeyboard, ()> for State {
                 if ks == WEnum::Value(KeyState::Pressed) {
                     state.keys_received += 1;
                     state.last_key = Some(key);
-                    if state.input.is_none() && (key == 1 || key == 16) {
+                    if !state.streamed && (key == 1 || key == 16) {
                         state.close_requested = true;
                     }
                 }
@@ -1034,32 +1047,12 @@ fn render_frame(buf: &mut [u8], w: i32, h: i32, title: &str, ops: &[DrawOp]) {
         render_poster(buf, w, h, title);
         return;
     }
-    // A full-size image covers every pixel. Convert RGBA to Wayland BGRA
-    // without clearing the surface or performing two divisions per pixel.
-    if let [DrawOp::Image { width, height, rgba }] = ops {
-        if (*width, *height) == (w, h) && rgba.len() == buf.len() {
-            buf.copy_from_slice(rgba);
-            for pixel in buf.chunks_exact_mut(4) { pixel.swap(0, 2); }
-            return;
-        }
-    }
-    if let [DrawOp::Image { width, height, rgba }] = ops {
-        if *width > 0 && *height > 0 && rgba.len() == (*width as usize * *height as usize * 4) {
-            scale_image_full(buf, w, h, *width, *height, rgba);
-            return;
-        }
-    }
     fill_rect(buf, stride, w, h, 0, 0, w, h, [0, 0, 0, 0xff]);
     for op in ops {
         match op {
             DrawOp::Fill(c) => fill_rect(buf, stride, w, h, 0, 0, w, h, argb(*c)),
             DrawOp::Rect(l, t, r, b, c) => fill_rect(buf, stride, w, h, *l, *t, *r, *b, argb(*c)),
             DrawOp::Text(s, x, y, c) => draw_text(buf, stride, w, h, s, *x, *y, argb(*c)),
-            DrawOp::Image { width: iw, height: ih, rgba } => {
-                if *iw > 0 && *ih > 0 && rgba.len() == (*iw * *ih * 4) as usize {
-                    scale_image_full(buf, w, h, *iw, *ih, rgba);
-                }
-            }
         }
     }
 }
@@ -1192,23 +1185,136 @@ impl Overlay {
             return Ok(());
         }
         if self.shown && !c.ui.dirty && self.size == size { return Ok(()); }
-        // Buffers of another size go as soon as the compositor is done with them.
-        while let Some(i) = self.slots.iter().position(|s| (s.width, s.height) != size && !s.busy.load(Ordering::Acquire)) {
-            destroy_slot(self.slots.swap_remove(i));
-        }
-        let mut free = self.slots.iter().position(|s| (s.width, s.height) == size && !s.busy.load(Ordering::Acquire));
-        if free.is_none() && self.slots.len() < 4 {
-            self.slots.push(create_shm_slot(shm, qh, size.0, size.1)?);
-            free = Some(self.slots.len() - 1);
-        }
-        let Some(i) = free else { return Ok(()) }; // still dirty: drawn once a buffer comes back
-        c.draw(self.slots[i].pixels(), size.0, size.1);
-        self.slots[i].busy.store(true, Ordering::Release);
-        self.surface.attach(Some(&self.slots[i].buffer), 0, 0);
-        self.surface.damage(0, 0, size.0, size.1);
-        self.surface.commit();
+        let Some(slot) = spare(&mut self.slots, shm, qh, size)? else { return Ok(()) }; // still dirty: drawn once a buffer comes back
+        c.draw(slot.pixels(), size.0, size.1);
+        show_slot(&self.surface, slot);
         (self.shown, self.size) = (true, size);
         Ok(())
+    }
+
+    fn destroy(self) {
+        self.sub.destroy();
+        self.surface.destroy();
+        for s in self.slots { destroy_slot(s); }
+    }
+}
+
+/// A buffer of this size the compositor is done with, or a new one; None when all are in use.
+fn spare<'a>(slots: &'a mut Vec<ShmSlot>, shm: &WlShm, qh: &QueueHandle<State>, size: (i32, i32)) -> Result<Option<&'a mut ShmSlot>, String> {
+    while let Some(i) = slots.iter().position(|s| (s.width, s.height) != size && !s.busy.load(Ordering::Acquire)) {
+        destroy_slot(slots.swap_remove(i));
+    }
+    let free = slots.iter().position(|s| (s.width, s.height) == size && !s.busy.load(Ordering::Acquire));
+    let i = match free {
+        Some(i) => i,
+        None if slots.len() < 4 => {
+            slots.push(create_shm_slot(shm, qh, size.0, size.1)?);
+            slots.len() - 1
+        }
+        None => return Ok(None),
+    };
+    Ok(Some(&mut slots[i]))
+}
+
+fn show_slot(surface: &WlSurface, slot: &ShmSlot) {
+    slot.busy.store(true, Ordering::Release);
+    surface.attach(Some(&slot.buffer), 0, 0);
+    surface.damage(0, 0, slot.width, slot.height);
+    surface.commit();
+}
+
+/// Show the loader until the app has a picture. False when the window was closed first, or the app ended.
+#[allow(clippy::too_many_arguments)]
+fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State, queue: &mut wayland_client::EventQueue<State>,
+    (surface, toplevel, shm): (&WlSurface, &XdgToplevel, &WlShm), frame: &std::cell::Cell<(i32, i32)>, (w, h): (&mut i32, &mut i32),
+    path: &std::path::Path, guest_done: Option<&std::sync::mpsc::Receiver<()>>, slots: &mut Vec<ShmSlot>) -> Result<bool, String> {
+    let qh = queue.handle();
+    let mut up = Some(up);
+    while !state.close_requested {
+        if guest_done.is_some_and(|d| !matches!(d.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) { return Ok(false); }
+        let held = state.settle(toplevel, surface);
+        // The app starts the other way up.
+        if let Some(size) = Some(path).filter(|_| loader.staged()).and_then(published_size).filter(|s| *s != frame.get()) {
+            frame.set(size);
+            (*w, *h) = window_size(size);
+            state.pending_size = None;
+            state.ask_size(toplevel, (*w, *h));
+        }
+        if let Some((nw, nh)) = state.pending_size.take() { (*w, *h) = (nw.max(160), nh.max(120)); }
+        state.surface_size = (*w, *h);
+        if state.pending_size.is_none() { state.pending_size = held; }
+        if state.configured {
+            if loader.look(path) {
+                loader.note(frame.get());
+                return Ok(true);
+            }
+            if let Some(slot) = spare(slots, shm, &qh, (*w, *h))? {
+                loader.draw(slot.pixels(), (*w, *h), None);
+                show_slot(surface, slot);
+            }
+        }
+        queue.flush().map_err(|e| format!("Wayland flush failed: {e}"))?;
+        if state.configured { if let Some(up) = up.take() { let _ = up.send(()); } }
+        let until = Instant::now() + Duration::from_millis(16);
+        // Sleep through what the compositor says meanwhile, or its answers would set the pace.
+        loop {
+            let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+            if let Some(guard) = queue.prepare_read() {
+                let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: one descriptor, open as long as the guard.
+                if unsafe { libc::poll(&mut fd, 1, left) } > 0 {
+                    use wayland_client::backend::WaylandError;
+                    match guard.read() {
+                        Err(WaylandError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                        Err(e) => return Err(format!("Wayland read failed: {e}")),
+                        Ok(_) => {}
+                    }
+                }
+            }
+            queue.dispatch_pending(state).map_err(|e| format!("Wayland dispatch failed: {e}"))?;
+            if left <= 0 { break; }
+        }
+    }
+    Ok(false)
+}
+
+/// The loader's last moment, above the app's first pictures: its card becomes the window.
+struct Opening { loader: Loader, surface: WlSurface, sub: WlSubsurface, slots: Vec<ShmSlot>, size: (i32, i32), made: Instant, start: Option<Instant> }
+
+impl Opening {
+    fn new(mut loader: Loader, subs: &WlSubcompositor, compositor: &WlCompositor, parent: &WlSurface, shm: &WlShm,
+        qh: &QueueHandle<State>, size: (i32, i32)) -> Option<Opening> {
+        let mut slots = vec![];
+        let slot = spare(&mut slots, shm, qh, size).ok()??;
+        loader.draw(slot.pixels(), size, None);
+        let surface = compositor.create_surface(qh, ());
+        let sub = subs.get_subsurface(&surface, parent, qh, ());
+        sub.set_desync();
+        // The pointer belongs to the app already.
+        let none = compositor.create_region(qh, ());
+        surface.set_input_region(Some(&none));
+        none.destroy();
+        // Seen from the app's first picture on, which is the next commit below.
+        show_slot(&surface, slot);
+        Some(Opening { loader, surface, sub, slots, size, made: Instant::now(), start: None })
+    }
+
+    /// False when it is over.
+    fn step(&mut self, shm: &WlShm, qh: &QueueHandle<State>, size: (i32, i32), shown: bool) -> bool {
+        if size != self.size || self.made.elapsed() > OPENING * 4 { return false; }
+        if shown { self.start.get_or_insert_with(Instant::now); }
+        let Some(start) = self.start else { return true };
+        let at = start.elapsed().as_secs_f32() / OPENING.as_secs_f32();
+        if at >= 1.0 { return false; }
+        match spare(&mut self.slots, shm, qh, size) {
+            Ok(Some(slot)) => {
+                self.loader.draw(slot.pixels(), size, Some(at));
+                show_slot(&self.surface, slot);
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     fn destroy(self) {
@@ -1289,7 +1395,7 @@ fn pace_ready(pending: u64, elapsed: Duration) -> bool {
 }
 
 /// Metadata stamp used to poll the frame file when inotify is unavailable or lost.
-fn frame_file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+pub fn frame_file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
     frame_stamp(&std::fs::metadata(path).ok()?)
 }
 
@@ -1304,7 +1410,7 @@ const MAX_FREE_BUFFERS: usize = 4;
 /// Open an xdg-shell toplevel titled `opts.title`, present a rendered frame for
 /// `opts.seconds`, then close. Returns what happened for logs/tests.
 pub fn show_window(opts: &WindowOptions) -> Result<WindowReport, String> {
-    present(opts, None, None, None, None)
+    present(opts, None, None, None, None, None)
 }
 
 /// The frame's size as the runtime last published it: it swaps the two when an app turns the screen.
@@ -1354,9 +1460,13 @@ pub fn monitor_refresh() -> Option<u32> {
     (rates.0 > 0).then(|| (rates.0 as u32 + 500) / 1000)
 }
 
-pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: Option<bool>, package: Option<&str>) -> Result<WindowReport, String> {
-    let t0 = Instant::now();
-    let frame = std::cell::Cell::new(stream.and_then(published_size).unwrap_or((opts.width, opts.height)));
+pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_done: Option<&std::sync::mpsc::Receiver<()>>, mangohud: Option<bool>, package: Option<&str>,
+    loading: Option<crate::loader::Loading>) -> Result<WindowReport, String> {
+    let mut t0 = Instant::now();
+    let frame = std::cell::Cell::new(match &loading {
+        Some(l) => crate::loader::turned(l.app.as_ref(), (opts.width, opts.height)),
+        None => stream.and_then(published_size).unwrap_or((opts.width, opts.height)),
+    });
     let conn = Connection::connect_to_env().map_err(|e| {
         format!("Wayland connect failed ({e}); is WAYLAND_DISPLAY set and a compositor running?")
     })?;
@@ -1391,24 +1501,8 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             state.presentation = globals.bind::<WpPresentation, _, _>(&qh, 1..=1, ()).ok();
         }
         state.viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
-        if let Some(path) = stream {
-            state.image_size = frame.get();
-            state.surface_size = state.image_size;
-            state.input = Some(File::options().append(true).open(path.with_file_name("input.events"))
-                .map_err(|e| format!("open input stream: {e}"))?);
-        }
-        if let (true, Some(package)) = (stream.is_some(), package) {
-            let mut c = Controls::load(package, frame.get().0, frame.get().1);
-            if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
-            c.ui.log.on = crate::config::on("ALR_LOG_HUD");
-            c.ui.fps = mangohud;
-            c.gestures.on = crate::config::on("ALR_GESTURES");
-            state.controls = Some(c);
-            state.edges = stream.map(|p| p.with_file_name("window.edges"));
-            state.constraints = globals.bind(&qh, 1..=1, ()).ok();
-            state.relative = globals.bind(&qh, 1..=1, ()).ok();
-            state.cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
-        }
+        state.streamed = stream.is_some();
+        if state.streamed { state.cursor_shapes = globals.bind(&qh, 1..=1, ()).ok(); }
         state.seat = globals.bind::<WlSeat, _, _>(&qh, 1..=7, ()).ok();
         state
     };
@@ -1437,6 +1531,41 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
 
     let (mut w, mut h) = window_size(frame.get());
     state.surface_size = (w, h); // pointer positions are scaled from this to the frame
+    if stream.is_some() { state.ask_size(&toplevel, (w, h)); }
+    let subs: Option<WlSubcompositor> = if stream.is_some() { globals.bind(&qh, 1..=1, ()).ok() } else { None };
+    let mut opening: Option<Opening> = None;
+    let mut gave_up = false;
+    if let (Some(loading), Some(path)) = (loading, stream) {
+        let up = loading.up.clone();
+        let mut loader = Loader::new(loading);
+        let mut slots = vec![];
+        let came = load(&mut loader, up, &mut state, &mut event_queue, (&surface, &toplevel, &shm), &frame, (&mut w, &mut h), path, guest_done, &mut slots)?;
+        gave_up = !came;
+        if let Some(subs) = subs.as_ref().filter(|_| came) { opening = Opening::new(loader, subs, &compositor, &surface, &shm, &qh, (w, h)); }
+        for s in slots { destroy_slot(s); }
+        t0 = Instant::now();
+    }
+    if let Some(path) = stream {
+        state.image_size = frame.get();
+        // What was pressed before the app was there is not for it.
+        state.touching = false;
+        state.held.clear();
+        let (x, y) = state.pointer_at;
+        if state.cursor.is_some() { state.set_cursor(x as f64, y as f64); }
+        state.input = Some(File::options().append(true).open(path.with_file_name("input.events"))
+            .map_err(|e| format!("open input stream: {e}"))?);
+    }
+    if let (true, Some(package)) = (stream.is_some(), package) {
+        let mut c = Controls::load(package, frame.get().0, frame.get().1);
+        if c.profile.items.is_empty() { c.ui.say("F1 sets up keyboard and controller"); }
+        c.ui.log.on = crate::config::on("ALR_LOG_HUD");
+        c.ui.fps = mangohud;
+        c.gestures.on = crate::config::on("ALR_GESTURES");
+        state.controls = Some(c);
+        state.edges = stream.map(|p| p.with_file_name("window.edges"));
+        state.constraints = globals.bind(&qh, 1..=1, ()).ok();
+        state.relative = globals.bind(&qh, 1..=1, ()).ok();
+    }
     // MangoHud needs a Vulkan swapchain; without the overlay (or if this fails) frames use wl_shm.
     let mut hud = mangohud == Some(true) && stream.is_some();
     let mut gpu = if hud {
@@ -1453,7 +1582,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         state.viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()))
     };
     let mut overlay = if state.controls.is_some() {
-        globals.bind::<WlSubcompositor, _, _>(&qh, 1..=1, ()).ok().map(|s| Overlay::new(&s, &compositor, &surface, &qh))
+        subs.as_ref().map(|s| Overlay::new(s, &compositor, &surface, &qh))
     } else { None };
     let mut pad = Gamepad::default();
     let mut asking = false;
@@ -1514,7 +1643,6 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     }
     let mut free: Vec<ShmSlot> = Vec::new();
     let mut file_slots: Vec<FileSlot> = Vec::new();
-    if stream.is_some() { state.ask_size(&toplevel, (w, h)); }
     let mut read_buf = vec![0u8; (frame.get().0.max(0) as usize * frame.get().1.max(0) as usize * 4).max(1)];
     let mut frame_watch = stream.and_then(watch_frame_file);
     let mut image_ready = stream.is_some();
@@ -1543,7 +1671,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     let mut teardown_error: Option<String> = None;
     let mut gestures = state.controls.as_ref().is_some_and(|c| c.gestures.on);
     let deadline = Instant::now() + Duration::from_secs_f32(opts.seconds.max(0.2));
-    while Instant::now() < deadline && !state.close_requested {
+    while Instant::now() < deadline && !state.close_requested && !gave_up {
         if let Some(log) = fps_log.as_ref().filter(|_| fps_t.elapsed() >= Duration::from_secs(1)) {
             let dt = fps_t.elapsed().as_secs_f32();
             let _ = log.send((frames - fps_f) as f32 / dt);
@@ -1579,23 +1707,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
                 }
             }
         }
-        // Another size than the one asked for only counts once the compositor had time to agree:
-        // it may tile the window, or show it full screen.
-        let held = match state.asking {
-            Some((size, until)) => {
-                let agreed = state.pending_size == Some(size);
-                if agreed || Instant::now() >= until {
-                    state.asking = None;
-                    toplevel.set_min_size(0, 0); // resizable by hand again
-                    toplevel.set_max_size(0, 0);
-                    surface.commit();
-                    None
-                } else {
-                    state.pending_size.take()
-                }
-            }
-            None => None,
-        };
+        let held = state.settle(&toplevel, &surface);
         // The app turned its screen: the window turns with it.
         if let Some(size) = stream.filter(|_| image_ready).and_then(published_size).filter(|s| *s != frame.get()) {
             frame.set(size);
@@ -1856,6 +1968,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             state.flush_controls();
             state.sync_capture(&surface, &qh);
         }
+        if opening.as_mut().is_some_and(|o| !o.step(&shm, &qh, (w, h), frames > 0)) { opening.take().unwrap().destroy(); }
         if let Err(e) = event_queue.flush() {
             teardown_error = Some(format!("Wayland flush failed: {e}"));
             break;
@@ -1866,7 +1979,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
             break;
         }
         let max_wait = if stream.is_some() && frame_watch.is_none() { 4 }
-            else if state.controls.as_ref().is_some_and(|c| c.busy()) { 8 } else { 20 };
+            else if opening.is_some() || state.controls.as_ref().is_some_and(|c| c.busy()) { 8 } else { 20 };
         let timeout_ms = remaining.as_millis().clamp(1, max_wait) as i32;
         let mut guard = event_queue.prepare_read();
         let wayland_fd = guard.as_ref().map(|g| g.connection_fd().as_raw_fd()).unwrap_or(-1);
@@ -1945,6 +2058,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
     state.sync_capture(&surface, &qh);
     crate::packages::window_open(false);
     if let Some(o) = overlay.take() { o.destroy(); }
+    if let Some(o) = opening.take() { o.destroy(); }
     let configured = state.configured;
     let keyboard_bound = state.keyboard.is_some();
     let stride = w * 4;
@@ -2300,7 +2414,7 @@ mod tests {
             }
         }) };
         let report = present(&WindowOptions { title: "ALR overlay test".into(), width: w as i32, height: h as i32,
-            seconds: 8.0, draw_ops: vec![] }, Some(&path), None, Some(true), None);
+            seconds: 8.0, draw_ops: vec![] }, Some(&path), None, Some(true), None, None);
         drop(stop);
         feed.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

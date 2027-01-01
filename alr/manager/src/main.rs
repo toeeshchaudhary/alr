@@ -15,6 +15,7 @@ mod gpu_bridge;
 mod gpu_present;
 mod handoff;
 mod icon;
+mod loader;
 mod picture;
 mod microg;
 mod microphone;
@@ -3321,6 +3322,53 @@ fn crash_reason(logs: &[String]) -> String {
     if errors.is_empty() { "nothing in its log says why".into() } else { errors.into_iter().rev().collect::<Vec<_>>().join("\n  ") }
 }
 
+/// The window of an app, on a thread of its own: a loader, then the app's frames.
+struct AppWindow {
+    stage: std::sync::Arc<loader::Stage>,
+    /// The app ended when this is dropped.
+    done: std::sync::mpsc::Sender<()>,
+    presenter: std::thread::JoinHandle<Result<Option<window::WindowReport>, String>>,
+}
+
+impl AppWindow {
+    fn open(pkg: &str, installed: Option<&AppRecord>, apks: &[PathBuf], frames: &Path, (width, height): (i32, i32), seconds: f32) -> Result<AppWindow, String> {
+        let path = frames.join("frame.rgba");
+        let close = frames.join("window.closed");
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let (up, is_up) = std::sync::mpsc::channel::<()>();
+        let strict_close = std::env::var_os("ALR_SHUTDOWN_STRICT").is_some();
+        let title = format!("ALR — {pkg}");
+        let pkg = pkg.to_string();
+        let mangohud = gpu_present::prepare_mangohud();
+        let stage = std::sync::Arc::new(loader::Stage::default());
+        let app = installed.map(|r| loader::App { dir: app_dir(&alr_root(), &r.package), stamp: format!("{} {}", r.version_code, r.updated_at) });
+        let loading = loader::Loading { stage: stage.clone(), app, apks: apks.to_vec(), up };
+        let told = stage.clone();
+        let presenter = std::thread::spawn(move || {
+            let result = window::present(&window::WindowOptions { title, width, height, seconds, draw_ops: vec![] },
+                Some(&path), Some(&finished), mangohud, Some(&pkg), Some(loading)).map(|r| (r.frames_committed > 0).then_some(r));
+            // Before the file: whoever deletes old files looks at this afterwards.
+            told.leave();
+            // Also stop the guest if Wayland fails before the first presentation.
+            if let Err(e) = fs::File::create_new(&close) {
+                if !strict_close || e.kind() != std::io::ErrorKind::AlreadyExists {
+                    eprintln!("alr: signaling window close: {e}");
+                }
+            }
+            result
+        });
+        // Connecting reads the environment, which the launch changes from here on. An error shows when it joins.
+        let _ = is_up.recv();
+        Ok(AppWindow { stage, done, presenter })
+    }
+}
+
+fn closed_early(json: bool, pkg: &str) -> Result<(), String> {
+    if json { return print_json(&serde_json::json!({ "mode": "framework-activity", "package": pkg, "exit": "closed while loading" })); }
+    println!("{pkg}: closed while loading");
+    Ok(())
+}
+
 fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed: Option<&AppRecord>) -> Result<(), String> {
     let mut audio = false;
     let mut host_network = false;
@@ -3385,7 +3433,14 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         .ok_or("ALR_FRAME_SIZE must be WIDTHxHEIGHT between 320x240 and 2048x2048")?;
     std::env::set_var("ALR_FRAME_WIDTH", fw.to_string());
     std::env::set_var("ALR_FRAME_HEIGHT", fh.to_string());
+    // Installed interactive apps need time for first-run downloads and setup: until the window is closed.
+    if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") { window_seconds = 30.0 * 86400.0; }
+    let frame_host_dir = frame_directory(Path::new("/dev/shm"), sysroot)?;
+    let window = |pkg: &str| AppWindow::open(pkg, installed, &apk_paths, &frame_host_dir, (fw, fh), window_seconds);
+    // The window comes first, with a loader: all the rest takes a while.
+    let mut app_window = installed.filter(|_| open_window).map(|rec| window(&rec.package)).transpose()?;
     let set = analyze_package(&apk_paths, &host_arch())?;
+    if open_window && app_window.is_none() { app_window = Some(window(&set.package)?); }
     if !set.splits.is_empty() && (set.base.signature.signer_cert_sha256().is_empty()
         || set.all_apks().any(|part| !part.signature.verified)) {
         return Err("framework split launch requires verified APKs with a common signer".into());
@@ -3447,7 +3502,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     fs::create_dir_all(&fwdir).map_err(|e| format!("mkdir {}: {e}", fwdir.display()))?;
     // The APK, frame and input stream are shared by all launches in this sysroot.
     // Serialize staging through presentation, including the initial frame cleanup.
-    let _fw_lock = sys::lock_file(&sysroot.join(".alr-framework.lock"))?;
+    let stage = app_window.as_ref().map(|w| w.stage.clone()).unwrap_or_default();
+    stage.queued();
+    let Some(_fw_lock) = sys::lock_file_unless(&sysroot.join(".alr-framework.lock"), &|| stage.left())? else { return closed_early(json, &pkg) };
+    stage.ours();
     // Not before the lock: ART refuses writable code, and another app may be starting right now.
     set_code_writable(&fwdir, true);
     let names: Vec<_> = set.splits.iter().map(|s| s.split.as_deref().unwrap()).collect();
@@ -3552,15 +3610,10 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
     std::env::set_var("ALR_APP_ACTIVITY", &activity);
     std::env::set_var("ALR_APP_APK", "/data/alr-framework/app.apk");
     if activity == "android.app.NativeActivity" || open_window || rest.iter().any(|arg| arg == "--seconds") {
-        // Installed interactive apps need time for first-run downloads and setup.
-        if installed.is_some() && open_window && !rest.iter().any(|arg| arg == "--seconds") {
-            window_seconds = 30.0 * 86400.0; // until the window is closed
-        }
         // Native Activity loads its .so and then needs time to create its renderer/surface.
         std::env::set_var("ALR_EXIT_SECONDS", format!("{}", (window_seconds as u64 + 14).max(18)));
     }
     // Drop any frame left over from a previous run so a native activity is not misreported.
-    let frame_host_dir = frame_directory(Path::new("/dev/shm"), sysroot)?;
     std::env::set_var("ALR_INTERNAL_FRAME_DIR", &frame_host_dir);
     eprintln!("alr: frame directory {}", frame_host_dir.display());
     let _ = fs::remove_file(sysroot.join("data/alr-framework/frame.png"));
@@ -3581,6 +3634,7 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         fs::write(frame_host_dir.join("input.events"), b"")
             .map_err(|e| format!("initialize input stream: {e}"))?;
     }
+    stage.staged();
     // App stores and launchers get to see and change the registry through a desk of ours.
     let _desk = match installed {
         Some(rec) => {
@@ -3589,9 +3643,6 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         }
         None => { std::env::remove_var("ALR_PACKAGES"); None }
     };
-    // Live presentation (frames streamed while the guest runs, input sent back) for every
-    // activity type, not only NativeActivity.
-    let native_window = open_window;
     let _microphone = if microphone::on() {
         let package = installed.map(|r| r.package.clone());
         let may = move || match &package {
@@ -3604,48 +3655,25 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
         Some(microphone::Input::start(&sockets, &packages::plain(installed.map_or(&pkg, |r| &r.label)), Box::new(may))?)
     } else { None };
     let mut window_report = None;
-    if native_window {
-        let path = frame_host_dir.join("frame.rgba");
-        let close = path.with_file_name("window.closed");
-        if let Err(e) = fs::remove_file(&close) {
-            if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("reset window state: {e}")); }
+    if let Some(AppWindow { stage, done, presenter }) = app_window {
+        // Closed while this got everything ready. A later close is a file the app looks for.
+        if stage.left() {
+            drop(done);
+            presenter.join().map_err(|_| "Wayland presenter panicked")?.map_err(|e| format!("Wayland presentation failed: {e}"))?;
+            return closed_early(json, &pkg);
         }
-        let (done, finished) = std::sync::mpsc::channel::<()>();
-        let strict_shutdown = std::env::var_os("ALR_SHUTDOWN_STRICT").is_some();
-        let strict_close = strict_shutdown;
-        let title = format!("ALR — {pkg}");
-        let controls_for = pkg.to_string();
-        let mangohud = gpu_present::prepare_mangohud();
-        let presenter = std::thread::spawn(move || {
-            // Wait for the first atomic publication, or stop if the guest exits.
-            while !path.is_file() {
-                match finished.recv_timeout(std::time::Duration::from_millis(25)) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    _ if !path.is_file() => return Ok(None),
-                    _ => break,
-                }
-            }
-            let result = window::present(&window::WindowOptions {
-                title, width: fw, height: fh, seconds: window_seconds, draw_ops: vec![],
-            }, Some(&path), Some(&finished), mangohud, Some(&controls_for)).map(Some);
-            // Also stop the guest if Wayland fails before the first presentation.
-            if let Err(e) = fs::File::create_new(&close) {
-                if !strict_close || e.kind() != std::io::ErrorKind::AlreadyExists {
-                    eprintln!("alr: signaling window close: {e}");
-                }
-            }
-            result
-        });
         let result = framework_probe_locked(sysroot, false, host_network, audio);
         // Opt-in: an explicit stop makes the presenter's wait loop and present()
         // take the same ordered exit path as a window close, even after a prior
         // disconnect has already left the channel in the Disconnected state.
-        if strict_shutdown { let _ = done.send(()); }
+        if std::env::var_os("ALR_SHUTDOWN_STRICT").is_some() { let _ = done.send(()); }
         drop(done);
         match presenter.join().map_err(|_| "Wayland presenter panicked")? {
             Ok(report) => window_report = report,
             Err(e) => return Err(format!("Wayland presentation failed: {e}")),
         }
+        // Closed before the app had a picture: that it has none is no mistake.
+        if window_report.is_none() && stage.left() && result.is_ok() { return closed_early(json, &pkg); }
         result?;
     } else {
         framework_probe_locked(sysroot, false, host_network, audio)?;
@@ -3679,22 +3707,6 @@ fn cmd_framework_activity(sysroot: &Path, rest: &[String], json: bool, installed
             "activity {} reached performCreate but no frame was rendered (rendered={}, rgba={} bytes, png={} bytes)",
             activity, rendered, rgba_len, frame_png_len
         ));
-    }
-    if open_window && !native_window {
-        let raw = frame_host_dir.join("frame.rgba");
-        let rgba = fs::read(&raw).map_err(|e| format!("read rendered frame: {e}"))?;
-        let ops = vec![window::DrawOp::Image { width: fw, height: fh, rgba }];
-        match window::show_window(&window::WindowOptions {
-            title: format!("ALR — {pkg}"),
-            width: fw,
-            height: fh,
-            seconds: window_seconds,
-            draw_ops: ops,
-        }) {
-            Ok(rep) if rep.ok => window_report = Some(rep),
-            Ok(_) => eprintln!("alr: wayland window was not configured (continuing headless)"),
-            Err(e) => eprintln!("alr: wayland window unavailable ({e}); continuing headless"),
-        }
     }
     if json {
         let mut v = serde_json::json!({

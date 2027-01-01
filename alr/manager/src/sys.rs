@@ -801,6 +801,11 @@ pub fn bind_into(sysroot: &Path, src: &Path, target: &str) -> Result<(), String>
 /// Advisory exclusive lock file (flock LOCK_EX) around shared-sysroot mutations (linker
 /// config per-run search paths, ART staging). Hold the returned File for the lock.
 pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    Ok(lock_file_unless(path, &|| false)?.expect("waits for ever"))
+}
+
+/// None when `stop` became true while another run had the lock.
+pub fn lock_file_unless(path: &Path, stop: &dyn Fn() -> bool) -> Result<Option<std::fs::File>, String> {
     use std::os::unix::io::AsRawFd;
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -809,18 +814,16 @@ pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
         .open(path)
         .map_err(|e| format!("open lock {}: {e}", path.display()))?;
     // Usually free or held for a moment. When it is an app that runs, say what this waits for.
-    for _ in 0..20 {
+    for tries in 0u32.. {
         // SAFETY: a file of ours.
-        if unsafe { flock(f.as_raw_fd(), LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(f); }
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(Some(f)); }
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) { return Err(format!("flock {}: {e}", path.display())); }
+        if stop() { return Ok(None); }
+        if tries == 20 { eprintln!("alr: another app is running; waiting until it closes (`alr stop <package>` closes it)"); }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    eprintln!("alr: another app is running; waiting until it closes (`alr stop <package>` closes it)");
-    unsafe {
-        if flock(f.as_raw_fd(), LOCK_EX) != 0 {
-            return Err(format!("flock {}: {}", path.display(), last_err()));
-        }
-    }
-    Ok(f)
+    unreachable!()
 }
 
 // ---------------------------------------------------------------------------
