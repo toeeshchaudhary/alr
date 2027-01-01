@@ -1226,7 +1226,7 @@ fn show_slot(surface: &WlSurface, slot: &ShmSlot) {
 /// Show the loader until the app has a picture. False when the window was closed first, or the app ended.
 #[allow(clippy::too_many_arguments)]
 fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State, queue: &mut wayland_client::EventQueue<State>,
-    (surface, toplevel, shm): (&WlSurface, &XdgToplevel, &WlShm), frame: &std::cell::Cell<(i32, i32)>, (w, h): (&mut i32, &mut i32),
+    (surface, toplevel, shm): (&WlSurface, &XdgToplevel, &WlShm), frame: &std::cell::Cell<(i32, i32)>, asked: (i32, i32), (w, h): (&mut i32, &mut i32),
     path: &std::path::Path, guest_done: Option<&std::sync::mpsc::Receiver<()>>, slots: &mut Vec<ShmSlot>) -> Result<bool, String> {
     let qh = queue.handle();
     let mut up = Some(up);
@@ -1234,8 +1234,9 @@ fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State,
         if guest_done.is_some_and(|d| !matches!(d.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) { return Ok(false); }
         let until = Instant::now() + Duration::from_millis(16);
         let held = state.settle(toplevel, surface);
-        // The app starts the other way up.
-        if let Some(size) = Some(path).filter(|_| loader.staged()).and_then(published_size).filter(|s| *s != frame.get()) {
+        let came = state.configured && loader.look(path);
+        // The app starts the other way up than last time.
+        if let Some(size) = Some(path).filter(|_| loader.staged()).and_then(|p| first_size(p, asked)).filter(|s| *s != frame.get()) {
             frame.set(size);
             (*w, *h) = window_size(size);
             state.pending_size = None;
@@ -1245,7 +1246,7 @@ fn load(loader: &mut Loader, up: std::sync::mpsc::Sender<()>, state: &mut State,
         state.surface_size = (*w, *h);
         if state.pending_size.is_none() { state.pending_size = held; }
         if state.configured {
-            if loader.look(path) {
+            if came {
                 loader.note(frame.get());
                 return Ok(true);
             }
@@ -1420,6 +1421,13 @@ fn published_size(frame: &std::path::Path) -> Option<(i32, i32)> {
     Some((w.parse().ok()?, h.parse().ok()?)).filter(|(w, h)| (1..=4096).contains(w) && (1..=4096).contains(h))
 }
 
+/// The size of a starting app, once that is known. It says so only when it differs from the one it was `asked` to have,
+/// and does that before its first picture.
+fn first_size(frame: &std::path::Path, asked: (i32, i32)) -> Option<(i32, i32)> {
+    let drawn = frame.is_file();
+    published_size(frame).or(drawn.then_some(asked))
+}
+
 /// The largest size with the frame's proportions inside `(w, h)`.
 fn fit(frame: (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
     let (fw, fh, w, h) = (frame.0.max(1) as i64, frame.1.max(1) as i64, w.max(1) as i64, h.max(1) as i64);
@@ -1539,7 +1547,7 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
         let up = loading.up.clone();
         let mut loader = Loader::new(loading);
         let mut slots = vec![];
-        let came = load(&mut loader, up, &mut state, &mut event_queue, (&surface, &toplevel, &shm), &frame, (&mut w, &mut h), path, guest_done, &mut slots)?;
+        let came = load(&mut loader, up, &mut state, &mut event_queue, (&surface, &toplevel, &shm), &frame, (opts.width, opts.height), (&mut w, &mut h), path, guest_done, &mut slots)?;
         gave_up = !came;
         if let Some(subs) = subs.as_ref().filter(|_| came) { opening = Opening::new(loader, subs, &compositor, &surface, &shm, &qh, (w, h)); }
         for s in slots { destroy_slot(s); }
@@ -2151,6 +2159,19 @@ pub fn present(opts: &WindowOptions, stream: Option<&std::path::Path>, guest_don
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_guess_of_the_size_is_corrected() {
+        let dir = std::env::temp_dir().join(format!("alr-first-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frame = dir.join("frame.rgba");
+        assert_eq!(first_size(&frame, (720, 1600)), None, "nothing known yet");
+        std::fs::write(&frame, [0]).unwrap();
+        assert_eq!(first_size(&frame, (720, 1600)), Some((720, 1600)), "a picture, and no word of another size");
+        std::fs::write(dir.join("frame.size"), "1600x720\n").unwrap();
+        assert_eq!(first_size(&frame, (720, 1600)), Some((1600, 720)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn feedback_counts_intervals_without_discarded_frames() {

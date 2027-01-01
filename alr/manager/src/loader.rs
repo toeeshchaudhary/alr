@@ -44,17 +44,19 @@ pub struct Loading {
     pub up: mpsc::Sender<()>,
 }
 
-/// The last start: how long it took, and whether the app lay on its side.
-fn last(dir: &Path) -> Option<(Duration, bool)> {
+/// The last start: how long it took, and whether the app lies on its side, if it was ever left to choose.
+fn last(dir: &Path) -> Option<(Duration, Option<bool>)> {
     let text = std::fs::read_to_string(dir.join("launch.txt")).ok()?;
     let (ms, way) = text.trim().split_once(' ')?;
-    Some((Duration::from_millis(ms.parse::<u64>().ok()?.clamp(500, 120_000)), way == "wide"))
+    Some((Duration::from_millis(ms.parse::<u64>().ok()?.clamp(500, 120_000)), match way { "wide" => Some(true), "tall" => Some(false), _ => None }))
 }
+
+/// The user decides the size of the app, or how it lies; not the app.
+fn chosen() -> bool { std::env::var_os("ALR_FRAME_CHOSEN").is_some() || std::env::var("ALR_AUTO_ROTATE").as_deref() == Ok("0") }
 
 /// The frame, turned the way the app had it last time. A size the user chose stays.
 pub fn turned(app: Option<&App>, (w, h): (i32, i32)) -> (i32, i32) {
-    let chosen = std::env::var_os("ALR_FRAME_CHOSEN").is_some() || std::env::var("ALR_AUTO_ROTATE").as_deref() == Ok("0");
-    match app.filter(|_| !chosen).and_then(|a| last(&a.dir)) { Some((_, wide)) if wide != (w > h) => (h, w), _ => (w, h) }
+    match app.filter(|_| !chosen()).and_then(|a| last(&a.dir)) { Some((_, Some(wide))) if wide != (w > h) => (h, w), _ => (w, h) }
 }
 
 /// Is this picture, RGBA, all of one colour?
@@ -143,7 +145,9 @@ impl Loader {
     pub fn note(&mut self, (w, h): (i32, i32)) {
         self.app = Face::new(w as usize, h as usize, std::mem::take(&mut self.picture).chunks_exact(4).map(|p| [p[2], p[1], p[0], 255]).collect());
         let Some(dir) = &self.dir else { return };
-        let text = format!("{} {}\n", self.begun.elapsed().as_millis(), if w > h { "wide" } else { "tall" });
+        // A size the user chose says nothing about the app.
+        let wide = if chosen() { last(dir).and_then(|l| l.1) } else { Some(w > h) };
+        let text = format!("{} {}\n", self.begun.elapsed().as_millis(), match wide { Some(true) => "wide", Some(false) => "tall", None => "any" });
         if let Err(e) = std::fs::write(dir.join("launch.txt"), text) { eprintln!("alr: remember the launch: {e}"); }
     }
 
@@ -633,9 +637,11 @@ mod tests {
         assert!(l.look(&frame));
         l.note((1600, 720));
         let app = App { dir: dir.clone(), stamp: "1".into() };
-        assert!(last(&dir).is_some_and(|l| l.1));
+        assert_eq!(last(&dir).unwrap().1, Some(true));
         assert_eq!(turned(Some(&app), (720, 1600)), (1600, 720));
         assert_eq!(turned(None, (720, 1600)), (720, 1600));
+        std::fs::write(dir.join("launch.txt"), "900 any\n").unwrap();
+        assert_eq!(turned(Some(&app), (720, 1600)), (720, 1600), "a size the user chose is no guess");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
